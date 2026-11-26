@@ -17,6 +17,7 @@ vox-net.workspace = true
 vox-physics.workspace = true
 vox-render.workspace = true
 vox-scripting.workspace = true
+vox-storage.workspace = true
 vox-ui.workspace = true
 vox-voxel.workspace = true
 vox-worldgen.workspace = true

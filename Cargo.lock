@@ -2731,6 +2731,7 @@ dependencies = [
  "vox-physics",
  "vox-render",
  "vox-scripting",
+ "vox-storage",
  "vox-ui",
  "vox-voxel",
  "vox-worldgen",
