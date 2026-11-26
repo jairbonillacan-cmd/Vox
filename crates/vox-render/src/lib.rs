@@ -11,6 +11,7 @@
 pub mod camera;
 pub mod lighting;
 pub mod renderer;
+pub mod shaders;
 pub mod textures;
 
 use std::fs::File;

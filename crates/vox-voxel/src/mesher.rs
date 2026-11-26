@@ -29,6 +29,8 @@ pub mod vertex_flags {
     /// Geometría recortada por alfa (`cull_mode: None`, discard `alpha < 0.45`):
     /// flora 3D cruzada (`X`-quads), nenúfares planos y flecos plumosos exteriores de copas.
     pub const ALPHA_CUTOUT: u32 = 1 << 3;
+    /// Bloques translúcidos con alpha-blending (vidrios, vitrales y núcleos de portal).
+    pub const TRANSLUCENT: u32 = 1 << 4;
 }
 
 /// Vértice ultracompacto de 8 bytes por vértice (32 bytes por quad).
@@ -133,9 +135,18 @@ impl MeshData {
     pub fn is_empty(&self) -> bool {
         self.indices.is_empty()
     }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.vertices.clear();
+        self.indices.clear();
+    }
 }
 
-/// Resultado completo del meshing de un `Chunk64`, separado en 4 pasadas limpias.
+/// Alias ergonómico para un flujo de vértices/índices dentro de [`ChunkMesh`].
+pub type MeshStream = MeshData;
+
+/// Resultado completo del meshing de un `Chunk64`, separado en 5 pasadas limpias.
 #[derive(Debug, Clone, Default)]
 pub struct ChunkMesh {
     /// Terreno sólido, rocas, troncos, arquitectura y emisivos no-follaje.
@@ -147,6 +158,37 @@ pub struct ChunkMesh {
     pub flora: MeshData,
     /// Agua cristalina y pantanosa (superficie superior y bordes laterales/inferiores contra aire).
     pub water: MeshData,
+    /// Vidrios, vitrales y cortinas emisivas de portal (`ALPHA_BLEND`).
+    pub translucent: MeshStream,
+}
+
+impl ChunkMesh {
+    #[inline]
+    pub fn total_quads(&self) -> usize {
+        self.opaque.quad_count()
+            + self.foliage.quad_count()
+            + self.flora.quad_count()
+            + self.water.quad_count()
+            + self.translucent.quad_count()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.opaque.is_empty()
+            && self.foliage.is_empty()
+            && self.flora.is_empty()
+            && self.water.is_empty()
+            && self.translucent.is_empty()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.opaque.clear();
+        self.foliage.clear();
+        self.flora.clear();
+        self.water.clear();
+        self.translucent.clear();
+    }
 }
 
 /// Referencias opcionales a los 6 vecinos cardinales para culling perfecto en bordes.
@@ -175,7 +217,14 @@ pub struct MesherScratch {
     water_y: Vec<u64>,
     /// Máscara de ocupación de agua a lo largo de Z (`[x][y]`, bit `z` en 0..64)
     water_z: Vec<u64>,
+    /// Máscara de ocupación translúcida (vidrios/portales) a lo largo de X (`[y][z]`, bit `x` en 0..64)
+    translucent_x: Vec<u64>,
+    /// Máscara de ocupación translúcida a lo largo de Y (`[x][z]`, bit `y` en 0..64)
+    translucent_y: Vec<u64>,
+    /// Máscara de ocupación translúcida a lo largo de Z (`[x][y]`, bit `z` en 0..64)
+    translucent_z: Vec<u64>,
     has_water: bool,
+    has_translucent: bool,
     has_coral: bool,
     has_tree_leaves: bool,
     /// Voxels de flora 3D cruzada / nenúfares / corales recopilados durante `load_chunk`.
@@ -227,7 +276,11 @@ impl MesherScratch {
             water_x: vec![0; CHUNK_SIZE * CHUNK_SIZE],
             water_y: vec![0; CHUNK_SIZE * CHUNK_SIZE],
             water_z: vec![0; CHUNK_SIZE * CHUNK_SIZE],
+            translucent_x: vec![0; CHUNK_SIZE * CHUNK_SIZE],
+            translucent_y: vec![0; CHUNK_SIZE * CHUNK_SIZE],
+            translucent_z: vec![0; CHUNK_SIZE * CHUNK_SIZE],
             has_water: false,
+            has_translucent: false,
             has_coral: false,
             has_tree_leaves: false,
             cross_flora: Vec::with_capacity(512),
@@ -365,7 +418,11 @@ impl MesherScratch {
         self.water_x.fill(0);
         self.water_y.fill(0);
         self.water_z.fill(0);
+        self.translucent_x.fill(0);
+        self.translucent_y.fill(0);
+        self.translucent_z.fill(0);
         self.has_water = false;
+        self.has_translucent = false;
         self.has_coral = false;
         self.has_tree_leaves = false;
         self.cross_flora.clear();
@@ -387,10 +444,14 @@ impl MesherScratch {
                         Brick::Uniform(id) => {
                             let is_op = id.is_opaque();
                             let is_wat = id.is_water();
+                            let is_trans = id.is_translucent();
                             let is_cross = id.is_cross_flora();
                             let is_leaf = id.is_tree_leaves();
                             if is_wat {
                                 self.has_water = true;
+                            }
+                            if is_trans {
+                                self.has_translucent = true;
                             }
                             if is_cross && id.is_submerged_coral() {
                                 self.has_coral = true;
@@ -428,6 +489,13 @@ impl MesherScratch {
                                             let x = ox + lx;
                                             self.water_y[x * CHUNK_SIZE + z] |= 1u64 << y;
                                             self.water_z[x * CHUNK_SIZE + y] |= 1u64 << z;
+                                        }
+                                    } else if is_trans {
+                                        self.translucent_x[y * CHUNK_SIZE + z] |= 0xFFu64 << ox;
+                                        for lx in 0..BRICK_SIZE {
+                                            let x = ox + lx;
+                                            self.translucent_y[x * CHUNK_SIZE + z] |= 1u64 << y;
+                                            self.translucent_z[x * CHUNK_SIZE + y] |= 1u64 << z;
                                         }
                                     } else if is_cross {
                                         for lx in 0..BRICK_SIZE {
@@ -468,6 +536,11 @@ impl MesherScratch {
                                             self.water_x[y * CHUNK_SIZE + z] |= 1u64 << x;
                                             self.water_y[x * CHUNK_SIZE + z] |= 1u64 << y;
                                             self.water_z[x * CHUNK_SIZE + y] |= 1u64 << z;
+                                        } else if id.is_translucent() {
+                                            self.has_translucent = true;
+                                            self.translucent_x[y * CHUNK_SIZE + z] |= 1u64 << x;
+                                            self.translucent_y[x * CHUNK_SIZE + z] |= 1u64 << y;
+                                            self.translucent_z[x * CHUNK_SIZE + y] |= 1u64 << z;
                                         } else if id.is_cross_flora() {
                                             if id.is_submerged_coral() {
                                                 self.has_coral = true;
@@ -637,6 +710,11 @@ impl MesherScratch {
         // --- 3. AGUA en las 6 direcciones donde limita con aire (superficie + cascadas/bordes costeros) ---
         if self.has_water {
             self.mesh_water(&mut out.water);
+        }
+
+        // --- 4. TRANSLÚCIDOS (vidrios, vitrales y núcleos de portal) con culling entre bloques idénticos ---
+        if self.has_translucent {
+            self.mesh_translucent(&mut out.translucent);
         }
 
         out
@@ -1491,6 +1569,173 @@ impl MesherScratch {
         }
     }
 
+    /// Emite caras de bloques translúcidos (vidrios, vitrales y cortinas de portal) en los 3 ejes.
+    /// Oculta caras únicamente entre bloques translúcidos idénticos o contra bloques opacos
+    /// (evitando caras internas en ventanas/portales y Z-fighting contra marcos sólidos).
+    fn mesh_translucent(&mut self, translucent: &mut MeshData) {
+        // --- Eje X (+X / -X) ---
+        self.pos_planes.fill(0);
+        self.neg_planes.fill(0);
+        for y in 0..CHUNK_SIZE {
+            for z in 0..CHUNK_SIZE {
+                let mut col = self.translucent_x[y * CHUNK_SIZE + z];
+                while col != 0 {
+                    let x = col.trailing_zeros() as usize;
+                    let id = self.get_padded(x + 1, y + 1, z + 1);
+                    let n_pos = self.get_padded(x + 2, y + 1, z + 1);
+                    if n_pos != id && !n_pos.is_opaque() {
+                        self.pos_planes[x * CHUNK_SIZE + y] |= 1u64 << z;
+                    }
+                    let n_neg = self.get_padded(x, y + 1, z + 1);
+                    if n_neg != id && !n_neg.is_opaque() {
+                        self.neg_planes[x * CHUNK_SIZE + y] |= 1u64 << z;
+                    }
+                    col &= col - 1;
+                }
+            }
+        }
+        for (face_dir, use_pos) in [(0u8, true), (1u8, false)] {
+            for x in 0..CHUNK_SIZE {
+                let plane_start = x * CHUNK_SIZE;
+                let any = if use_pos {
+                    self.pos_planes[plane_start..plane_start + CHUNK_SIZE]
+                        .iter()
+                        .any(|&m| m != 0)
+                } else {
+                    self.neg_planes[plane_start..plane_start + CHUNK_SIZE]
+                        .iter()
+                        .any(|&m| m != 0)
+                };
+                if !any {
+                    continue;
+                }
+                self.slice_mask.fill(0);
+                for y in 0..CHUNK_SIZE {
+                    let mut bits = if use_pos {
+                        self.pos_planes[plane_start + y]
+                    } else {
+                        self.neg_planes[plane_start + y]
+                    };
+                    while bits != 0 {
+                        let z = bits.trailing_zeros() as usize;
+                        let id = self.get_padded(x + 1, y + 1, z + 1);
+                        self.slice_mask[y * CHUNK_SIZE + z] = pack_merge_key(id, [3, 3, 3, 3], 0);
+                        bits &= bits - 1;
+                    }
+                }
+                self.greedy_emit_slice_single(translucent, face_dir, x as u32);
+            }
+        }
+
+        // --- Eje Y (+Y / -Y) ---
+        self.pos_planes.fill(0);
+        self.neg_planes.fill(0);
+        for x in 0..CHUNK_SIZE {
+            for z in 0..CHUNK_SIZE {
+                let mut col = self.translucent_y[x * CHUNK_SIZE + z];
+                while col != 0 {
+                    let y = col.trailing_zeros() as usize;
+                    let id = self.get_padded(x + 1, y + 1, z + 1);
+                    let n_pos = self.get_padded(x + 1, y + 2, z + 1);
+                    if n_pos != id && !n_pos.is_opaque() {
+                        self.pos_planes[y * CHUNK_SIZE + z] |= 1u64 << x;
+                    }
+                    let n_neg = self.get_padded(x + 1, y, z + 1);
+                    if n_neg != id && !n_neg.is_opaque() {
+                        self.neg_planes[y * CHUNK_SIZE + z] |= 1u64 << x;
+                    }
+                    col &= col - 1;
+                }
+            }
+        }
+        for (face_dir, use_pos) in [(2u8, true), (3u8, false)] {
+            for y in 0..CHUNK_SIZE {
+                let plane_start = y * CHUNK_SIZE;
+                let any = if use_pos {
+                    self.pos_planes[plane_start..plane_start + CHUNK_SIZE]
+                        .iter()
+                        .any(|&m| m != 0)
+                } else {
+                    self.neg_planes[plane_start..plane_start + CHUNK_SIZE]
+                        .iter()
+                        .any(|&m| m != 0)
+                };
+                if !any {
+                    continue;
+                }
+                self.slice_mask.fill(0);
+                for z in 0..CHUNK_SIZE {
+                    let mut bits = if use_pos {
+                        self.pos_planes[plane_start + z]
+                    } else {
+                        self.neg_planes[plane_start + z]
+                    };
+                    while bits != 0 {
+                        let x = bits.trailing_zeros() as usize;
+                        let id = self.get_padded(x + 1, y + 1, z + 1);
+                        self.slice_mask[z * CHUNK_SIZE + x] = pack_merge_key(id, [3, 3, 3, 3], 0);
+                        bits &= bits - 1;
+                    }
+                }
+                self.greedy_emit_slice_single(translucent, face_dir, y as u32);
+            }
+        }
+
+        // --- Eje Z (+Z / -Z) ---
+        self.pos_planes.fill(0);
+        self.neg_planes.fill(0);
+        for x in 0..CHUNK_SIZE {
+            for y in 0..CHUNK_SIZE {
+                let mut col = self.translucent_z[x * CHUNK_SIZE + y];
+                while col != 0 {
+                    let z = col.trailing_zeros() as usize;
+                    let id = self.get_padded(x + 1, y + 1, z + 1);
+                    let n_pos = self.get_padded(x + 1, y + 1, z + 2);
+                    if n_pos != id && !n_pos.is_opaque() {
+                        self.pos_planes[z * CHUNK_SIZE + y] |= 1u64 << x;
+                    }
+                    let n_neg = self.get_padded(x + 1, y + 1, z);
+                    if n_neg != id && !n_neg.is_opaque() {
+                        self.neg_planes[z * CHUNK_SIZE + y] |= 1u64 << x;
+                    }
+                    col &= col - 1;
+                }
+            }
+        }
+        for (face_dir, use_pos) in [(4u8, true), (5u8, false)] {
+            for z in 0..CHUNK_SIZE {
+                let plane_start = z * CHUNK_SIZE;
+                let any = if use_pos {
+                    self.pos_planes[plane_start..plane_start + CHUNK_SIZE]
+                        .iter()
+                        .any(|&m| m != 0)
+                } else {
+                    self.neg_planes[plane_start..plane_start + CHUNK_SIZE]
+                        .iter()
+                        .any(|&m| m != 0)
+                };
+                if !any {
+                    continue;
+                }
+                self.slice_mask.fill(0);
+                for y in 0..CHUNK_SIZE {
+                    let mut bits = if use_pos {
+                        self.pos_planes[plane_start + y]
+                    } else {
+                        self.neg_planes[plane_start + y]
+                    };
+                    while bits != 0 {
+                        let x = bits.trailing_zeros() as usize;
+                        let id = self.get_padded(x + 1, y + 1, z + 1);
+                        self.slice_mask[y * CHUNK_SIZE + x] = pack_merge_key(id, [3, 3, 3, 3], 0);
+                        bits &= bits - 1;
+                    }
+                }
+                self.greedy_emit_slice_single(translucent, face_dir, z as u32);
+            }
+        }
+    }
+
     fn mesh_lod2_axis_x(&mut self, out: &mut MeshData) {
         self.lod_pos_planes.fill(0);
         self.lod_neg_planes.fill(0);
@@ -2274,6 +2519,9 @@ fn emit_quad_scaled(
     if id.is_water() {
         base_flags |= vertex_flags::WATER;
     }
+    if id.is_translucent() {
+        base_flags |= vertex_flags::TRANSLUCENT;
+    }
 
     let ds = d * step;
     let d_pos = ds + step;
@@ -2966,5 +3214,66 @@ mod tests {
         let uniform_lod4 = scratch.mesh_chunk_lod4(&uniform_chunk);
         assert_eq!(uniform_lod4.quad_count(), 6);
         assert_all_quads_outward_ccw(&uniform_lod4);
+    }
+
+    #[test]
+    fn translucent_glass_and_portals_cull_identical_neighbors_without_occluding_stone() {
+        let mut chunk = Chunk64::new_empty(ChunkPos::ZERO);
+        // Bloque de piedra detrás de un panel de vidrio 2×2×1
+        chunk.set(10, 10, 9, VoxelId::STONE);
+        chunk.set(10, 10, 10, VoxelId::GLASS);
+        chunk.set(11, 10, 10, VoxelId::GLASS);
+        chunk.set(10, 11, 10, VoxelId::GLASS);
+        chunk.set(11, 11, 10, VoxelId::GLASS);
+        // Vitral distinto junto al vidrio transparente -> debe conservar cara divisoria entre ambos
+        chunk.set(12, 10, 10, VoxelId::STAINED_GLASS_CYAN);
+
+        let mut scratch = MesherScratch::new();
+        let mut mesh = scratch.mesh_chunk(&chunk, &ChunkNeighbors::default());
+
+        // La piedra conserva sus 6 caras visibles (el vidrio NO ocluye terreno opaco!)
+        assert_eq!(mesh.opaque.quad_count(), 6);
+        assert!(!mesh.translucent.is_empty());
+        assert_all_quads_outward_ccw(&mesh.translucent);
+        for v in &mesh.translucent.vertices {
+            assert_ne!(v.decode_flags() & vertex_flags::TRANSLUCENT, 0);
+        }
+
+        // Verificar cortina de portal 2×3 dentro de marco opaco
+        let mut portal_chunk = Chunk64::new_empty(ChunkPos::ZERO);
+        for y in 10..15 {
+            for x in 10..14 {
+                let border = x == 10 || x == 13 || y == 10 || y == 14;
+                let mat = if border {
+                    VoxelId::PORTAL_AETHER_FRAME
+                } else {
+                    VoxelId::PORTAL_AETHER_CORE
+                };
+                portal_chunk.set(x, y, 10, mat);
+            }
+        }
+        let portal_mesh = scratch.mesh_chunk(&portal_chunk, &ChunkNeighbors::default());
+        // La cortina interior 2×3 solo emite 2 quads greedy (+Z y -Z), sin caras internas ni Z-fighting contra el marco!
+        assert_eq!(portal_mesh.translucent.quad_count(), 2);
+        assert_all_quads_outward_ccw(&portal_mesh.translucent);
+        for v in &portal_mesh.translucent.vertices {
+            let flags = v.decode_flags();
+            assert_ne!(flags & vertex_flags::TRANSLUCENT, 0);
+            assert_ne!(flags & vertex_flags::EMISSIVE, 0);
+        }
+
+        // Helpers total_quads / is_empty / clear
+        assert_eq!(
+            mesh.total_quads(),
+            mesh.opaque.quad_count()
+                + mesh.foliage.quad_count()
+                + mesh.flora.quad_count()
+                + mesh.water.quad_count()
+                + mesh.translucent.quad_count()
+        );
+        assert!(!mesh.is_empty());
+        mesh.clear();
+        assert!(mesh.is_empty());
+        assert_eq!(mesh.total_quads(), 0);
     }
 }

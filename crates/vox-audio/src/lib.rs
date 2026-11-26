@@ -2,10 +2,17 @@
 
 use std::f32::consts::TAU;
 
+use cpal::traits::HostTrait;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use vox_physics::{VoxelQuery, raycast_voxels};
 use vox_voxel::VoxelId;
+
+/// Probes the default OS audio host (WASAPI on Windows) safely without panicking on headless hosts.
+pub fn has_audio_output_device() -> bool {
+    let host = cpal::default_host();
+    host.default_output_device().is_some()
+}
 
 /// Number of distributed DDA rays cast to evaluate local acoustic enclosure.
 pub const ACOUSTIC_RAY_COUNT: usize = 12;
@@ -276,5 +283,10 @@ mod tests {
             "canyon should have intermediate acoustic enclosure, got {}",
             canyon_env.cave_enclosure
         );
+    }
+
+    #[test]
+    fn cpal_output_probe_is_safe_on_any_host() {
+        let _available = has_audio_output_device();
     }
 }

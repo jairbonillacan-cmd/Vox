@@ -37,6 +37,12 @@ pub enum StorageError {
     InvalidWorldName(String),
 }
 
+/// Computes a hardware-accelerated CRC32 (IEEE) checksum for packed `.voxr` region integrity.
+#[inline]
+pub fn checksum_crc32(data: &[u8]) -> u32 {
+    crc32fast::hash(data)
+}
+
 /// Compresses an arbitrary raw byte slice with prepended uncompressed length using LZ4.
 pub fn compress_block(raw: &[u8]) -> Vec<u8> {
     lz4_flex::compress_prepend_size(raw)
@@ -745,5 +751,12 @@ mod tests {
         bad_ver.extend_from_slice(&99u16.to_le_bytes());
         bad_ver.extend_from_slice(&[0u8; 16]);
         assert!(decode_chunk(&bad_ver).is_err());
+    }
+
+    #[test]
+    fn crc32_checksum_matches_standard_ieee_vector() {
+        assert_eq!(checksum_crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(checksum_crc32(b"VOXR"), checksum_crc32(b"VOXR"));
+        assert_ne!(checksum_crc32(b"VOXR"), checksum_crc32(b"VOXC"));
     }
 }

@@ -27,10 +27,11 @@ pub trait VoxelQuery {
     }
 }
 
-/// Returns `true` for collidable / solid voxels (neither air nor water).
+/// Returns `true` for collidable / solid voxels (opaque blocks and solid translucent glass;
+/// excludes air, water, cross-flora, and passable portal cores).
 #[inline]
 pub const fn is_solid_voxel(voxel: VoxelId) -> bool {
-    voxel.is_opaque()
+    !voxel.is_passable()
 }
 
 impl<T: VoxelQuery + ?Sized> VoxelQuery for &T {

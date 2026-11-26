@@ -178,12 +178,14 @@ impl AsyncMeshPool {
                         foliage: MeshData::default(),
                         flora: MeshData::default(),
                         water: MeshData::default(),
+                        translucent: MeshData::default(),
                     },
                     ChunkLod::Lod4 => ChunkMesh {
                         opaque: scratch.mesh_chunk_lod4(&chunk),
                         foliage: MeshData::default(),
                         flora: MeshData::default(),
                         water: MeshData::default(),
+                        translucent: MeshData::default(),
                     },
                 }
             });
@@ -1205,12 +1207,14 @@ impl WorldSession {
                                 foliage: MeshData::default(),
                                 flora: MeshData::default(),
                                 water: MeshData::default(),
+                                translucent: MeshData::default(),
                             },
                             ChunkLod::Lod4 => ChunkMesh {
                                 opaque: scratch.mesh_chunk_lod4(chunk),
                                 foliage: MeshData::default(),
                                 flora: MeshData::default(),
                                 water: MeshData::default(),
+                                translucent: MeshData::default(),
                             },
                         }
                     });
@@ -1378,12 +1382,14 @@ impl WorldSession {
                                 foliage: MeshData::default(),
                                 flora: MeshData::default(),
                                 water: MeshData::default(),
+                                translucent: MeshData::default(),
                             },
                             ChunkLod::Lod4 => ChunkMesh {
                                 opaque: scratch.mesh_chunk_lod4(chunk),
                                 foliage: MeshData::default(),
                                 flora: MeshData::default(),
                                 water: MeshData::default(),
+                                translucent: MeshData::default(),
                             },
                         }
                     });

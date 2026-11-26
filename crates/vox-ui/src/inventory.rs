@@ -27,7 +27,7 @@ pub fn material_matches_chip(voxel: VoxelId, chip: &str) -> bool {
     }
     let cat = voxel.visual().category;
     match chip {
-        "Piedra" => matches!(cat, "Stone" | "Ruin" | "Soil"),
+        "Piedra" => matches!(cat, "Stone" | "Ruin" | "Soil" | "Metal" | "Glass" | "Portal"),
         "Madera" => cat == "Wood",
         "Flora" => matches!(cat, "Flora" | "Foliage"),
         "Luz" => cat == "Emissive" || voxel.is_emissive(),
@@ -47,6 +47,9 @@ fn friendly_category_label(category: &str) -> &'static str {
         "Water" => "Agua",
         "Emissive" => "Luz",
         "Ruin" => "Ruina",
+        "Metal" => "Metal",
+        "Glass" => "Cristal",
+        "Portal" => "Portal",
         _ => "Bloque",
     }
 }

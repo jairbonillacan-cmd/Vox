@@ -171,6 +171,7 @@ mod tests {
             world_name: "emerald_valley".to_string(),
             seed: 98765,
             start_biome: Some(BiomeId::CherryBlossomSanctuary),
+            ..WorldLaunchArgs::default()
         };
         let parsed = CliArgs::parse_from(launch.to_cli_args());
         assert_eq!(parsed.profile_override, Some(GraphicsPreset::Ultra));

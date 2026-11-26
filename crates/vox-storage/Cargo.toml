@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+crc32fast.workspace = true
 lz4_flex.workspace = true
 serde.workspace = true
 thiserror.workspace = true

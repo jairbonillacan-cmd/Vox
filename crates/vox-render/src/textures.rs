@@ -113,6 +113,7 @@ pub const fn is_alpha_cutout_layer(layer: u32) -> bool {
             | tile::TALL_GRASS
             | tile::FERN
             | tile::LILYPAD
+            | tile::AETHER_LEAVES
     )
 }
 
@@ -1607,6 +1608,16 @@ fn eval_texel(layer: u32, x: u32, y: u32) -> Texel {
                 Texel::new(rgb, 0.58, 0.86 + fbm * 0.12, 0.0, 0.62 + fbm * 0.24)
             }
         }
+        tile::AETHER_LEAVES => make_leaves(
+            x,
+            y,
+            salt,
+            [74, 152, 168],
+            [128, 212, 222],
+            [192, 242, 246],
+            0.70,
+            LeafStyle::Blossom,
+        ),
         _ => Texel::new(
             ramp3([118, 120, 122], [154, 156, 158], [184, 186, 186], fbm),
             0.85,

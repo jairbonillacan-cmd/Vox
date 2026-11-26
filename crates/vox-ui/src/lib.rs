@@ -370,21 +370,24 @@ mod tests {
     }
 
     #[test]
-    fn filtered_materials_and_category_chips_cover_all_70_placeable_blocks() {
+    fn filtered_materials_and_category_chips_cover_all_placeable_blocks() {
+        let total = VoxelId::ALL_PLACEABLE.len();
+        assert_eq!(total, vox_voxel::MATERIAL_COUNT - 1);
+
         let all_az = filtered_materials("", InventorySort::NameAZ);
-        assert_eq!(all_az.len(), 70);
+        assert_eq!(all_az.len(), total);
         assert!(all_az.windows(2).all(|w| {
             w[0].visual().display_name <= w[1].visual().display_name
         }));
 
         let all_cat = filtered_materials("", InventorySort::Category);
-        assert_eq!(all_cat.len(), 70);
+        assert_eq!(all_cat.len(), total);
 
         let glowing = filtered_materials("emissive", InventorySort::NameAZ);
         assert!(glowing.len() >= 5);
         assert!(glowing.iter().all(|v| v.is_emissive()));
 
-        // Verificar que los 5 chips específicos particionan/cubren todos los 70 bloques
+        // Verificar que los 5 chips específicos particionan/cubren todos los bloques colocables
         let mut covered = HashSet::new();
         for chip in &INVENTORY_CATEGORY_CHIPS[1..] {
             let found = filtered_materials_by_chip("", chip, InventorySort::NameAZ);
@@ -395,14 +398,15 @@ mod tests {
         }
         assert_eq!(
             covered.len(),
-            70,
-            "quick category chips must cover all 70 placeable blocks"
+            total,
+            "quick category chips must cover all {total} placeable blocks"
         );
     }
 
     #[test]
-    fn all_70_placeable_blocks_generate_distinct_3d_isometric_icons() {
-        assert_eq!(VoxelId::ALL_PLACEABLE.len(), 70);
+    fn all_placeable_blocks_generate_distinct_3d_isometric_icons() {
+        let total = VoxelId::ALL_PLACEABLE.len();
+        assert_eq!(total, vox_voxel::MATERIAL_COUNT - 1);
         let ctx = egui::Context::default();
         let mut unique_tex_ids = HashSet::new();
 
@@ -434,7 +438,7 @@ mod tests {
             assert!(unique_tex_ids.insert(tex_id), "duplicate TextureId for {:?}", id);
             assert_eq!(voxel_icon_texture(&ctx, id), tex_id);
         }
-        assert_eq!(unique_tex_ids.len(), 70);
+        assert_eq!(unique_tex_ids.len(), total);
     }
 
     #[test]

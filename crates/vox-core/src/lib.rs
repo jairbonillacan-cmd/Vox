@@ -336,6 +336,252 @@ impl fmt::Display for BiomeId {
     }
 }
 
+/// Dimensiones jugables de Vox Engine v4.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DimensionId {
+    #[default]
+    Overworld = 0,
+    Aetherium = 1,
+    Umbra = 2,
+}
+
+impl DimensionId {
+    pub const COUNT: usize = 3;
+
+    pub const ALL: [DimensionId; 3] = [Self::Overworld, Self::Aetherium, Self::Umbra];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Overworld => "overworld",
+            Self::Aetherium => "aetherium",
+            Self::Umbra => "umbra",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        let normalized = slug.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        Self::ALL.into_iter().find(|d| d.slug() == normalized)
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Overworld => "Overworld",
+            Self::Aetherium => "Aetherium",
+            Self::Umbra => "Umbra",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Overworld => "Monumental 24-Biome World",
+            Self::Aetherium => "Floating Sky Islands",
+            Self::Umbra => "Volcanic & Bioluminescent Underrealm",
+        }
+    }
+
+    #[inline]
+    pub const fn gravity_scale(self) -> f32 {
+        match self {
+            Self::Overworld => 1.0,
+            Self::Aetherium => 0.65,
+            Self::Umbra => 1.0,
+        }
+    }
+
+    #[inline]
+    pub const fn y_range(self) -> (i64, i64) {
+        match self {
+            Self::Overworld => (-256, 320),
+            Self::Aetherium => (-64, 256),
+            Self::Umbra => (-128, 192),
+        }
+    }
+
+    #[inline]
+    pub const fn chunk_y_range(self) -> (i32, i32) {
+        match self {
+            Self::Overworld => (-4, 4),
+            Self::Aetherium => (-1, 3),
+            Self::Umbra => (-2, 2),
+        }
+    }
+}
+
+impl fmt::Display for DimensionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_name())
+    }
+}
+
+/// Estados climáticos dinámicos de Vox Engine v4.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum WeatherKind {
+    #[default]
+    Clear = 0,
+    Overcast = 1,
+    Rain = 2,
+    Thunderstorm = 3,
+    Snow = 4,
+    Sandstorm = 5,
+}
+
+impl WeatherKind {
+    pub const COUNT: usize = 6;
+
+    pub const ALL: [WeatherKind; 6] = [
+        Self::Clear,
+        Self::Overcast,
+        Self::Rain,
+        Self::Thunderstorm,
+        Self::Snow,
+        Self::Sandstorm,
+    ];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Clear => "clear",
+            Self::Overcast => "overcast",
+            Self::Rain => "rain",
+            Self::Thunderstorm => "thunderstorm",
+            Self::Snow => "snow",
+            Self::Sandstorm => "sandstorm",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        let normalized = slug.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        Self::ALL.into_iter().find(|w| w.slug() == normalized)
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Clear => "Despejado",
+            Self::Overcast => "Nublado",
+            Self::Rain => "Lluvia",
+            Self::Thunderstorm => "Tormenta",
+            Self::Snow => "Nieve",
+            Self::Sandstorm => "Tormenta de Arena",
+        }
+    }
+
+    #[inline]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+impl fmt::Display for WeatherKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_name())
+    }
+}
+
+/// Estado instantáneo interpolado del sistema meteorológico compartido entre simulación, audio y GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WeatherState {
+    pub kind: WeatherKind,
+    /// Intensidad meteorológica general (`0.0..=1.0`).
+    pub intensity: f32,
+    /// Humedad acumulada en superficies PBR (`0.0..=1.0`).
+    pub wetness: f32,
+    /// Pulso instantáneo de relámpago (`0.0..=1.0`).
+    pub lightning_flash: f32,
+    /// Fuerza del viento afectando follaje, nubes y partículas (`0.0..=2.0`).
+    pub wind_strength: f32,
+    /// Densidad atmosférica de niebla climática (`0.0..=1.0`).
+    pub fog_density: f32,
+}
+
+impl Default for WeatherState {
+    fn default() -> Self {
+        Self {
+            kind: WeatherKind::Clear,
+            intensity: 0.0,
+            wetness: 0.0,
+            lightning_flash: 0.0,
+            wind_strength: 0.35,
+            fog_density: 0.0,
+        }
+    }
+}
+
+impl WeatherState {
+    pub fn sanitized(mut self) -> Self {
+        self.intensity = sanitize_f32(self.intensity, 0.0, 0.0, 1.0);
+        self.wetness = sanitize_f32(self.wetness, 0.0, 0.0, 1.0);
+        self.lightning_flash = sanitize_f32(self.lightning_flash, 0.0, 0.0, 1.0);
+        self.wind_strength = sanitize_f32(self.wind_strength, 0.35, 0.0, 2.0);
+        self.fog_density = sanitize_f32(self.fog_density, 0.0, 0.0, 1.0);
+        self
+    }
+}
+
+/// Ajustes de mezcla de audio persistentes (`settings.toml`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSettings {
+    pub master_volume: f32,
+    pub music_volume: f32,
+    pub sfx_volume: f32,
+    pub ambient_volume: f32,
+    pub muted: bool,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            master_volume: 0.75,
+            music_volume: 0.55,
+            sfx_volume: 0.85,
+            ambient_volume: 0.70,
+            muted: false,
+        }
+    }
+}
+
+impl AudioSettings {
+    pub fn sanitized(mut self) -> Self {
+        let def = Self::default();
+        self.master_volume = sanitize_f32(self.master_volume, def.master_volume, 0.0, 1.0);
+        self.music_volume = sanitize_f32(self.music_volume, def.music_volume, 0.0, 1.0);
+        self.sfx_volume = sanitize_f32(self.sfx_volume, def.sfx_volume, 0.0, 1.0);
+        self.ambient_volume = sanitize_f32(self.ambient_volume, def.ambient_volume, 0.0, 1.0);
+        self
+    }
+}
+
+/// Perfilado por etapas en microsegundos (CPU + GPU timestamp queries) para el HUD F3.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameStageTimings {
+    pub sim_physics_us: u32,
+    pub mobs_ai_us: u32,
+    pub chunk_stream_us: u32,
+    pub brickmap_us: u32,
+    pub gpu_shadow_rtgi_us: u32,
+    pub gpu_opaque_us: u32,
+    pub gpu_water_fx_us: u32,
+    pub gpu_post_ui_us: u32,
+    pub gpu_total_us: u32,
+    pub gpu_timestamps_supported: bool,
+}
+
+#[inline]
+fn sanitize_f32(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
 /// Presets gráficos preconfigurados para el menú ESC y el Launcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum GraphicsPreset {
@@ -432,6 +678,14 @@ pub struct GraphicsSettings {
     pub time_of_day: f32,
     /// Avance automático suave del ciclo día/noche.
     pub auto_day_cycle: bool,
+    /// Evolución meteorológica automática según bioma y tiempo.
+    pub weather_auto: bool,
+    /// Clima forzado manualmente (`None` = automático).
+    pub weather_override: Option<WeatherKind>,
+    /// Rayos crepusculares volumétricos (god-rays) en espacio de pantalla/cielo.
+    pub volumetric_godrays: bool,
+    /// Realce adaptativo de nitidez post-AA (TAA/CAS sharpen).
+    pub taa_sharpen: bool,
 }
 
 impl GraphicsSettings {
@@ -454,6 +708,10 @@ impl GraphicsSettings {
                 fov_deg: 72.0,
                 time_of_day: 7.5,
                 auto_day_cycle: true,
+                weather_auto: true,
+                weather_override: None,
+                volumetric_godrays: false,
+                taa_sharpen: false,
             },
             GraphicsPreset::Medium => Self {
                 preset,
@@ -472,6 +730,10 @@ impl GraphicsSettings {
                 fov_deg: 72.0,
                 time_of_day: 7.5,
                 auto_day_cycle: true,
+                weather_auto: true,
+                weather_override: None,
+                volumetric_godrays: true,
+                taa_sharpen: true,
             },
             GraphicsPreset::High => Self {
                 preset,
@@ -490,6 +752,10 @@ impl GraphicsSettings {
                 fov_deg: 72.0,
                 time_of_day: 7.5,
                 auto_day_cycle: true,
+                weather_auto: true,
+                weather_override: None,
+                volumetric_godrays: true,
+                taa_sharpen: true,
             },
             GraphicsPreset::Ultra => Self {
                 preset,
@@ -508,6 +774,10 @@ impl GraphicsSettings {
                 fov_deg: 72.0,
                 time_of_day: 7.5,
                 auto_day_cycle: true,
+                weather_auto: true,
+                weather_override: None,
+                volumetric_godrays: true,
+                taa_sharpen: true,
             },
             GraphicsPreset::Extreme => Self {
                 preset,
@@ -526,12 +796,17 @@ impl GraphicsSettings {
                 fov_deg: 72.0,
                 time_of_day: 7.5,
                 auto_day_cycle: true,
+                weather_auto: true,
+                weather_override: None,
+                volumetric_godrays: true,
+                taa_sharpen: true,
             },
         }
     }
 
     /// Normaliza todos los rangos para evitar valores fuera de límites de GPU.
     pub fn sanitized(mut self) -> Self {
+        let fallback = Self::from_preset(self.preset);
         self.render_distance_chunks = self.render_distance_chunks.clamp(4, 14);
         self.msaa_samples = match self.msaa_samples {
             0..=1 => 1,
@@ -540,10 +815,15 @@ impl GraphicsSettings {
         };
         self.rt_shadow_steps = self.rt_shadow_steps.clamp(16, 384);
         self.probe_updates_per_frame = self.probe_updates_per_frame.clamp(16, 512);
-        self.bloom_intensity = self.bloom_intensity.clamp(0.0, 1.5);
-        self.render_scale = self.render_scale.clamp(0.5, 1.5);
-        self.fov_deg = self.fov_deg.clamp(45.0, 115.0);
-        self.time_of_day = self.time_of_day.rem_euclid(24.0);
+        self.bloom_intensity =
+            sanitize_f32(self.bloom_intensity, fallback.bloom_intensity, 0.0, 1.5);
+        self.render_scale = sanitize_f32(self.render_scale, fallback.render_scale, 0.5, 1.5);
+        self.fov_deg = sanitize_f32(self.fov_deg, fallback.fov_deg, 45.0, 115.0);
+        self.time_of_day = if self.time_of_day.is_finite() {
+            self.time_of_day.rem_euclid(24.0)
+        } else {
+            fallback.time_of_day
+        };
         self
     }
 }
@@ -566,7 +846,7 @@ pub struct GameplaySettings {
 
 impl GameplaySettings {
     pub fn sanitized(mut self) -> Self {
-        self.mouse_sensitivity = self.mouse_sensitivity.clamp(0.1, 5.0);
+        self.mouse_sensitivity = sanitize_f32(self.mouse_sensitivity, 1.0, 0.1, 5.0);
         self
     }
 }
@@ -588,6 +868,7 @@ impl Default for GameplaySettings {
 pub struct GameSettings {
     pub graphics: GraphicsSettings,
     pub gameplay: GameplaySettings,
+    pub audio: AudioSettings,
 }
 
 impl GameSettings {
@@ -599,6 +880,7 @@ impl GameSettings {
         Self {
             graphics: self.graphics.sanitized(),
             gameplay: self.gameplay.sanitized(),
+            audio: self.audio.sanitized(),
         }
     }
 
@@ -631,6 +913,7 @@ pub struct WorldLaunchArgs {
     pub world_name: String,
     pub seed: u64,
     pub start_biome: Option<BiomeId>,
+    pub start_dimension: DimensionId,
 }
 
 impl Default for WorldLaunchArgs {
@@ -640,6 +923,7 @@ impl Default for WorldLaunchArgs {
             world_name: "vox-world".to_string(),
             seed: 2026,
             start_biome: None,
+            start_dimension: DimensionId::Overworld,
         }
     }
 }
@@ -658,6 +942,10 @@ impl WorldLaunchArgs {
         if let Some(biome) = self.start_biome {
             args.push("--biome".to_string());
             args.push(biome.slug().to_string());
+        }
+        if self.start_dimension != DimensionId::Overworld {
+            args.push("--dimension".to_string());
+            args.push(self.start_dimension.slug().to_string());
         }
         args
     }
@@ -753,6 +1041,13 @@ mod tests {
                 start_in_walk_mode: false,
                 show_debug_hud: true,
             },
+            audio: AudioSettings {
+                master_volume: 0.65,
+                music_volume: 0.40,
+                sfx_volume: 0.90,
+                ambient_volume: 0.60,
+                muted: false,
+            },
         };
 
         custom.save(&settings_path).expect("save settings.toml");
@@ -769,6 +1064,7 @@ mod tests {
             world_name: "emerald_valley".to_string(),
             seed: 98765,
             start_biome: Some(BiomeId::CherryBlossomSanctuary),
+            start_dimension: DimensionId::Overworld,
         };
         assert_eq!(
             args.to_cli_args(),
@@ -783,5 +1079,101 @@ mod tests {
                 "cherry_blossom_sanctuary",
             ]
         );
+
+        let aether_args = WorldLaunchArgs {
+            start_dimension: DimensionId::Aetherium,
+            ..args
+        };
+        assert_eq!(
+            aether_args.to_cli_args(),
+            vec![
+                "--profile",
+                "Ultra",
+                "--world",
+                "emerald_valley",
+                "--seed",
+                "98765",
+                "--biome",
+                "cherry_blossom_sanctuary",
+                "--dimension",
+                "aetherium",
+            ]
+        );
+    }
+
+    #[test]
+    fn dimensions_weather_audio_and_timings_contracts_work() {
+        assert_eq!(DimensionId::COUNT, 3);
+        assert_eq!(DimensionId::ALL.len(), 3);
+        for (i, dim) in DimensionId::ALL.into_iter().enumerate() {
+            assert_eq!(dim.index(), i);
+            assert_eq!(DimensionId::from_slug(dim.slug()), Some(dim));
+            assert_eq!(
+                DimensionId::from_slug(&dim.slug().to_ascii_uppercase()),
+                Some(dim)
+            );
+            assert!(!dim.display_name().is_empty());
+            assert!(!dim.subtitle().is_empty());
+            assert!(dim.gravity_scale() > 0.0);
+            let (y0, y1) = dim.y_range();
+            assert!(y0 < y1);
+            let (cy0, cy1) = dim.chunk_y_range();
+            assert!(cy0 < cy1);
+        }
+        assert_eq!(DimensionId::Overworld.gravity_scale(), 1.0);
+        assert_eq!(DimensionId::Aetherium.gravity_scale(), 0.65);
+        assert_eq!(DimensionId::Umbra.y_range(), (-128, 192));
+
+        assert_eq!(WeatherKind::ALL.len(), 6);
+        for (i, w) in WeatherKind::ALL.into_iter().enumerate() {
+            assert_eq!(w.as_u32(), i as u32);
+            assert_eq!(WeatherKind::from_slug(w.slug()), Some(w));
+            assert!(!w.display_name().is_empty());
+            assert_eq!(format!("{w}"), w.display_name());
+        }
+
+        let ws = WeatherState::default();
+        assert_eq!(ws.kind, WeatherKind::Clear);
+        assert!((ws.wind_strength - 0.35).abs() < 1e-6);
+
+        let dirty_audio = AudioSettings {
+            master_volume: f32::NAN,
+            music_volume: -1.0,
+            sfx_volume: 4.5,
+            ambient_volume: f32::INFINITY,
+            muted: true,
+        }
+        .sanitized();
+        assert_eq!(dirty_audio.master_volume, AudioSettings::default().master_volume);
+        assert_eq!(dirty_audio.music_volume, 0.0);
+        assert_eq!(dirty_audio.sfx_volume, 1.0);
+        assert_eq!(dirty_audio.ambient_volume, AudioSettings::default().ambient_volume);
+        assert!(dirty_audio.muted);
+
+        // Legacy TOML without [audio] or v4 graphics fields must still deserialize cleanly.
+        let legacy_toml = r#"
+[graphics]
+preset = "Medium"
+render_distance_chunks = 7
+
+[gameplay]
+mouse_sensitivity = 1.25
+"#;
+        let parsed: GameSettings = toml::from_str(legacy_toml).expect("parse legacy settings");
+        assert_eq!(parsed.graphics.preset, GraphicsPreset::Medium);
+        assert!(parsed.graphics.weather_auto);
+        assert_eq!(parsed.graphics.weather_override, None);
+        assert_eq!(parsed.audio, AudioSettings::default());
+
+        let low = GraphicsSettings::from_preset(GraphicsPreset::Low);
+        assert!(!low.volumetric_godrays);
+        assert!(!low.taa_sharpen);
+        let med = GraphicsSettings::from_preset(GraphicsPreset::Medium);
+        assert!(med.volumetric_godrays);
+        assert!(med.taa_sharpen);
+
+        let timings = FrameStageTimings::default();
+        assert_eq!(timings.gpu_total_us, 0);
+        assert!(!timings.gpu_timestamps_supported);
     }
 }

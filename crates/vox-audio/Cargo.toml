@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cpal.workspace = true
 glam.workspace = true
 serde.workspace = true
 vox-physics.workspace = true

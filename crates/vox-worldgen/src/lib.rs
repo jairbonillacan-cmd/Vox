@@ -52,6 +52,29 @@ pub const MANTLE_LAVA_LEVEL: i64 = -224;
 /// Solid uncarvable bedrock floor spans `WORLD_MIN_Y..=BEDROCK_CEILING_Y` (`-256..=-252`).
 pub const BEDROCK_CEILING_Y: i64 = -252;
 
+/// Re-export of portable 8-lane SIMD `f32x8` for vectorized worldgen noise kernels.
+pub use wide::f32x8;
+
+/// 8-lane SIMD linear interpolation helper (`a + (b - a) * t`).
+#[inline]
+pub fn simd_lerp_f32x8(a: f32x8, b: f32x8, t: f32x8) -> f32x8 {
+    a + (b - a) * t
+}
+
+#[cfg(test)]
+mod simd_tests {
+    use super::*;
+
+    #[test]
+    fn wide_f32x8_lerp_smoke() {
+        let a = f32x8::splat(2.0);
+        let b = f32x8::from([4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0]);
+        let t = f32x8::splat(0.5);
+        let out: [f32; 8] = simd_lerp_f32x8(a, b, t).into();
+        assert_eq!(out, [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorldSeed(pub u64);
 

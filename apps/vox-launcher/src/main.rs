@@ -463,6 +463,7 @@ impl VoxLauncherApp {
             world_name: self.prefs.world_name.clone(),
             seed: self.prefs.seed,
             start_biome: self.prefs.start_biome,
+            ..WorldLaunchArgs::default()
         };
 
         match spawn_vox_client(
