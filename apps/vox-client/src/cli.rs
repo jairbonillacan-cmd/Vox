@@ -70,7 +70,7 @@ impl CliArgs {
                         out.start_biome = BiomeId::from_slug(val.as_ref());
                     }
                 }
-                "--profile" => {
+                "--profile" | "--preset" => {
                     if let Some(val) = args.next() {
                         out.profile_override = parse_profile_preset(val.as_ref());
                     }
@@ -199,5 +199,29 @@ mod tests {
 
         let frames_then_smoke = CliArgs::parse_from(["--frames", "5", "--smoke-test"]);
         assert_eq!(frames_then_smoke.smoke_frames, Some(5));
+    }
+
+    #[test]
+    fn cli_preset_flag_parses_all_five_presets() {
+        assert_eq!(
+            CliArgs::parse_from(["--preset", "low"]).profile_override,
+            Some(GraphicsPreset::Low)
+        );
+        assert_eq!(
+            CliArgs::parse_from(["--preset", "medium"]).profile_override,
+            Some(GraphicsPreset::Medium)
+        );
+        assert_eq!(
+            CliArgs::parse_from(["--preset", "high"]).profile_override,
+            Some(GraphicsPreset::High)
+        );
+        assert_eq!(
+            CliArgs::parse_from(["--preset", "ultra"]).profile_override,
+            Some(GraphicsPreset::Ultra)
+        );
+        assert_eq!(
+            CliArgs::parse_from(["--preset", "extreme"]).profile_override,
+            Some(GraphicsPreset::Extreme)
+        );
     }
 }

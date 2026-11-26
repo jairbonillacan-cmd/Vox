@@ -1,28 +1,42 @@
-//! Vox Launcher — Lanzador nativo en Pure Rust (`eframe 0.31` sobre `wgpu`).
+//! Vox Launcher — Lanzador nativo de aventura voxel en Pure Rust (`eframe 0.31` sobre `wgpu`).
 //!
 //! Funcionalidades:
-//! - Pestaña **Jugar**: Banner hero, perfiles/presets, mundo, semilla, bioma inicial opcional y lanzamiento en vivo.
-//! - Pestaña **Ajustes Gráficos**: Editor compartido 1:1 con `.vox-data/config/settings.toml` y menú `ESC`.
-//! - Pestaña **Mundos**: Escaneo de `.vox-data/saves/`, tamaño en disco, jugar, crear y eliminar.
-//! - Pestaña **Almacenamiento Rust**: Auditoría visual de `C:\VoxRust\*` + verificación de fugas + limpieza segura de `target/`.
-//! - Pestaña **Consola / Logs**: Captura en tiempo real de stdout/stderr de `vox-client.exe`.
-//! - Flag `--smoke-test` para verificación automatizada sin abrir ventana.
+//! - Pestaña **Jugar**: Paisaje animado de pradera voxel soleada, emblema 3D "VOX", presets universales
+//!   (desde portátiles con GPU integrada hasta RX 9060 XT Extremo) y Launch Dock de piedra y pasto.
+//! - Pestaña **Mundos**: Tarjetas visuales con emblema de bioma, semilla, tamaño, jugar, crear y borrado seguro en 2 pasos.
+//! - Pestaña **Gráficos**: Editor compartido 1:1 con `.vox-data/config/settings.toml` y menú `ESC`.
+//! - Pestaña **Disco Rust**: Auditoría visual de `C:\VoxRust\*`, verificación de cero fugas y limpieza segura de `target/`.
+//! - Pestaña **Consola**: Pergamino de piedra tallada con captura en vivo de stdout/stderr de `vox-client.exe`.
+//! - Flags CLI: `--smoke-test` (headless rápido), `--capture-preview <ruta.png>` y `--tab <nombre>`.
 
+mod art;
 mod disk_audit;
 mod process;
 mod worlds;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use serde::{Deserialize, Serialize};
 use vox_core::{BiomeId, GameSettings, GraphicsPreset, GraphicsSettings, PortablePaths, WorldLaunchArgs};
-use vox_ui::theme::{VoxPalette, biome_category_color, card_frame, pill_badge};
-use vox_ui::{apply_vox_theme, draw_graphics_settings_editor, parse_seed_or_hash};
+use vox_ui::theme::biome_signature_voxel;
+use vox_ui::{
+    draw_graphics_settings_editor, grass_crest_texture, paint_voxel_icon, parse_seed_or_hash,
+    vox_nature_checkbox, vox_nature_slider, vox_section_header,
+};
 
-use crate::disk_audit::{AuditCategory, DiskAuditReport, clean_target_dir, format_bytes, run_disk_audit};
+use crate::art::{
+    BIOME_CATEGORY_ORDER, LauncherArt, MeadowPalette, SidebarIconKind, apply_launcher_meadow_theme,
+    biome_category_es, draw_carved_stone_card, draw_grass_section_header, grass_action_button,
+    hero_grass_play_button, meadow_badge, natural_biome_color, oak_button, oak_icon_button,
+    paint_animated_meadow_overlay, paint_bevel_border, paint_oak_sidebar_background,
+    paint_tiled_grass_trim, save_color_image_png, sidebar_nav_plaque, terracotta_button,
+};
+use crate::disk_audit::{
+    AuditCategory, DiskAuditReport, clean_target_dir, format_bytes, run_disk_audit,
+};
 use crate::process::{
     ClientBinaryLocation, LogLevel, LogLine, RunningClient, locate_vox_client, spawn_vox_client,
 };
@@ -32,12 +46,13 @@ use crate::worlds::{
 
 const DEFAULT_RUST_ROOT: &str = r"C:\VoxRust";
 const MAX_LOG_LINES: usize = 1_500;
+const SIDEBAR_WIDTH: f32 = 208.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LauncherTab {
     Play,
-    Graphics,
     Worlds,
+    Graphics,
     Storage,
     Console,
 }
@@ -45,19 +60,40 @@ enum LauncherTab {
 impl LauncherTab {
     const ALL: [Self; 5] = [
         Self::Play,
-        Self::Graphics,
         Self::Worlds,
+        Self::Graphics,
         Self::Storage,
         Self::Console,
     ];
 
     const fn label(self) -> &'static str {
         match self {
-            Self::Play => "▶  Jugar",
-            Self::Graphics => "⚙  Ajustes Gráficos",
-            Self::Worlds => "🌍  Mundos",
-            Self::Storage => "💾  Almacenamiento Rust",
-            Self::Console => "🖥  Consola / Logs",
+            Self::Play => "Jugar",
+            Self::Worlds => "Mundos",
+            Self::Graphics => "Gráficos",
+            Self::Storage => "Disco Rust",
+            Self::Console => "Consola",
+        }
+    }
+
+    const fn icon_kind(self) -> SidebarIconKind {
+        match self {
+            Self::Play => SidebarIconKind::Play,
+            Self::Worlds => SidebarIconKind::Worlds,
+            Self::Graphics => SidebarIconKind::Graphics,
+            Self::Storage => SidebarIconKind::Storage,
+            Self::Console => SidebarIconKind::Console,
+        }
+    }
+
+    fn parse_cli(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "play" | "jugar" => Some(Self::Play),
+            "worlds" | "mundos" => Some(Self::Worlds),
+            "graphics" | "graficos" => Some(Self::Graphics),
+            "storage" | "disco" => Some(Self::Storage),
+            "console" | "consola" => Some(Self::Console),
+            _ => None,
         }
     }
 }
@@ -75,7 +111,7 @@ struct LauncherPreferences {
 impl Default for LauncherPreferences {
     fn default() -> Self {
         Self {
-            profile_name: "RX 9060 XT High".to_string(),
+            profile_name: preset_profile_label(GraphicsPreset::High).to_string(),
             world_name: "vox-world".to_string(),
             seed: 2026,
             start_biome: None,
@@ -101,14 +137,55 @@ impl LauncherPreferences {
     }
 }
 
+/// Etiqueta completa de perfil gráfico (orientada a rendimiento universal en cualquier equipo).
 fn preset_profile_label(preset: GraphicsPreset) -> &'static str {
     match preset {
-        GraphicsPreset::Low => "Alto Rendimiento (Low)",
-        GraphicsPreset::Medium => "Balanceado (Medium)",
-        GraphicsPreset::High => "RX 9060 XT High",
-        GraphicsPreset::Ultra => "RX 9060 XT Ultra RTGI",
-        GraphicsPreset::Extreme => "RX 9060 XT Extreme",
+        GraphicsPreset::Low => "Bajo (Portátil / Máx. FPS)",
+        GraphicsPreset::Medium => "Medio (Equilibrado)",
+        GraphicsPreset::High => "Alto (RTGI)",
+        GraphicsPreset::Ultra => "Ultra",
+        GraphicsPreset::Extreme => "Extremo (RX 9060 XT)",
     }
+}
+
+/// Etiqueta compacta para la barra rápida sobre el paisaje hero.
+fn preset_short_label(preset: GraphicsPreset) -> &'static str {
+    match preset {
+        GraphicsPreset::Low => "Bajo (Máx. FPS)",
+        GraphicsPreset::Medium => "Medio",
+        GraphicsPreset::High => "Alto (RTGI)",
+        GraphicsPreset::Ultra => "Ultra",
+        GraphicsPreset::Extreme => "Extremo",
+    }
+}
+
+/// Descripción amigable de rendimiento universal para tooltips de preset.
+fn preset_tooltip(preset: GraphicsPreset) -> &'static str {
+    match preset {
+        GraphicsPreset::Low => {
+            "Portátil / GPU integrada: omite RTGI, sombras DDA, MSAA y bloom (0% costo GPU) para máximos FPS."
+        }
+        GraphicsPreset::Medium => {
+            "Equilibrado: 2x MSAA, sombras solares DDA y Probe RTGI ligero para gran fluidez."
+        }
+        GraphicsPreset::High => {
+            "Cinemático: 4x MSAA, sombras solares DDA, Probe RTGI completo y agua cristalina."
+        }
+        GraphicsPreset::Ultra => {
+            "Alta distancia: 11 chunks, 4x MSAA y actualizaciones densas de iluminación global RTGI."
+        }
+        GraphicsPreset::Extreme => {
+            "RX 9060 XT Extremo: 14 chunks, 256 pasos DDA y detalle máximo de horizonte."
+        }
+    }
+}
+
+/// Estado de captura automática de vista previa (`--capture-preview <ruta.png>`).
+struct CapturePreviewState {
+    output_path: PathBuf,
+    frame_count: u32,
+    requested: bool,
+    saved: bool,
 }
 
 struct VoxLauncherApp {
@@ -121,6 +198,9 @@ struct VoxLauncherApp {
     prefs: LauncherPreferences,
     seed_input: String,
     active_tab: LauncherTab,
+
+    // Arte procedural en caché (construido una sola vez, cero realojamientos por frame)
+    art: LauncherArt,
 
     // Mundos
     worlds: Vec<SavedWorldEntry>,
@@ -143,13 +223,20 @@ struct VoxLauncherApp {
     audit_in_progress: bool,
     storage_status_msg: Option<(String, Color32)>,
 
-    // Mensajes de feedback
+    // Feedback general y reloj de animación
     status_banner: Option<(String, Color32)>,
     app_start: Instant,
+    capture_preview: Option<CapturePreviewState>,
 }
 
 impl VoxLauncherApp {
-    fn new(project_root: PathBuf, rust_root: PathBuf) -> Self {
+    fn new(
+        ctx: &egui::Context,
+        project_root: PathBuf,
+        rust_root: PathBuf,
+        initial_tab: LauncherTab,
+        capture_preview_path: Option<PathBuf>,
+    ) -> Self {
         let paths = PortablePaths::from_root(project_root.join(".vox-data"));
         let _ = paths.ensure_dirs();
         let settings_path = GameSettings::default_settings_path(&paths);
@@ -166,6 +253,14 @@ impl VoxLauncherApp {
         let client_binary = locate_vox_client(&rust_root);
         let (log_tx, log_rx) = mpsc::channel();
         let app_start = Instant::now();
+        let art = LauncherArt::build(ctx);
+
+        let capture_preview = capture_preview_path.map(|output_path| CapturePreviewState {
+            output_path,
+            frame_count: 0,
+            requested: false,
+            saved: false,
+        });
 
         let mut app = Self {
             project_root,
@@ -176,7 +271,8 @@ impl VoxLauncherApp {
             settings,
             prefs,
             seed_input,
-            active_tab: LauncherTab::Play,
+            active_tab: initial_tab,
+            art,
             worlds,
             new_world_name: String::new(),
             new_world_seed: random_seed(2026).to_string(),
@@ -194,12 +290,13 @@ impl VoxLauncherApp {
             storage_status_msg: None,
             status_banner: None,
             app_start,
+            capture_preview,
         };
 
         app.push_log(
             LogLevel::System,
             format!(
-                "Vox Launcher iniciado | Proyecto: {} | Toolchain: {}",
+                "Vox Launcher iniciado | Proyecto: {} | Entorno Rust: {}",
                 app.project_root.display(),
                 app.rust_root.display()
             ),
@@ -207,7 +304,7 @@ impl VoxLauncherApp {
         if let Some(bin) = &app.client_binary {
             app.push_log(
                 LogLevel::System,
-                format!("Cliente detectado ({}): {}", bin.build_kind, bin.path.display()),
+                format!("Cliente listo ({}): {}", bin.build_kind, bin.path.display()),
             );
         } else {
             app.push_log(
@@ -242,6 +339,18 @@ impl VoxLauncherApp {
             .map_err(|e| format!("Error al guardar settings.toml: {e}"))
     }
 
+    fn apply_preset(&mut self, preset: GraphicsPreset) {
+        let prev_time = self.settings.graphics.time_of_day;
+        let prev_auto = self.settings.graphics.auto_day_cycle;
+        let prev_fov = self.settings.graphics.fov_deg;
+        self.settings.graphics = GraphicsSettings::from_preset(preset);
+        self.settings.graphics.time_of_day = prev_time;
+        self.settings.graphics.auto_day_cycle = prev_auto;
+        self.settings.graphics.fov_deg = prev_fov;
+        self.prefs.profile_name = preset_profile_label(preset).to_string();
+        let _ = self.save_settings_and_prefs();
+    }
+
     fn trigger_disk_audit(&mut self) {
         if self.audit_in_progress {
             return;
@@ -258,7 +367,6 @@ impl VoxLauncherApp {
     }
 
     fn poll_background_tasks(&mut self) {
-        // Recoger líneas de consola del proceso cliente
         while let Ok(line) = self.log_rx.try_recv() {
             self.logs.push(line);
             if self.logs.len() > MAX_LOG_LINES {
@@ -266,7 +374,6 @@ impl VoxLauncherApp {
             }
         }
 
-        // Comprobar si vox-client terminó
         let finished_status = if let Some(running) = &mut self.running_client {
             match running.child.try_wait() {
                 Ok(Some(status)) => Some((running.world_name.clone(), status.to_string())),
@@ -285,7 +392,6 @@ impl VoxLauncherApp {
             self.worlds = scan_worlds(&self.paths.saves);
         }
 
-        // Recoger auditoría de disco en segundo plano
         if let Some(rx) = &self.audit_rx
             && let Ok(report) = rx.try_recv()
         {
@@ -295,11 +401,65 @@ impl VoxLauncherApp {
         }
     }
 
+    fn handle_capture_preview(&mut self, ctx: &egui::Context) {
+        let Some(cap) = &mut self.capture_preview else {
+            return;
+        };
+        if cap.saved {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        // Comprobar si ya llegó el evento Screenshot desde eframe/wgpu
+        let screenshot_img = ctx.input(|i| {
+            i.events.iter().find_map(|ev| match ev {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+
+        if let Some(image) = screenshot_img {
+            match save_color_image_png(&cap.output_path, &image) {
+                Ok(()) => {
+                    tracing::info!(
+                        "[LAUNCHER PREVIEW SAVED] {} ({}x{})",
+                        cap.output_path.display(),
+                        image.width(),
+                        image.height()
+                    );
+                }
+                Err(err) => {
+                    tracing::error!("[LAUNCHER PREVIEW FAIL] {err}");
+                }
+            }
+            cap.saved = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        cap.frame_count = cap.frame_count.saturating_add(1);
+        let waiting_for_audit =
+            self.active_tab == LauncherTab::Storage && self.audit_in_progress && cap.frame_count < 90;
+        if !cap.requested && cap.frame_count >= 6 && !waiting_for_audit {
+            cap.requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        } else if cap.frame_count >= 150 {
+            tracing::error!(
+                "[LAUNCHER PREVIEW TIMEOUT] No se recibió captura tras {} frames.",
+                cap.frame_count
+            );
+            cap.saved = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        ctx.request_repaint();
+    }
+
     fn launch_world(&mut self, world_name: String, seed: u64, start_biome: Option<BiomeId>) {
         if self.running_client.is_some() {
             self.status_banner = Some((
-                "Ya hay una instancia de Vox Engine en ejecución.".to_string(),
-                VoxPalette::WARNING,
+                "Ya hay una partida de Vox en ejecución.".to_string(),
+                MeadowPalette::SUN_GOLD,
             ));
             return;
         }
@@ -310,15 +470,17 @@ impl VoxLauncherApp {
         self.seed_input = seed.to_string();
 
         if let Err(err) = self.save_settings_and_prefs() {
-            self.status_banner = Some((err.clone(), VoxPalette::DANGER));
+            self.status_banner = Some((err.clone(), MeadowPalette::TERRACOTTA_TEXT));
             self.push_log(LogLevel::Error, err);
             return;
         }
 
         self.client_binary = locate_vox_client(&self.rust_root);
         let Some(binary) = self.client_binary.clone() else {
-            let msg = "No se encontró vox-client.exe. Compílalo primero con `cargo build --release -p vox-client`.".to_string();
-            self.status_banner = Some((msg.clone(), VoxPalette::DANGER));
+            let msg =
+                "No se encontró vox-client.exe. Compílalo con `cargo build --release -p vox-client`."
+                    .to_string();
+            self.status_banner = Some((msg.clone(), MeadowPalette::TERRACOTTA_TEXT));
             self.push_log(LogLevel::Error, msg);
             return;
         };
@@ -339,15 +501,15 @@ impl VoxLauncherApp {
         ) {
             Ok(running) => {
                 let msg = format!(
-                    "Vox Engine lanzado ({}, PID {}) — Mundo '{}'",
+                    "Vox iniciado ({}, PID {}) — '{}'",
                     binary.build_kind, running.pid, running.world_name
                 );
-                self.status_banner = Some((msg, VoxPalette::SUCCESS));
+                self.status_banner = Some((msg, MeadowPalette::MOSS_TEXT));
                 self.running_client = Some(running);
             }
             Err(err) => {
                 let msg = format!("Error al lanzar {}: {err}", binary.path.display());
-                self.status_banner = Some((msg.clone(), VoxPalette::DANGER));
+                self.status_banner = Some((msg.clone(), MeadowPalette::TERRACOTTA_TEXT));
                 self.push_log(LogLevel::Error, msg);
             }
         }
@@ -361,613 +523,722 @@ impl VoxLauncherApp {
                 LogLevel::System,
                 format!("Proceso vox-client (PID {}) detenido por el usuario.", running.pid),
             );
-            self.status_banner = Some(("Instancia detenida.".to_string(), VoxPalette::WARNING));
+            self.status_banner = Some(("Partida detenida.".to_string(), MeadowPalette::SUN_GOLD));
         }
     }
+
+    // ========================================================================
+    //  Barra Lateral de Roble Tallado y Pasto Colgante
+    // ========================================================================
 
     fn draw_sidebar(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("vox_launcher_sidebar")
+        egui::SidePanel::left("vox_launcher_oak_sidebar")
             .resizable(false)
-            .exact_width(226.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(VoxPalette::BG_PANEL_SOLID)
-                    .stroke(Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::same(16)),
-            )
+            .exact_width(SIDEBAR_WIDTH)
+            .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                // Marca VOX
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
-                    let p = ui.painter();
-                    p.rect_filled(rect, CornerRadius::same(7), VoxPalette::ACCENT_TEAL_BG);
-                    p.rect_stroke(
-                        rect,
-                        CornerRadius::same(7),
-                        Stroke::new(1.5_f32, VoxPalette::ACCENT_TEAL),
-                        StrokeKind::Inside,
-                    );
-                    p.text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        "V",
-                        FontId::proportional(17.0),
-                        VoxPalette::ACCENT_TEAL,
-                    );
+                let full_rect = ui.max_rect();
+                paint_oak_sidebar_background(ui.painter(), full_rect, &self.art.grass_trim);
 
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(
-                            egui::RichText::new("VOX LAUNCHER")
-                                .size(15.0)
-                                .strong()
-                                .color(VoxPalette::TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            egui::RichText::new("Engine v2 • Pure Rust")
-                                .size(10.5)
-                                .color(VoxPalette::TEXT_MUTED),
-                        );
-                    });
-                });
-
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(10.0);
-
-                for tab in LauncherTab::ALL {
-                    let active = self.active_tab == tab;
-                    let text_color = if active {
-                        Color32::WHITE
-                    } else {
-                        VoxPalette::TEXT_SECONDARY
-                    };
-                    let btn = egui::Button::new(
-                        egui::RichText::new(tab.label())
-                            .size(13.5)
-                            .strong()
-                            .color(text_color),
-                    )
-                    .min_size(Vec2::new(ui.available_width(), 38.0))
-                    .fill(if active {
-                        VoxPalette::ACCENT_TEAL_BG
-                    } else {
-                        Color32::TRANSPARENT
+                egui::Frame::NONE
+                    .inner_margin(Margin {
+                        left: 14,
+                        right: 16,
+                        top: 26,
+                        bottom: 14,
                     })
-                    .stroke(Stroke::new(
-                        if active { 1.3 } else { 0.0_f32 },
-                        if active {
-                            VoxPalette::ACCENT_TEAL
-                        } else {
-                            Color32::TRANSPARENT
-                        },
-                    ));
-                    if ui.add(btn).clicked() {
-                        self.active_tab = tab;
-                    }
-                    ui.add_space(4.0);
-                }
+                    .show(ui, |ui| {
+                        // Emblema 3D Bloque de Pasto + Nombre VOX
+                        ui.horizontal(|ui| {
+                            let (emblem_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(44.0), egui::Sense::hover());
+                            ui.painter().image(
+                                self.art.grass_emblem.id(),
+                                emblem_rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
 
-                // Panel de estado inferior del Sidebar
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    card_frame().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if let Some(running) = &self.running_client {
-                            let secs = running.started_at.elapsed().as_secs();
-                            pill_badge(
-                                ui,
-                                "EN EJECUCIÓN",
-                                VoxPalette::SUCCESS,
-                                Color32::from_rgba_unmultiplied(16, 84, 58, 180),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} • PID {} ({}s)",
-                                    running.world_name, running.pid, secs
-                                ))
-                                .monospace()
-                                .size(11.0)
-                                .color(VoxPalette::TEXT_SECONDARY),
-                            );
+                            ui.add_space(2.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.add_space(3.0);
+                                ui.label(
+                                    egui::RichText::new("VOX")
+                                        .size(21.0)
+                                        .strong()
+                                        .color(MeadowPalette::CREAM_TEXT),
+                                );
+                                ui.label(
+                                    egui::RichText::new("Aventura Voxel")
+                                        .size(11.5)
+                                        .color(MeadowPalette::MOSS_TEXT),
+                                );
+                            });
+                        });
+
+                        ui.add_space(12.0);
+                        // Separador tallado en madera
+                        let (sep_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 4.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(sep_rect.min.x, sep_rect.center().y),
+                                Pos2::new(sep_rect.max.x, sep_rect.center().y),
+                            ],
+                            Stroke::new(1.5_f32, MeadowPalette::OAK_BARK),
+                        );
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(sep_rect.min.x, sep_rect.center().y + 1.5),
+                                Pos2::new(sep_rect.max.x, sep_rect.center().y + 1.5),
+                            ],
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(140, 102, 64, 70)),
+                        );
+                        ui.add_space(10.0);
+
+                        // Placas táctiles de navegación
+                        for tab in LauncherTab::ALL {
+                            let active = self.active_tab == tab;
+                            let icon = self.art.tab_icon(tab.icon_kind());
+                            if sidebar_nav_plaque(ui, icon, tab.label(), active).clicked() {
+                                self.active_tab = tab;
+                            }
                             ui.add_space(6.0);
-                            if ui.small_button("⏹ Detener cliente").clicked() {
-                                self.stop_running_client();
-                            }
-                        } else {
-                            ui.label(
-                                egui::RichText::new("ESTADO DEL CLIENTE")
-                                    .size(10.0)
-                                    .strong()
-                                    .color(VoxPalette::TEXT_MUTED),
-                            );
-                            match &self.client_binary {
-                                Some(bin) => {
-                                    pill_badge(
-                                        ui,
-                                        &format!("Listo ({})", bin.build_kind),
-                                        VoxPalette::ACCENT_TEAL,
-                                        VoxPalette::ACCENT_TEAL_BG,
-                                    );
-                                }
-                                None => {
-                                    pill_badge(
-                                        ui,
-                                        "Sin compilar",
-                                        VoxPalette::WARNING,
-                                        VoxPalette::ACCENT_AMBER_BG,
-                                    );
-                                }
-                            }
-                            ui.add_space(3.0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Preset: {}",
-                                    self.settings.graphics.preset.display_name()
-                                ))
-                                .size(11.0)
-                                .color(VoxPalette::TEXT_SECONDARY),
-                            );
                         }
+
+                        // Medallón inferior compacto de piedra tallada anclado al pie del sidebar
+                        let status_h = if self.running_client.is_some() {
+                            98.0
+                        } else {
+                            76.0
+                        };
+                        let spacer_h = (ui.available_height() - status_h).max(12.0);
+                        ui.add_space(spacer_h);
+
+                        let (box_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), status_h),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(
+                            box_rect,
+                            CornerRadius::same(3),
+                            MeadowPalette::STONE_DEEP,
+                        );
+                        paint_bevel_border(
+                            ui.painter(),
+                            box_rect,
+                            MeadowPalette::OAK_BARK,
+                            Color32::from_rgb(76, 56, 38),
+                            MeadowPalette::OAK_BARK,
+                            1.2,
+                        );
+
+                        let inner_box = box_rect.shrink2(Vec2::new(11.0, 9.0));
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_box), |ui| {
+                            if let Some(running) = &self.running_client {
+                                let secs = running.started_at.elapsed().as_secs();
+                                ui.horizontal(|ui| {
+                                    let (dot, _) = ui.allocate_exact_size(
+                                        Vec2::splat(9.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        dot.center(),
+                                        4.0,
+                                        MeadowPalette::GRASS_SUNLIT,
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("Jugando")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(MeadowPalette::MOSS_TEXT),
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} ({}s)",
+                                        running.world_name, secs
+                                    ))
+                                    .size(11.0)
+                                    .color(MeadowPalette::PARCHMENT_TEXT),
+                                );
+                                ui.add_space(5.0);
+                                if terracotta_button(ui, "Detener", true).clicked() {
+                                    self.stop_running_client();
+                                }
+                            } else {
+                                ui.horizontal(|ui| {
+                                    let (dot, _) = ui.allocate_exact_size(
+                                        Vec2::splat(9.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let dot_col = if self.client_binary.is_some() {
+                                        MeadowPalette::GRASS_BRIGHT
+                                    } else {
+                                        MeadowPalette::SUN_GOLD
+                                    };
+                                    ui.painter().circle_filled(dot.center(), 4.0, dot_col);
+                                    let status_txt = match &self.client_binary {
+                                        Some(bin) => format!("Listo ({})", bin.build_kind),
+                                        None => "Sin compilar".to_string(),
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(status_txt)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(MeadowPalette::CREAM_TEXT),
+                                    );
+                                });
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Calidad: {}",
+                                        preset_short_label(self.settings.graphics.preset)
+                                    ))
+                                    .size(11.0)
+                                    .color(MeadowPalette::PARCHMENT_TEXT),
+                                );
+                                let mode_tag = if !self.settings.graphics.probe_gi_enabled
+                                    && !self.settings.graphics.rt_sun_shadows
+                                {
+                                    "Modo Ultra-Ligero"
+                                } else if self.settings.graphics.probe_gi_enabled {
+                                    "RTGI + Sombras DDA"
+                                } else {
+                                    "Sombras Solares DDA"
+                                };
+                                ui.label(
+                                    egui::RichText::new(mode_tag)
+                                        .size(10.5)
+                                        .color(MeadowPalette::MUTED_EARTH),
+                                );
+                            }
+                        });
                     });
-                });
             });
     }
+
+    // ========================================================================
+    //  Pestaña Principal "Jugar" — Paisaje Pradera Voxel + Launch Dock Pasto
+    // ========================================================================
 
     fn draw_play_tab(&mut self, ui: &mut egui::Ui) {
-        // 1. Hero Banner "VOX ENGINE"
-        draw_hero_banner(ui, self.client_binary.as_ref());
-        ui.add_space(12.0);
+        let avail = ui.available_size();
+        let hero_h = (avail.y * 0.61).clamp(320.0, 445.0);
+        let dock_h = (avail.y - hero_h).max(228.0);
 
-        if let Some((msg, color)) = &self.status_banner {
-            egui::Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28))
-                .stroke(Stroke::new(1.0_f32, *color))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new(msg).color(*color).strong());
-                });
-            ui.add_space(10.0);
+        // 1. Paisaje Hero a sangre completa (Pradera Voxel Soleada + Animación 60 FPS)
+        let (hero_rect, _) =
+            ui.allocate_exact_size(Vec2::new(avail.x, hero_h), egui::Sense::hover());
+
+        {
+            let p = ui.painter();
+            // Ilustración pixel-art nítida cubriendo toda el área hero
+            p.image(
+                self.art.meadow_hero.id(),
+                hero_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+
+            // Animación en vivo: nubes voxel, destellos en el agua y polen dorado
+            let anim_t = if self.capture_preview.is_some() {
+                4.2
+            } else {
+                self.app_start.elapsed().as_secs_f32()
+            };
+            paint_animated_meadow_overlay(p, hero_rect, anim_t);
+
+            // Emblema 3D Bloque de Pasto + Logotipo Pixel-Art "VOX" coronado con pasto
+            let crest_pos = Pos2::new(hero_rect.min.x + 24.0, hero_rect.min.y + 18.0);
+            let emblem_rect = Rect::from_min_size(crest_pos, Vec2::splat(66.0));
+            p.image(
+                self.art.grass_emblem.id(),
+                emblem_rect.translate(Vec2::new(2.0, 3.0)),
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::from_black_alpha(110),
+            );
+            p.image(
+                self.art.grass_emblem.id(),
+                emblem_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+
+            // Logotipo "VOX" tallado con pasto (relación ~150x57 escalada con nitidez)
+            let title_size = Vec2::new(178.0, 68.0);
+            let title_rect = Rect::from_min_size(
+                Pos2::new(emblem_rect.max.x + 8.0, crest_pos.y - 2.0),
+                title_size,
+            );
+            p.image(
+                self.art.vox_title.id(),
+                title_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+
+            // Cinta de madera cálida bajo el título
+            let ribbon_rect = Rect::from_min_size(
+                Pos2::new(crest_pos.x + 4.0, emblem_rect.max.y + 6.0),
+                Vec2::new(244.0, 24.0),
+            );
+            p.rect_filled(
+                ribbon_rect,
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(28, 20, 14, 198),
+            );
+            paint_bevel_border(
+                p,
+                ribbon_rect,
+                Color32::from_rgba_unmultiplied(156, 120, 76, 160),
+                MeadowPalette::OAK_BARK,
+                MeadowPalette::OAK_BARK,
+                1.0,
+            );
+            p.text(
+                ribbon_rect.center(),
+                Align2::CENTER_CENTER,
+                "Explora 24 biomas en mundo abierto",
+                FontId::proportional(12.0),
+                MeadowPalette::CREAM_TEXT,
+            );
         }
 
-        // 2. Perfil Activo y Selector de Preset Gráfico
-        card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("PERFIL Y PRESET GRÁFICO ACTIVO")
-                        .size(11.5)
-                        .strong()
-                        .color(VoxPalette::ACCENT_TEAL),
+        // Placa flotante compacta en la esquina superior derecha (Mundo y Bioma activos)
+        {
+            let p = ui.painter();
+            let biome_name = self
+                .prefs
+                .start_biome
+                .map(|b| b.display_name())
+                .unwrap_or("Pradera natural");
+            let pill_text = format!("{}  •  {}", self.prefs.world_name, biome_name);
+            let pill_font = FontId::proportional(12.5);
+            let galley = p.layout_no_wrap(pill_text.clone(), pill_font.clone(), MeadowPalette::CREAM_TEXT);
+            let pill_w = (galley.size().x + 48.0).clamp(150.0, 380.0);
+            let pill_h = 30.0;
+            let pill_rect = Rect::from_min_size(
+                Pos2::new(hero_rect.max.x - 20.0 - pill_w, hero_rect.min.y + 18.0),
+                Vec2::new(pill_w, pill_h),
+            );
+            p.rect_filled(
+                pill_rect,
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(28, 20, 14, 215),
+            );
+            paint_bevel_border(
+                p,
+                pill_rect,
+                Color32::from_rgba_unmultiplied(150, 114, 72, 170),
+                MeadowPalette::OAK_BARK,
+                MeadowPalette::OAK_BARK,
+                1.0,
+            );
+            let icon_rect = Rect::from_center_size(
+                Pos2::new(pill_rect.min.x + 19.0, pill_rect.center().y),
+                Vec2::splat(20.0),
+            );
+            if let Some(biome) = self.prefs.start_biome {
+                paint_voxel_icon(ui.ctx(), p, icon_rect, biome_signature_voxel(biome));
+            } else {
+                p.image(
+                    grass_crest_texture(ui.ctx()),
+                    icon_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            }
+            p.text(
+                Pos2::new(icon_rect.max.x + 7.0, pill_rect.center().y),
+                Align2::LEFT_CENTER,
+                pill_text,
+                pill_font,
+                MeadowPalette::CREAM_TEXT,
+            );
+        }
+
+        // Barra flotante de Selector Rápido de Presets sobre la parte inferior de la pradera
+        let preset_bar_rect = Rect::from_min_max(
+            Pos2::new(hero_rect.min.x + 20.0, hero_rect.max.y - 54.0),
+            Pos2::new(hero_rect.max.x - 20.0, hero_rect.max.y - 12.0),
+        );
+        ui.painter().rect_filled(
+            preset_bar_rect,
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(26, 20, 14, 218),
+        );
+        paint_bevel_border(
+            ui.painter(),
+            preset_bar_rect,
+            Color32::from_rgba_unmultiplied(140, 108, 70, 155),
+            MeadowPalette::OAK_BARK,
+            MeadowPalette::OAK_BARK,
+            1.2,
+        );
+
+        let mut picked_preset: Option<GraphicsPreset> = None;
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(preset_bar_rect.shrink2(Vec2::new(10.0, 5.0))),
+            |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
-                        egui::RichText::new(format!(
-                            "MSAA {}x • {} chunks • RTGI {}",
-                            self.settings.graphics.msaa_samples,
-                            self.settings.graphics.render_distance_chunks,
-                            if self.settings.graphics.probe_gi_enabled {
-                                "ON"
-                            } else {
-                                "OFF"
-                            }
-                        ))
-                        .monospace()
-                        .size(11.0)
-                        .color(VoxPalette::TEXT_SECONDARY),
-                    );
-                });
-            });
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                for preset in GraphicsPreset::ALL {
-                    let selected = self.settings.graphics.preset == preset;
-                    let label = preset_profile_label(preset);
-                    let btn = egui::Button::new(
-                        egui::RichText::new(label)
-                            .size(12.5)
+                        egui::RichText::new("Calidad:")
+                            .size(12.0)
                             .strong()
-                            .color(if selected {
-                                Color32::WHITE
-                            } else {
-                                VoxPalette::TEXT_SECONDARY
-                            }),
-                    )
-                    .fill(if selected {
-                        VoxPalette::ACCENT_TEAL_BG
-                    } else {
-                        VoxPalette::BG_INPUT
-                    })
-                    .stroke(Stroke::new(
-                        if selected { 1.4 } else { 1.0_f32 },
-                        if selected {
-                            VoxPalette::ACCENT_TEAL
-                        } else {
-                            VoxPalette::BORDER_SUBTLE
-                        },
-                    ));
-                    if ui.add(btn).clicked() {
-                        let prev_time = self.settings.graphics.time_of_day;
-                        let prev_auto = self.settings.graphics.auto_day_cycle;
-                        self.settings.graphics = GraphicsSettings::from_preset(preset);
-                        self.settings.graphics.time_of_day = prev_time;
-                        self.settings.graphics.auto_day_cycle = prev_auto;
-                        self.prefs.profile_name = label.to_string();
-                        let _ = self.save_settings_and_prefs();
+                            .color(MeadowPalette::PARCHMENT_TEXT),
+                    );
+                    for preset in GraphicsPreset::ALL {
+                        let selected = self.settings.graphics.preset == preset;
+                        let resp = oak_button(ui, preset_short_label(preset), selected)
+                            .on_hover_text(preset_tooltip(preset));
+                        if resp.clicked() {
+                            picked_preset = Some(preset);
+                        }
                     }
+
+                    if avail.x >= 740.0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let g = &self.settings.graphics;
+                            let spec = if !g.probe_gi_enabled && !g.rt_sun_shadows {
+                                format!("{} chunks • Ultra-Ligero", g.render_distance_chunks)
+                            } else {
+                                format!(
+                                    "{}x MSAA • {} ch • {}",
+                                    g.msaa_samples,
+                                    g.render_distance_chunks,
+                                    if g.probe_gi_enabled { "RTGI" } else { "DDA" }
+                                )
+                            };
+                            ui.label(
+                                egui::RichText::new(spec)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(MeadowPalette::SUN_GOLD),
+                            );
+                        });
+                    }
+                });
+            },
+        );
+        if let Some(preset) = picked_preset {
+            self.apply_preset(preset);
+        }
+
+        // 2. Launch Dock Inferior de Piedra Tallada Coronado con Pasto Colgante
+        let (dock_rect, _) =
+            ui.allocate_exact_size(Vec2::new(avail.x, dock_h), egui::Sense::hover());
+
+        {
+            let p = ui.painter();
+            // Fondo de piedra cálida con sutil patrón de bloques tallados
+            p.rect_filled(dock_rect, CornerRadius::ZERO, MeadowPalette::STONE_DARK);
+            let brick_line = Color32::from_rgba_unmultiplied(16, 12, 9, 75);
+            let brick_hi = Color32::from_rgba_unmultiplied(110, 92, 70, 18);
+            let mut row_y = dock_rect.min.y + 38.0;
+            let mut row_idx = 0usize;
+            while row_y < dock_rect.max.y {
+                p.line_segment(
+                    [Pos2::new(dock_rect.min.x, row_y), Pos2::new(dock_rect.max.x, row_y)],
+                    Stroke::new(1.0_f32, brick_line),
+                );
+                p.line_segment(
+                    [
+                        Pos2::new(dock_rect.min.x, row_y + 1.0),
+                        Pos2::new(dock_rect.max.x, row_y + 1.0),
+                    ],
+                    Stroke::new(1.0_f32, brick_hi),
+                );
+                let offset = if row_idx.is_multiple_of(2) { 42.0 } else { 96.0 };
+                let mut col_x = dock_rect.min.x + offset;
+                while col_x < dock_rect.max.x {
+                    p.line_segment(
+                        [Pos2::new(col_x, row_y), Pos2::new(col_x, (row_y + 36.0).min(dock_rect.max.y))],
+                        Stroke::new(1.0_f32, brick_line),
+                    );
+                    col_x += 116.0;
+                }
+                row_y += 36.0;
+                row_idx += 1;
+            }
+
+            // Borde superior de tierra/roca + pasto pixel-art colgando sobre el dock
+            p.line_segment(
+                [dock_rect.left_top(), dock_rect.right_top()],
+                Stroke::new(3.0_f32, MeadowPalette::OAK_BARK),
+            );
+            paint_tiled_grass_trim(
+                p,
+                &self.art.grass_trim,
+                dock_rect.min.x,
+                dock_rect.max.x,
+                dock_rect.min.y - 5.0,
+                22.0,
+            );
+        }
+
+        // Contenido del Launch Dock en dos columnas limpias y equilibradas
+        let inner_dock = Rect::from_min_max(
+            Pos2::new(dock_rect.min.x + 22.0, dock_rect.min.y + 24.0),
+            Pos2::new(dock_rect.max.x - 22.0, dock_rect.max.y - 16.0),
+        );
+        let split_gap = 20.0;
+        let left_w = (inner_dock.width() * 0.59).clamp(360.0, 540.0);
+        let left_rect = Rect::from_min_max(
+            inner_dock.min,
+            Pos2::new(inner_dock.min.x + left_w, inner_dock.max.y),
+        );
+        let right_rect = Rect::from_min_max(
+            Pos2::new(left_rect.max.x + split_gap, inner_dock.min.y),
+            inner_dock.max,
+        );
+
+        // Columna izquierda: Mundo, Semilla y Bioma Inicial (24 biomas agrupados)
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+            let v_pad = ((left_rect.height() - 188.0) * 0.45).max(2.0);
+            ui.add_space(v_pad);
+            draw_carved_stone_card(ui, |ui| {
+                vox_section_header(ui, "Tu Aventura");
+                ui.add_space(4.0);
+                egui::Grid::new("vox_launch_dock_grid")
+                    .num_columns(2)
+                    .spacing(Vec2::new(14.0, 9.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Mundo")
+                                .strong()
+                                .color(MeadowPalette::PARCHMENT_TEXT),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.prefs.world_name)
+                                    .desired_width(185.0)
+                                    .hint_text("vox-world"),
+                            );
+                            if !self.worlds.is_empty() {
+                                egui::ComboBox::from_id_salt("vox_dock_saved_worlds")
+                                    .width(120.0)
+                                    .selected_text("Guardados...")
+                                    .show_ui(ui, |ui| {
+                                        for w in &self.worlds {
+                                            if ui
+                                                .selectable_label(
+                                                    self.prefs.world_name == w.folder_name,
+                                                    format!("{} ({})", w.meta.name, w.meta.seed),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.prefs.world_name = w.folder_name.clone();
+                                                self.prefs.seed = w.meta.seed;
+                                                self.seed_input = w.meta.seed.to_string();
+                                                self.prefs.start_biome = w.meta.start_biome;
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(
+                            egui::RichText::new("Semilla")
+                                .strong()
+                                .color(MeadowPalette::PARCHMENT_TEXT),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.seed_input)
+                                    .desired_width(185.0)
+                                    .hint_text("2026"),
+                            );
+                            if oak_icon_button(ui, &self.art.dice_icon, "Generar semilla aleatoria")
+                                .clicked()
+                            {
+                                let next = random_seed(self.prefs.seed);
+                                self.prefs.seed = next;
+                                self.seed_input = next.to_string();
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(
+                            egui::RichText::new("Bioma inicial")
+                                .strong()
+                                .color(MeadowPalette::PARCHMENT_TEXT),
+                        );
+                        draw_grouped_biome_combobox(
+                            ui,
+                            "vox_play_grouped_biome",
+                            265.0,
+                            &mut self.prefs.start_biome,
+                        );
+                        ui.end_row();
+                    });
+
+                ui.add_space(7.0);
+                if let Some(biome) = self.prefs.start_biome {
+                    let col = natural_biome_color(biome.category());
+                    ui.horizontal(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                        paint_voxel_icon(
+                            ui.ctx(),
+                            ui.painter(),
+                            icon_rect,
+                            biome_signature_voxel(biome),
+                        );
+                        meadow_badge(
+                            ui,
+                            biome_category_es(biome.category()),
+                            col,
+                            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 36),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(biome.description())
+                                    .size(11.5)
+                                    .color(MeadowPalette::PARCHMENT_TEXT),
+                            )
+                            .truncate(),
+                        );
+                    });
+                } else {
+                    ui.label(
+                        egui::RichText::new(
+                            "Desactivar RTGI, sombras o bloom omite esos pases GPU (0% costo) para volar en cualquier PC.",
+                        )
+                        .size(11.0)
+                        .color(MeadowPalette::MUTED_EARTH),
+                    );
                 }
             });
         });
 
-        ui.add_space(12.0);
+        // Columna derecha: Botón Gigante 3D de Pasto Esmeralda "JUGAR" + estado
+        let is_running = self.running_client.is_some();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+            ui.vertical_centered(|ui| {
+                let top_pad = ((right_rect.height() - 120.0) * 0.42).max(6.0);
+                ui.add_space(top_pad);
 
-        // 3. Configuración del Mundo, Semilla y Bioma Inicial (24 Biomas)
-        card_frame().show(ui, |ui| {
-            ui.label(
-                egui::RichText::new("CONFIGURACIÓN DE LANZAMIENTO DEL MUNDO")
-                    .size(11.5)
-                    .strong()
-                    .color(VoxPalette::ACCENT_AMBER),
-            );
-            ui.add_space(8.0);
+                let btn_w = right_rect.width().clamp(210.0, 290.0);
+                let play_resp =
+                    hero_grass_play_button(ui, Vec2::new(btn_w, 72.0), is_running, !is_running);
+                if play_resp.clicked() && !is_running {
+                    let seed = parse_seed_or_hash(&self.seed_input, self.prefs.seed);
+                    let world = self.prefs.world_name.clone();
+                    let biome = self.prefs.start_biome;
+                    self.launch_world(world, seed, biome);
+                }
 
-            egui::Grid::new("vox_launcher_play_grid")
-                .num_columns(2)
-                .spacing(Vec2::new(18.0, 10.0))
-                .show(ui, |ui| {
-                    ui.label("Nombre del Mundo");
+                ui.add_space(10.0);
+
+                if is_running {
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.prefs.world_name)
-                                .desired_width(240.0)
-                                .hint_text("vox-world"),
-                        );
-                        if !self.worlds.is_empty() {
-                            egui::ComboBox::from_id_salt("vox_quick_saved_world")
-                                .selected_text("Mundos guardados...")
-                                .show_ui(ui, |ui| {
-                                    for w in &self.worlds {
-                                        if ui
-                                            .selectable_label(
-                                                self.prefs.world_name == w.folder_name,
-                                                format!("{} (Seed {})", w.meta.name, w.meta.seed),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.prefs.world_name = w.folder_name.clone();
-                                            self.prefs.seed = w.meta.seed;
-                                            self.seed_input = w.meta.seed.to_string();
-                                            self.prefs.start_biome = w.meta.start_biome;
-                                        }
-                                    }
-                                });
+                        let sub_w = 186.0;
+                        let pad = ((ui.available_width() - sub_w) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        if oak_button(ui, "Ver Consola", false).clicked() {
+                            self.active_tab = LauncherTab::Console;
+                        }
+                        if terracotta_button(ui, "Detener", true).clicked() {
+                            self.stop_running_client();
                         }
                     });
-                    ui.end_row();
-
-                    ui.label("Semilla del Mundo");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.seed_input)
-                                .desired_width(200.0)
-                                .hint_text("2026"),
-                        );
-                        if ui.button("🎲 Semilla aleatoria").clicked() {
-                            let next = random_seed(self.prefs.seed);
-                            self.prefs.seed = next;
-                            self.seed_input = next.to_string();
+                } else if let Some((msg, col)) = &self.status_banner {
+                    ui.label(
+                        egui::RichText::new(msg)
+                            .size(11.5)
+                            .strong()
+                            .color(*col),
+                    );
+                } else {
+                    match &self.client_binary {
+                        Some(bin) => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Cliente {} listo  •  {}",
+                                    bin.build_kind,
+                                    preset_profile_label(self.settings.graphics.preset)
+                                ))
+                                .size(11.5)
+                                .color(MeadowPalette::PARCHMENT_TEXT),
+                            );
                         }
-                    });
-                    ui.end_row();
-
-                    ui.label("Bioma Inicial (24 Biomas)");
-                    ui.horizontal(|ui| {
-                        let current_label = match self.prefs.start_biome {
-                            None => "Por defecto (Automático)".to_string(),
-                            Some(b) => format!("{} [{}]", b.display_name(), b.category()),
-                        };
-                        egui::ComboBox::from_id_salt("vox_start_biome_combo")
-                            .width(310.0)
-                            .selected_text(current_label)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.prefs.start_biome,
-                                    None,
-                                    "Por defecto (Automático)",
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Falta compilar vox-client.exe")
+                                        .size(11.5)
+                                        .color(MeadowPalette::SUN_GOLD),
                                 );
-                                ui.separator();
-                                for biome in BiomeId::ALL {
-                                    ui.selectable_value(
-                                        &mut self.prefs.start_biome,
-                                        Some(biome),
-                                        format!("{}  —  {}", biome.display_name(), biome.category()),
-                                    );
+                                if oak_button(ui, "Detectar", false).clicked() {
+                                    self.client_binary = locate_vox_client(&self.rust_root);
                                 }
                             });
-                    });
-                    ui.end_row();
-                });
-
-            if let Some(biome) = self.prefs.start_biome {
-                ui.add_space(6.0);
-                let col = biome_category_color(biome.category());
-                ui.horizontal(|ui| {
-                    pill_badge(
-                        ui,
-                        biome.category(),
-                        col,
-                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 34),
-                    );
-                    ui.label(
-                        egui::RichText::new(biome.description())
-                            .size(12.0)
-                            .color(VoxPalette::TEXT_SECONDARY),
-                    );
-                });
-            }
-        });
-
-        ui.add_space(16.0);
-
-        // 4. Botón Principal "▶ LANZAR VOX"
-        let is_running = self.running_client.is_some();
-        ui.horizontal(|ui| {
-            let launch_btn = egui::Button::new(
-                egui::RichText::new(if is_running {
-                    "● VOX EN EJECUCIÓN"
-                } else {
-                    "▶  LANZAR VOX"
-                })
-                .size(18.0)
-                .strong()
-                .color(if is_running {
-                    VoxPalette::TEXT_PRIMARY
-                } else {
-                    VoxPalette::BG_DEEP
-                }),
-            )
-            .min_size(Vec2::new(260.0, 50.0))
-            .corner_radius(CornerRadius::same(10))
-            .fill(if is_running {
-                VoxPalette::ACCENT_TEAL_BG
-            } else {
-                VoxPalette::ACCENT_AMBER
-            })
-            .stroke(Stroke::new(
-                1.5_f32,
-                if is_running {
-                    VoxPalette::ACCENT_TEAL
-                } else {
-                    Color32::from_rgb(255, 214, 118)
-                },
-            ));
-
-            if ui.add_enabled(!is_running, launch_btn).clicked() {
-                let seed = parse_seed_or_hash(&self.seed_input, self.prefs.seed);
-                let world = self.prefs.world_name.clone();
-                let biome = self.prefs.start_biome;
-                self.launch_world(world, seed, biome);
-            }
-
-            ui.add_space(12.0);
-            if is_running {
-                if ui
-                    .add(
-                        egui::Button::new("Ver Consola en vivo")
-                            .min_size(Vec2::new(150.0, 44.0)),
-                    )
-                    .clicked()
-                {
-                    self.active_tab = LauncherTab::Console;
-                }
-            } else if ui
-                .add(
-                    egui::Button::new("🔍 Re-detectar binario")
-                        .min_size(Vec2::new(165.0, 44.0)),
-                )
-                .clicked()
-            {
-                self.client_binary = locate_vox_client(&self.rust_root);
-            }
-        });
-    }
-
-    fn draw_graphics_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("AJUSTES GRÁFICOS Y JUGABILIDAD")
-                    .size(18.0)
-                    .strong()
-                    .color(VoxPalette::TEXT_PRIMARY),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("↺ Restablecer High").clicked() {
-                    self.settings = GameSettings::default();
-                    self.prefs.profile_name =
-                        preset_profile_label(self.settings.graphics.preset).to_string();
-                    let _ = self.save_settings_and_prefs();
-                }
-                if ui.button("💾 Guardar settings.toml").clicked() {
-                    match self.save_settings_and_prefs() {
-                        Ok(()) => {
-                            self.status_banner = Some((
-                                format!("Ajustes guardados en {}", self.settings_path.display()),
-                                VoxPalette::SUCCESS,
-                            ));
-                        }
-                        Err(e) => {
-                            self.status_banner = Some((e, VoxPalette::DANGER));
                         }
                     }
                 }
             });
         });
-
-        ui.label(
-            egui::RichText::new(format!(
-                "Sincronizado 1:1 con el menú ESC in-game → {}",
-                self.settings_path.display()
-            ))
-            .size(11.5)
-            .color(VoxPalette::TEXT_MUTED),
-        );
-        ui.add_space(10.0);
-
-        let mut changed = draw_graphics_settings_editor(ui, &mut self.settings.graphics);
-
-        ui.add_space(8.0);
-        card_frame().show(ui, |ui| {
-            ui.label(
-                egui::RichText::new("CONTROLES Y JUGABILIDAD")
-                    .size(11.5)
-                    .strong()
-                    .color(VoxPalette::ACCENT_TEAL),
-            );
-            ui.add_space(6.0);
-            egui::Grid::new("vox_launcher_gameplay_grid")
-                .num_columns(2)
-                .spacing(Vec2::new(20.0, 10.0))
-                .show(ui, |ui| {
-                    ui.label("Campo de Visión (FOV)");
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut self.settings.graphics.fov_deg, 60.0..=110.0)
-                                .fixed_decimals(0)
-                                .suffix("°"),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
-
-                    ui.label("Sensibilidad del Ratón");
-                    if ui
-                        .add(
-                            egui::Slider::new(
-                                &mut self.settings.gameplay.mouse_sensitivity,
-                                0.1..=5.0,
-                            )
-                            .fixed_decimals(2)
-                            .suffix("x"),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
-
-                    ui.label("Preferencias al iniciar");
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .checkbox(
-                                &mut self.settings.gameplay.start_in_walk_mode,
-                                "Arrancar en Modo Exploración (Físicas + Gancho)",
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .checkbox(&mut self.settings.gameplay.invert_y, "Invertir Y")
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .checkbox(
-                                &mut self.settings.gameplay.show_debug_hud,
-                                "Mostrar HUD F3 por defecto",
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    });
-                    ui.end_row();
-                });
-        });
-
-        if changed {
-            self.prefs.profile_name =
-                preset_profile_label(self.settings.graphics.preset).to_string();
-            let _ = self.save_settings_and_prefs();
-        }
     }
+
+    // ========================================================================
+    //  Pestaña "Mundos" — Tarjetas Visuales con Emblema de Bioma
+    // ========================================================================
 
     fn draw_worlds_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("MUNDOS GUARDADOS")
-                    .size(18.0)
-                    .strong()
-                    .color(VoxPalette::TEXT_PRIMARY),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("🔄 Refrescar").clicked() {
-                    self.worlds = scan_worlds(&self.paths.saves);
-                    self.pending_delete_folder = None;
+        let mut refresh_clicked = false;
+        draw_grass_section_header(
+            ui,
+            &self.art,
+            SidebarIconKind::Worlds,
+            "Mundos Guardados",
+            &format!("Carpeta portable: {}", self.paths.saves.display()),
+            |ui| {
+                if oak_button(ui, "Refrescar", false).clicked() {
+                    refresh_clicked = true;
                 }
-            });
-        });
-        ui.label(
-            egui::RichText::new(format!("Carpeta: {}", self.paths.saves.display()))
-                .size(11.5)
-                .color(VoxPalette::TEXT_MUTED),
+            },
         );
-        ui.add_space(10.0);
+        if refresh_clicked {
+            self.worlds = scan_worlds(&self.paths.saves);
+            self.pending_delete_folder = None;
+        }
+
+        ui.add_space(12.0);
 
         // Formulario Crear Nuevo Mundo
-        card_frame().show(ui, |ui| {
-            ui.label(
-                egui::RichText::new("CREAR NUEVO MUNDO")
-                    .size(11.5)
-                    .strong()
-                    .color(VoxPalette::ACCENT_TEAL),
-            );
-            ui.add_space(6.0);
+        draw_carved_stone_card(ui, |ui| {
+            vox_section_header(ui, "Crear Nuevo Mundo");
+            ui.add_space(5.0);
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_world_name)
-                        .desired_width(180.0)
+                        .desired_width(175.0)
                         .hint_text("Nombre del mundo"),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_world_seed)
-                        .desired_width(130.0)
+                        .desired_width(120.0)
                         .hint_text("Semilla"),
                 );
-                if ui.small_button("🎲").clicked() {
+                if oak_icon_button(ui, &self.art.dice_icon, "Semilla aleatoria").clicked() {
                     let cur = parse_seed_or_hash(&self.new_world_seed, 2026);
                     self.new_world_seed = random_seed(cur).to_string();
                 }
 
-                let biome_label = self
-                    .new_world_biome
-                    .map(|b| b.display_name())
-                    .unwrap_or("Bioma: Auto");
-                egui::ComboBox::from_id_salt("vox_new_world_biome_combo")
-                    .width(210.0)
-                    .selected_text(biome_label)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.new_world_biome, None, "Bioma: Auto");
-                        for b in BiomeId::ALL {
-                            ui.selectable_value(
-                                &mut self.new_world_biome,
-                                Some(b),
-                                b.display_name(),
-                            );
-                        }
-                    });
+                draw_grouped_biome_combobox(
+                    ui,
+                    "vox_new_world_biome_grouped",
+                    210.0,
+                    &mut self.new_world_biome,
+                );
 
-                let create_btn = egui::Button::new(
-                    egui::RichText::new("+ Crear Mundo")
-                        .strong()
-                        .color(VoxPalette::BG_DEEP),
-                )
-                .fill(VoxPalette::ACCENT_TEAL)
-                .stroke(Stroke::NONE);
-                if ui.add(create_btn).clicked() {
+                if grass_action_button(ui, "+ Crear Mundo", true).clicked() {
                     let name = if self.new_world_name.trim().is_empty() {
                         format!("mundo-{}", self.worlds.len() + 1)
                     } else {
@@ -997,25 +1268,26 @@ impl VoxLauncherApp {
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
-        // Lista de mundos guardados
         if self.worlds.is_empty() {
-            card_frame().show(ui, |ui| {
+            draw_carved_stone_card(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(24.0);
+                    ui.add_space(22.0);
                     ui.label(
-                        egui::RichText::new("Aún no hay mundos guardados en .vox-data/saves/")
-                            .color(VoxPalette::TEXT_SECONDARY),
+                        egui::RichText::new("Todavía no hay mundos guardados en .vox-data/saves/")
+                            .size(14.0)
+                            .color(MeadowPalette::CREAM_TEXT),
                     );
+                    ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(
-                            "Crea uno arriba o pulsa LANZAR VOX en la pestaña Jugar.",
+                            "Crea un mundo arriba o pulsa JUGAR en la pestaña principal para comenzar tu aventura.",
                         )
                         .size(12.0)
-                        .color(VoxPalette::TEXT_MUTED),
+                        .color(MeadowPalette::MUTED_EARTH),
                     );
-                    ui.add_space(24.0);
+                    ui.add_space(22.0);
                 });
             });
             return;
@@ -1026,31 +1298,52 @@ impl VoxLauncherApp {
         let mut action_delete: Option<String> = None;
 
         for world in &self.worlds {
-            card_frame().show(ui, |ui| {
+            draw_carved_stone_card(ui, |ui| {
                 ui.horizontal(|ui| {
+                    // Emblema visual pixel-art del bioma del mundo (48×48)
+                    let (crest_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(48.0), egui::Sense::hover());
+                    let crest = self.art.biome_crest(world.meta.start_biome);
+                    ui.painter().image(
+                        crest.id(),
+                        crest_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    paint_bevel_border(
+                        ui.painter(),
+                        crest_rect,
+                        MeadowPalette::OAK_LIGHT,
+                        MeadowPalette::OAK_BARK,
+                        MeadowPalette::OAK_BARK,
+                        1.5,
+                    );
+
+                    ui.add_space(6.0);
+
                     ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 egui::RichText::new(&world.meta.name)
-                                    .size(15.0)
+                                    .size(15.5)
                                     .strong()
-                                    .color(VoxPalette::TEXT_PRIMARY),
+                                    .color(MeadowPalette::CREAM_TEXT),
                             );
-                            pill_badge(
+                            meadow_badge(
                                 ui,
-                                &format!("Seed {}", world.meta.seed),
-                                VoxPalette::ACCENT_TEAL,
-                                VoxPalette::ACCENT_TEAL_BG,
+                                &format!("Semilla {}", world.meta.seed),
+                                MeadowPalette::MOSS_TEXT,
+                                MeadowPalette::MOSS_DARK_BG,
                             );
-                            pill_badge(
+                            meadow_badge(
                                 ui,
                                 &format_bytes(world.size_bytes),
-                                VoxPalette::ACCENT_AMBER,
-                                VoxPalette::ACCENT_AMBER_BG,
+                                MeadowPalette::SUN_GOLD,
+                                MeadowPalette::SUN_GOLD_BG,
                             );
                             if let Some(biome) = world.meta.start_biome {
-                                let c = biome_category_color(biome.category());
-                                pill_badge(
+                                let c = natural_biome_color(biome.category());
+                                meadow_badge(
                                     ui,
                                     biome.display_name(),
                                     c,
@@ -1058,20 +1351,22 @@ impl VoxLauncherApp {
                                 );
                             }
                         });
+                        ui.add_space(2.0);
                         ui.label(
                             egui::RichText::new(format!(
-                                "Carpeta: {} • Chunks delta: {} ({} archivos) • Modo: {} • Hora: {:02.0}h • Pos ({:.0}, {:.0}, {:.0})",
+                                "Carpeta: {}  •  Chunks modificados: {} ({} archivos)  •  {}  •  {:02.0}:00h",
                                 world.folder_name,
                                 world.meta.modified_chunks,
                                 world.chunk_files,
-                                if world.meta.walk_mode { "Físicas" } else { "Vuelo" },
+                                if world.meta.walk_mode {
+                                    "Exploración"
+                                } else {
+                                    "Vuelo libre"
+                                },
                                 world.meta.time_of_day.rem_euclid(24.0),
-                                world.meta.player_pos[0],
-                                world.meta.player_pos[1],
-                                world.meta.player_pos[2]
                             ))
                             .size(11.5)
-                            .color(VoxPalette::TEXT_MUTED),
+                            .color(MeadowPalette::MUTED_EARTH),
                         );
                     });
 
@@ -1079,24 +1374,17 @@ impl VoxLauncherApp {
                         let confirming =
                             self.pending_delete_folder.as_deref() == Some(&world.folder_name);
                         if confirming {
-                            let confirm_btn = egui::Button::new(
-                                egui::RichText::new("Confirmar borrado")
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(VoxPalette::DANGER_BG)
-                            .stroke(Stroke::new(1.0_f32, VoxPalette::DANGER));
-                            if ui.add(confirm_btn).clicked() {
+                            if terracotta_button(ui, "Confirmar", true).clicked() {
                                 action_delete = Some(world.folder_name.clone());
                             }
-                            if ui.small_button("Cancelar").clicked() {
+                            if oak_button(ui, "Cancelar", false).clicked() {
                                 self.pending_delete_folder = None;
                             }
-                        } else if ui.button("🗑 Eliminar").clicked() {
+                        } else if terracotta_button(ui, "Eliminar", true).clicked() {
                             self.pending_delete_folder = Some(world.folder_name.clone());
                         }
 
-                        if ui.button("Seleccionar").clicked() {
+                        if oak_button(ui, "Elegir", false).clicked() {
                             action_select = Some((
                                 world.folder_name.clone(),
                                 world.meta.seed,
@@ -1104,16 +1392,7 @@ impl VoxLauncherApp {
                             ));
                         }
 
-                        let play_btn = egui::Button::new(
-                            egui::RichText::new("▶ Jugar")
-                                .strong()
-                                .color(VoxPalette::BG_DEEP),
-                        )
-                        .fill(VoxPalette::ACCENT_AMBER)
-                        .stroke(Stroke::NONE);
-                        if ui
-                            .add_enabled(self.running_client.is_none(), play_btn)
-                            .clicked()
+                        if grass_action_button(ui, "Jugar", self.running_client.is_none()).clicked()
                         {
                             action_play = Some((
                                 world.folder_name.clone(),
@@ -1124,7 +1403,7 @@ impl VoxLauncherApp {
                     });
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
         }
 
         if let Some((folder, seed, biome)) = action_select {
@@ -1154,148 +1433,277 @@ impl VoxLauncherApp {
         }
     }
 
-    fn draw_storage_tab(&mut self, ui: &mut egui::Ui) {
-        let is_running = self.running_client.is_some();
+    // ========================================================================
+    //  Pestaña "Gráficos" — Sincronizada 1:1 con settings.toml y Menú ESC
+    // ========================================================================
 
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("ALMACENAMIENTO AISLADO RUST")
-                    .size(18.0)
-                    .strong()
-                    .color(VoxPalette::TEXT_PRIMARY),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let refresh_btn = egui::Button::new(if self.audit_in_progress {
-                    "⏳ Escaneando..."
-                } else {
-                    "🔄 Refrescar auditoría"
-                });
-                if ui.add_enabled(!self.audit_in_progress, refresh_btn).clicked() {
-                    self.trigger_disk_audit();
+    fn draw_graphics_tab(&mut self, ui: &mut egui::Ui) {
+        let mut save_clicked = false;
+        let mut reset_low_clicked = false;
+        let mut reset_high_clicked = false;
+
+        draw_grass_section_header(
+            ui,
+            &self.art,
+            SidebarIconKind::Graphics,
+            "Ajustes Gráficos y Jugabilidad",
+            "Sincronizado 1:1 con .vox-data/config/settings.toml y el menú ESC",
+            |ui| {
+                if oak_button(ui, "Restablecer Alto", false).clicked() {
+                    reset_high_clicked = true;
                 }
-
-                let clean_btn = egui::Button::new(
-                    egui::RichText::new("🧹 Limpiar target/")
-                        .strong()
-                        .color(if is_running {
-                            VoxPalette::TEXT_MUTED
-                        } else {
-                            Color32::WHITE
-                        }),
-                )
-                .fill(if is_running {
-                    VoxPalette::BG_CARD
-                } else {
-                    VoxPalette::DANGER_BG
-                })
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if is_running {
-                        VoxPalette::BORDER_SUBTLE
-                    } else {
-                        VoxPalette::DANGER
-                    },
-                ));
-
-                let clean_resp = ui
-                    .add_enabled(!is_running && !self.audit_in_progress, clean_btn)
-                    .on_disabled_hover_text(
-                        "Deshabilitado mientras Vox Engine está en ejecución o escaneando.",
-                    );
-                if clean_resp.clicked() {
-                    match clean_target_dir(&self.rust_root) {
-                        Ok(res) => {
-                            let mut msg = format!(
-                                "Intermedios de target/ limpiados: {} liberados ({} binarios preservados",
-                                format_bytes(res.freed_bytes),
-                                res.preserved_bins
-                            );
-                            if res.skipped_locked > 0 {
-                                msg.push_str(&format!(
-                                    ", {} bloqueados omitidos",
-                                    res.skipped_locked
-                                ));
-                            }
-                            msg.push_str(").");
-                            self.storage_status_msg = Some((msg.clone(), VoxPalette::SUCCESS));
-                            self.push_log(LogLevel::System, msg);
-                            self.client_binary = locate_vox_client(&self.rust_root);
-                            self.trigger_disk_audit();
-                        }
-                        Err(err) => {
-                            let msg = format!("Error al limpiar target/: {err}");
-                            self.storage_status_msg = Some((msg.clone(), VoxPalette::DANGER));
-                            self.push_log(LogLevel::Error, msg);
-                        }
-                    }
+                if oak_button(ui, "Modo Portátil", false).clicked() {
+                    reset_low_clicked = true;
                 }
-            });
-        });
+                if grass_action_button(ui, "Guardar", true).clicked() {
+                    save_clicked = true;
+                }
+            },
+        );
 
-        if let Some((msg, col)) = &self.storage_status_msg {
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(msg).color(*col).strong());
+        if reset_high_clicked {
+            self.settings = GameSettings::default();
+            self.prefs.profile_name = preset_profile_label(self.settings.graphics.preset).to_string();
+            let _ = self.save_settings_and_prefs();
+        }
+        if reset_low_clicked {
+            self.apply_preset(GraphicsPreset::Low);
+        }
+        if save_clicked {
+            match self.save_settings_and_prefs() {
+                Ok(()) => {
+                    self.status_banner = Some((
+                        "Ajustes guardados en settings.toml".to_string(),
+                        MeadowPalette::MOSS_TEXT,
+                    ));
+                }
+                Err(e) => {
+                    self.status_banner = Some((e, MeadowPalette::TERRACOTTA_TEXT));
+                }
+            }
         }
 
         ui.add_space(10.0);
 
+        let mut changed = draw_graphics_settings_editor(ui, &mut self.settings.graphics);
+
+        ui.add_space(10.0);
+        draw_carved_stone_card(ui, |ui| {
+            vox_section_header(ui, "Controles y Cámara");
+            ui.add_space(4.0);
+            egui::Grid::new("vox_launcher_gameplay_grid")
+                .num_columns(2)
+                .min_col_width(220.0)
+                .spacing(Vec2::new(22.0, 9.0))
+                .show(ui, |ui| {
+                    ui.label("Campo de Visión (FOV)");
+                    if vox_nature_slider(
+                        ui,
+                        "vox_launcher_fov_slider",
+                        &mut self.settings.graphics.fov_deg,
+                        60.0..=110.0,
+                        Some(1.0),
+                        |v| format!("{v:.0}°"),
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("Sensibilidad del Ratón");
+                    if vox_nature_slider(
+                        ui,
+                        "vox_launcher_sens_slider",
+                        &mut self.settings.gameplay.mouse_sensitivity,
+                        0.1..=5.0,
+                        Some(0.05),
+                        |v| format!("{v:.2}x"),
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("Opciones al iniciar");
+                    ui.horizontal_wrapped(|ui| {
+                        if vox_nature_checkbox(
+                            ui,
+                            &mut self.settings.gameplay.start_in_walk_mode,
+                            "Iniciar en Exploración (Físicas + Gancho)",
+                        )
+                        .changed()
+                        {
+                            changed = true;
+                        }
+                        if vox_nature_checkbox(
+                            ui,
+                            &mut self.settings.gameplay.invert_y,
+                            "Invertir Eje Y",
+                        )
+                        .changed()
+                        {
+                            changed = true;
+                        }
+                        if vox_nature_checkbox(
+                            ui,
+                            &mut self.settings.gameplay.show_debug_hud,
+                            "Mostrar HUD técnico (F3)",
+                        )
+                        .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                    ui.end_row();
+                });
+        });
+
+        if changed {
+            self.prefs.profile_name =
+                preset_profile_label(self.settings.graphics.preset).to_string();
+            let _ = self.save_settings_and_prefs();
+        }
+    }
+
+    // ========================================================================
+    //  Pestaña "Disco Rust" — Auditoría Visual de C:\VoxRust\ + Limpieza Segura
+    // ========================================================================
+
+    fn draw_storage_tab(&mut self, ui: &mut egui::Ui) {
+        let is_running = self.running_client.is_some();
+        let audit_busy = self.audit_in_progress;
+        let mut trigger_refresh = false;
+        let mut trigger_clean = false;
+
+        draw_grass_section_header(
+            ui,
+            &self.art,
+            SidebarIconKind::Storage,
+            "Almacenamiento Aislado Rust",
+            &format!("Entorno portable en {} — cero archivos fuera del directorio", self.rust_root.display()),
+            |ui| {
+                let refresh_lbl = if audit_busy {
+                    "Escaneando..."
+                } else {
+                    "Refrescar"
+                };
+                if ui
+                    .add_enabled_ui(!audit_busy, |ui| oak_button(ui, refresh_lbl, false))
+                    .inner
+                    .clicked()
+                {
+                    trigger_refresh = true;
+                }
+
+                let clean_resp = terracotta_button(
+                    ui,
+                    "Limpiar temporales de target/",
+                    !is_running && !audit_busy,
+                )
+                .on_disabled_hover_text(
+                    "Deshabilitado mientras Vox está en ejecución o escaneando disco.",
+                );
+                if clean_resp.clicked() {
+                    trigger_clean = true;
+                }
+            },
+        );
+
+        if trigger_refresh {
+            self.trigger_disk_audit();
+        }
+        if trigger_clean {
+            match clean_target_dir(&self.rust_root) {
+                Ok(res) => {
+                    let mut msg = format!(
+                        "Temporales de target/ limpiados: {} liberados ({} binarios preservados",
+                        format_bytes(res.freed_bytes),
+                        res.preserved_bins
+                    );
+                    if res.skipped_locked > 0 {
+                        msg.push_str(&format!(", {} bloqueados omitidos", res.skipped_locked));
+                    }
+                    msg.push_str(").");
+                    self.storage_status_msg = Some((msg.clone(), MeadowPalette::MOSS_TEXT));
+                    self.push_log(LogLevel::System, msg);
+                    self.client_binary = locate_vox_client(&self.rust_root);
+                    self.trigger_disk_audit();
+                }
+                Err(err) => {
+                    let msg = format!("Error al limpiar target/: {err}");
+                    self.storage_status_msg = Some((msg.clone(), MeadowPalette::TERRACOTTA_TEXT));
+                    self.push_log(LogLevel::Error, msg);
+                }
+            }
+        }
+
+        if let Some((msg, col)) = &self.storage_status_msg {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(msg).color(*col).strong());
+        }
+
+        ui.add_space(12.0);
+
         let Some(report) = &self.disk_report else {
-            card_frame().show(ui, |ui| {
+            draw_carved_stone_card(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(28.0);
-                    ui.label("Auditando C:\\VoxRust\\ y .vox-data...");
-                    ui.add_space(28.0);
+                    ui.add_space(26.0);
+                    ui.label(
+                        egui::RichText::new("Analizando C:\\VoxRust\\ y .vox-data...")
+                            .color(MeadowPalette::PARCHMENT_TEXT),
+                    );
+                    ui.add_space(26.0);
                 });
             });
             return;
         };
 
-        // Resumen + Barra apilada visual
-        card_frame().show(ui, |ui| {
+        // Tarjeta de resumen + barra segmentada natural
+        draw_carved_stone_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        egui::RichText::new("TOTAL RUST AISLADO (C:\\VoxRust)")
-                            .size(11.0)
-                            .strong()
-                            .color(VoxPalette::TEXT_MUTED),
+                        egui::RichText::new("Total Rust Aislado (C:\\VoxRust)")
+                            .size(11.5)
+                            .color(MeadowPalette::MUTED_EARTH),
                     );
                     ui.label(
                         egui::RichText::new(format_bytes(report.total_rust_bytes))
-                            .size(22.0)
+                            .size(23.0)
                             .strong()
-                            .color(VoxPalette::ACCENT_AMBER),
+                            .color(MeadowPalette::SUN_GOLD),
                     );
                 });
                 ui.add_space(28.0);
                 ui.vertical(|ui| {
                     ui.label(
-                        egui::RichText::new("DATOS PORTABLES (.vox-data)")
-                            .size(11.0)
-                            .strong()
-                            .color(VoxPalette::TEXT_MUTED),
+                        egui::RichText::new("Datos Portables (.vox-data)")
+                            .size(11.5)
+                            .color(MeadowPalette::MUTED_EARTH),
                     );
                     ui.label(
                         egui::RichText::new(format_bytes(report.total_vox_data_bytes))
-                            .size(22.0)
+                            .size(23.0)
                             .strong()
-                            .color(VoxPalette::ACCENT_TEAL),
+                            .color(MeadowPalette::MOSS_TEXT),
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if report.hygiene_clean {
-                        pill_badge(
+                        meadow_badge(
                             ui,
-                            "✓ HIGIENE PERFECTA (0 FUGAS)",
-                            VoxPalette::SUCCESS,
-                            Color32::from_rgba_unmultiplied(16, 84, 58, 190),
+                            "Higiene Perfecta  ·  0 fugas",
+                            MeadowPalette::GRASS_SUNLIT,
+                            MeadowPalette::MOSS_DARK_BG,
                         );
                     } else {
-                        pill_badge(
+                        meadow_badge(
                             ui,
-                            "⚠ FUGA DETECTADA EN %USERPROFILE% / target",
-                            VoxPalette::DANGER,
-                            VoxPalette::DANGER_BG,
+                            "Fuga detectada fuera de C:\\VoxRust",
+                            MeadowPalette::TERRACOTTA_TEXT,
+                            MeadowPalette::TERRACOTTA_LIP,
                         );
                     }
                 });
@@ -1305,68 +1713,69 @@ impl VoxLauncherApp {
             draw_storage_stacked_bar(ui, report);
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
-        // Tabla de directorios auditados
-        card_frame().show(ui, |ui| {
-            ui.label(
-                egui::RichText::new("DESGLOSE DE COMPONENTES")
-                    .size(11.5)
-                    .strong()
-                    .color(VoxPalette::ACCENT_TEAL),
-            );
-            ui.add_space(8.0);
+        // Desglose por carpeta
+        draw_carved_stone_card(ui, |ui| {
+            vox_section_header(ui, "Desglose de Carpetas");
+            ui.add_space(6.0);
 
             egui::Grid::new("vox_disk_audit_table")
                 .num_columns(4)
                 .striped(true)
-                .spacing(Vec2::new(16.0, 8.0))
+                .spacing(Vec2::new(12.0, 8.0))
                 .show(ui, |ui| {
                     ui.label(egui::RichText::new("Componente").strong());
                     ui.label(egui::RichText::new("Estado").strong());
                     ui.label(egui::RichText::new("Tamaño").strong());
-                    ui.label(egui::RichText::new("Ruta").strong());
+                    ui.label(egui::RichText::new("Ubicación").strong());
                     ui.end_row();
 
                     for entry in &report.entries {
                         ui.horizontal(|ui| {
-                            let (dot, _) =
+                            let (sq, _) =
                                 ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 4.5, entry.color);
+                            ui.painter().rect_filled(sq, CornerRadius::same(1), entry.color);
+                            ui.painter().rect_stroke(
+                                sq,
+                                CornerRadius::same(1),
+                                Stroke::new(1.0_f32, MeadowPalette::OAK_BARK),
+                                StrokeKind::Inside,
+                            );
                             ui.label(&entry.label);
                         });
 
                         match (entry.category, entry.exists) {
                             (AuditCategory::HygieneLeak, false) => {
-                                pill_badge(
+                                meadow_badge(
                                     ui,
-                                    "✓ No existe",
-                                    VoxPalette::SUCCESS,
-                                    Color32::from_rgba_unmultiplied(16, 84, 58, 160),
+                                    "Limpio",
+                                    MeadowPalette::MOSS_TEXT,
+                                    MeadowPalette::MOSS_DARK_BG,
                                 );
                             }
                             (AuditCategory::HygieneLeak, true) => {
-                                pill_badge(
+                                meadow_badge(
                                     ui,
-                                    "⚠ Detectado",
-                                    VoxPalette::DANGER,
-                                    VoxPalette::DANGER_BG,
+                                    "Detectado",
+                                    MeadowPalette::TERRACOTTA_TEXT,
+                                    MeadowPalette::TERRACOTTA_LIP,
                                 );
                             }
                             (_, true) => {
-                                pill_badge(
+                                meadow_badge(
                                     ui,
                                     &format!("{} archivos", entry.files),
-                                    VoxPalette::TEXT_PRIMARY,
-                                    VoxPalette::BG_INPUT,
+                                    MeadowPalette::CREAM_TEXT,
+                                    MeadowPalette::STONE_DEEP,
                                 );
                             }
                             (_, false) => {
-                                pill_badge(
+                                meadow_badge(
                                     ui,
                                     "Ausente",
-                                    VoxPalette::TEXT_MUTED,
-                                    VoxPalette::BG_INPUT,
+                                    MeadowPalette::MUTED_EARTH,
+                                    MeadowPalette::STONE_DEEP,
                                 );
                             }
                         }
@@ -1374,14 +1783,15 @@ impl VoxLauncherApp {
                         ui.label(
                             egui::RichText::new(format_bytes(entry.bytes))
                                 .monospace()
-                                .strong(),
+                                .strong()
+                                .color(MeadowPalette::CREAM_TEXT),
                         );
 
                         ui.label(
                             egui::RichText::new(entry.path.display().to_string())
                                 .monospace()
-                                .size(11.0)
-                                .color(VoxPalette::TEXT_MUTED),
+                                .size(10.5)
+                                .color(MeadowPalette::MUTED_EARTH),
                         );
                         ui.end_row();
                     }
@@ -1389,51 +1799,65 @@ impl VoxLauncherApp {
         });
     }
 
+    // ========================================================================
+    //  Pestaña "Consola" — Pergamino de Piedra Tallada con Logs en Vivo
+    // ========================================================================
+
     fn draw_console_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("CONSOLA Y LOGS EN VIVO")
-                    .size(18.0)
-                    .strong()
-                    .color(VoxPalette::TEXT_PRIMARY),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("📋 Copiar Logs").clicked() {
-                    let full_text = self
-                        .logs
-                        .iter()
-                        .map(|l| {
-                            format!(
-                                "[{:06.1}s] [{}] {}",
-                                l.elapsed_sec,
-                                log_level_tag(l.level),
-                                l.message
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    ctx.copy_text(full_text);
-                    self.status_banner = Some((
-                        "Logs copiados al portapapeles.".to_string(),
-                        VoxPalette::ACCENT_TEAL,
-                    ));
-                }
-                if ui.button("🗑 Limpiar").clicked() {
-                    self.logs.clear();
-                }
-                ui.checkbox(&mut self.console_auto_scroll, "Auto-scroll");
-            });
-        });
+        let mut copy_clicked = false;
+        let mut clear_clicked = false;
+        let mut auto_scroll = self.console_auto_scroll;
 
-        ui.add_space(8.0);
+        draw_grass_section_header(
+            ui,
+            &self.art,
+            SidebarIconKind::Console,
+            "Consola del Juego",
+            "Registro en vivo de stdout y stderr emitido por vox-client.exe",
+            |ui| {
+                if oak_button(ui, "Copiar Logs", false).clicked() {
+                    copy_clicked = true;
+                }
+                if terracotta_button(ui, "Limpiar", true).clicked() {
+                    clear_clicked = true;
+                }
+                vox_nature_checkbox(ui, &mut auto_scroll, "Auto-scroll");
+            },
+        );
+        self.console_auto_scroll = auto_scroll;
 
-        egui::Frame::new()
-            .fill(VoxPalette::BG_INPUT)
-            .stroke(Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(12))
+        if copy_clicked {
+            let full_text = self
+                .logs
+                .iter()
+                .map(|l| {
+                    format!(
+                        "[{:06.1}s] [{}] {}",
+                        l.elapsed_sec,
+                        log_level_tag(l.level),
+                        l.message
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            ctx.copy_text(full_text);
+            self.status_banner = Some((
+                "Logs copiados al portapapeles.".to_string(),
+                MeadowPalette::MOSS_TEXT,
+            ));
+        }
+        if clear_clicked {
+            self.logs.clear();
+        }
+
+        ui.add_space(12.0);
+
+        let console_resp = egui::Frame::new()
+            .fill(MeadowPalette::STONE_DEEP)
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(Margin::same(14))
             .show(ui, |ui| {
-                let avail_h = ui.available_height().max(340.0);
+                let avail_h = ui.available_height().max(360.0);
                 egui::ScrollArea::vertical()
                     .id_salt("vox_launcher_console_scroll")
                     .max_height(avail_h)
@@ -1442,18 +1866,20 @@ impl VoxLauncherApp {
                     .show(ui, |ui| {
                         if self.logs.is_empty() {
                             ui.label(
-                                egui::RichText::new("Sin salida todavía. Lanza Vox para ver stdout/stderr en tiempo real.")
-                                    .monospace()
-                                    .color(VoxPalette::TEXT_MUTED),
+                                egui::RichText::new(
+                                    "Sin salida todavía. Pulsa JUGAR para ver los registros en tiempo real.",
+                                )
+                                .monospace()
+                                .color(MeadowPalette::MUTED_EARTH),
                             );
                             return;
                         }
                         for line in &self.logs {
                             let color = match line.level {
-                                LogLevel::System => VoxPalette::ACCENT_TEAL,
-                                LogLevel::Stdout => VoxPalette::TEXT_PRIMARY,
-                                LogLevel::Stderr => VoxPalette::ACCENT_AMBER,
-                                LogLevel::Error => VoxPalette::DANGER,
+                                LogLevel::System => MeadowPalette::MOSS_TEXT,
+                                LogLevel::Stdout => MeadowPalette::CREAM_TEXT,
+                                LogLevel::Stderr => MeadowPalette::SUN_GOLD,
+                                LogLevel::Error => MeadowPalette::TERRACOTTA_TEXT,
                             };
                             ui.label(
                                 egui::RichText::new(format!(
@@ -1469,132 +1895,104 @@ impl VoxLauncherApp {
                         }
                     });
             });
+
+        paint_bevel_border(
+            ui.painter(),
+            console_resp.response.rect,
+            MeadowPalette::OAK_BARK,
+            MeadowPalette::STONE_BEVEL_HI,
+            MeadowPalette::OAK_BARK,
+            1.5,
+        );
     }
 }
 
 impl eframe::App for VoxLauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background_tasks();
+        self.handle_capture_preview(ctx);
 
-        if self.running_client.is_some() || self.audit_in_progress {
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        // 60 FPS fluidos en la vista de pradera animada; mínimo consumo en pestañas estáticas
+        if self.active_tab == LauncherTab::Play {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.running_client.is_some() || self.audit_in_progress {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
 
         self.draw_sidebar(ctx);
 
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(VoxPalette::BG_DEEP)
-                    .inner_margin(egui::Margin::same(22)),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("vox_launcher_main_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.active_tab {
-                        LauncherTab::Play => self.draw_play_tab(ui),
-                        LauncherTab::Graphics => self.draw_graphics_tab(ui),
-                        LauncherTab::Worlds => self.draw_worlds_tab(ui),
-                        LauncherTab::Storage => self.draw_storage_tab(ui),
-                        LauncherTab::Console => self.draw_console_tab(ctx, ui),
-                    });
-            });
+        if self.active_tab == LauncherTab::Play {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(MeadowPalette::STONE_DARK))
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    self.draw_play_tab(ui);
+                });
+        } else {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(MeadowPalette::STONE_DARK)
+                        .inner_margin(Margin::same(20)),
+                )
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("vox_launcher_secondary_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match self.active_tab {
+                            LauncherTab::Play => {}
+                            LauncherTab::Worlds => self.draw_worlds_tab(ui),
+                            LauncherTab::Graphics => self.draw_graphics_tab(ui),
+                            LauncherTab::Storage => self.draw_storage_tab(ui),
+                            LauncherTab::Console => self.draw_console_tab(ctx, ui),
+                        });
+                });
+        }
     }
 }
 
-fn draw_hero_banner(ui: &mut egui::Ui, client_bin: Option<&ClientBinaryLocation>) {
-    let desired = Vec2::new(ui.available_width().max(480.0), 132.0);
-    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
-    let painter = ui.painter();
-
-    // Fondo degradado por bandas horizontales (obsidiana -> horizonte teal nocturno)
-    painter.rect_filled(rect, CornerRadius::same(12), Color32::from_rgb(13, 21, 33));
-    let bands = 10;
-    for i in 0..bands {
-        let t = i as f32 / bands as f32;
-        let y0 = rect.min.y + t * rect.height();
-        let y1 = rect.min.y + ((i + 1) as f32 / bands as f32) * rect.height();
-        let col = Color32::from_rgba_unmultiplied(
-            (16.0 + t * 14.0) as u8,
-            (32.0 + t * 52.0) as u8,
-            (46.0 + t * 44.0) as u8,
-            (55.0 + t * 75.0) as u8,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(rect.min.x, y0), Pos2::new(rect.max.x, y1)),
-            CornerRadius::ZERO,
-            col,
-        );
-    }
-
-    // Silueta estilizada de terreno voxel a la derecha
-    let blocks = [
-        (0.0, 26.0, 24.0, Color32::from_rgba_unmultiplied(45, 212, 191, 48)),
-        (24.0, 44.0, 24.0, Color32::from_rgba_unmultiplied(45, 212, 191, 70)),
-        (48.0, 62.0, 24.0, Color32::from_rgba_unmultiplied(245, 184, 65, 82)),
-        (72.0, 38.0, 24.0, Color32::from_rgba_unmultiplied(45, 212, 191, 62)),
-        (96.0, 52.0, 24.0, Color32::from_rgba_unmultiplied(45, 212, 191, 88)),
-        (120.0, 74.0, 24.0, Color32::from_rgba_unmultiplied(245, 184, 65, 92)),
-        (144.0, 34.0, 24.0, Color32::from_rgba_unmultiplied(45, 212, 191, 54)),
-    ];
-    let right_base = rect.max.x - 186.0;
-    for (ox, h, w, col) in blocks {
-        let b_rect = Rect::from_min_max(
-            Pos2::new(right_base + ox, rect.max.y - h - 8.0),
-            Pos2::new(right_base + ox + w - 3.0, rect.max.y - 8.0),
-        );
-        painter.rect_filled(b_rect, CornerRadius::same(4), col);
-        painter.rect_stroke(
-            b_rect,
-            CornerRadius::same(4),
-            Stroke::new(1.0_f32, Color32::from_white_alpha(32)),
-            StrokeKind::Inside,
-        );
-    }
-
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(12),
-        Stroke::new(1.2_f32, VoxPalette::ACCENT_TEAL.gamma_multiply(0.55)),
-        StrokeKind::Inside,
-    );
-
-    // Texto principal
-    painter.text(
-        Pos2::new(rect.min.x + 22.0, rect.min.y + 22.0),
-        Align2::LEFT_TOP,
-        "VOX ENGINE",
-        FontId::proportional(30.0),
-        VoxPalette::TEXT_PRIMARY,
-    );
-    painter.text(
-        Pos2::new(rect.min.x + 22.0, rect.min.y + 60.0),
-        Align2::LEFT_TOP,
-        "Pure Rust  •  Vulkan / wgpu  •  Ray-Traced Sun Shadows & Probe RTGI  •  24 Biomes",
-        FontId::proportional(13.0),
-        VoxPalette::ACCENT_TEAL,
-    );
-
-    let bin_text = match client_bin {
-        Some(bin) => format!("Binario ({}): {}", bin.build_kind, bin.path.display()),
-        None => "Binario vox-client.exe no detectado aún (compila con cargo build --release -p vox-client)".to_string(),
+/// Selector de los 24 biomas agrupado limpiamente por categoría natural.
+fn draw_grouped_biome_combobox(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    width: f32,
+    selected: &mut Option<BiomeId>,
+) {
+    let current_label = match selected {
+        None => "Automático (Pradera natural)".to_string(),
+        Some(b) => b.display_name().to_string(),
     };
-    painter.text(
-        Pos2::new(rect.min.x + 22.0, rect.max.y - 22.0),
-        Align2::LEFT_BOTTOM,
-        bin_text,
-        FontId::monospace(11.0),
-        VoxPalette::TEXT_SECONDARY,
-    );
+    egui::ComboBox::from_id_salt(id_salt)
+        .width(width)
+        .selected_text(current_label)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(selected, None, "Automático (Pradera natural)");
+            for category in BIOME_CATEGORY_ORDER {
+                ui.add_space(4.0);
+                ui.separator();
+                let cat_col = natural_biome_color(category);
+                ui.label(
+                    egui::RichText::new(biome_category_es(category))
+                        .size(11.0)
+                        .strong()
+                        .color(cat_col),
+                );
+                for biome in BiomeId::ALL
+                    .into_iter()
+                    .filter(|b| b.category() == category)
+                {
+                    ui.selectable_value(selected, Some(biome), biome.display_name());
+                }
+            }
+        });
 }
 
 fn draw_storage_stacked_bar(ui: &mut egui::Ui, report: &DiskAuditReport) {
-    let desired = Vec2::new(ui.available_width().max(300.0), 18.0);
+    let desired = Vec2::new(ui.available_width().max(300.0), 20.0);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
-    let painter = ui.painter();
+    let p = ui.painter();
 
-    painter.rect_filled(rect, CornerRadius::same(6), VoxPalette::BG_INPUT);
+    p.rect_filled(rect, CornerRadius::same(2), MeadowPalette::STONE_DEEP);
     let total: u64 = report
         .entries
         .iter()
@@ -1603,28 +2001,41 @@ fn draw_storage_stacked_bar(ui: &mut egui::Ui, report: &DiskAuditReport) {
         .sum::<u64>()
         .max(1);
 
-    let mut cursor_x = rect.min.x;
+    let mut cursor_x = rect.min.x + 2.0;
+    let inner_max_x = rect.max.x - 2.0;
+    let inner_w = (inner_max_x - cursor_x).max(1.0);
     for entry in report
         .entries
         .iter()
         .filter(|e| e.category != AuditCategory::HygieneLeak && e.bytes > 0)
     {
         let frac = entry.bytes as f64 / total as f64;
-        let seg_w = (frac * rect.width() as f64).max(3.0) as f32;
-        let end_x = (cursor_x + seg_w).min(rect.max.x);
+        let seg_w = (frac * inner_w as f64).max(4.0) as f32;
+        let end_x = (cursor_x + seg_w).min(inner_max_x);
         let seg_rect = Rect::from_min_max(
-            Pos2::new(cursor_x, rect.min.y),
-            Pos2::new(end_x, rect.max.y),
+            Pos2::new(cursor_x, rect.min.y + 2.0),
+            Pos2::new(end_x, rect.max.y - 2.0),
         );
-        painter.rect_filled(seg_rect, CornerRadius::same(3), entry.color);
+        p.rect_filled(seg_rect, CornerRadius::ZERO, entry.color);
+        // Franja superior iluminada tipo bloque voxel
+        p.rect_filled(
+            Rect::from_min_max(
+                seg_rect.min,
+                Pos2::new(seg_rect.max.x, seg_rect.min.y + 4.0),
+            ),
+            CornerRadius::ZERO,
+            Color32::from_white_alpha(55),
+        );
         cursor_x = end_x;
     }
 
-    painter.rect_stroke(
+    paint_bevel_border(
+        p,
         rect,
-        CornerRadius::same(6),
-        Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE),
-        StrokeKind::Inside,
+        MeadowPalette::OAK_BARK,
+        MeadowPalette::STONE_BEVEL_HI,
+        MeadowPalette::OAK_BARK,
+        1.2,
     );
 }
 
@@ -1679,6 +2090,43 @@ fn resolve_rust_root() -> PathBuf {
     PathBuf::from(DEFAULT_RUST_ROOT)
 }
 
+struct CliOptions {
+    smoke_test: bool,
+    capture_preview: Option<PathBuf>,
+    initial_tab: LauncherTab,
+}
+
+fn parse_cli_options<I>(args: I) -> CliOptions
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut opts = CliOptions {
+        smoke_test: false,
+        capture_preview: None,
+        initial_tab: LauncherTab::Play,
+    };
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--smoke-test" => opts.smoke_test = true,
+            "--capture-preview" => {
+                if let Some(path) = iter.next() {
+                    opts.capture_preview = Some(PathBuf::from(path));
+                }
+            }
+            "--tab" => {
+                if let Some(tab_str) = iter.next()
+                    && let Some(tab) = LauncherTab::parse_cli(&tab_str)
+                {
+                    opts.initial_tab = tab;
+                }
+            }
+            _ => {}
+        }
+    }
+    opts
+}
+
 fn run_smoke_test(project_root: &Path, rust_root: &Path) -> Result<(), String> {
     let paths = PortablePaths::from_root(project_root.join(".vox-data"));
     paths
@@ -1690,6 +2138,15 @@ fn run_smoke_test(project_root: &Path, rust_root: &Path) -> Result<(), String> {
     let worlds = scan_worlds(&paths.saves);
     let report = run_disk_audit(rust_root, project_root);
     let client = locate_vox_client(rust_root);
+
+    // Verificar generación procedural del arte principal sin abrir ventana
+    let hero = art::generate_meadow_hero_image(440, 216);
+    let trim = art::generate_grass_trim_image(96, 20);
+    let emblem = art::generate_grass_block_emblem(64);
+    let title = art::generate_vox_title_logo();
+    if hero.width() != 440 || trim.width() != 96 || emblem.width() != 64 || title.width() == 0 {
+        return Err("Falló verificación de dimensiones del arte procedural".to_string());
+    }
 
     tracing::info!(
         "[LAUNCHER SMOKE TEST OK] Preset={} | RenderDist={} | MSAA={}x | Mundos={} | RustTotal={} (target={}) | VoxData={} | HigieneLimpia={} | Cliente={}",
@@ -1721,8 +2178,9 @@ fn main() {
 
     let project_root = resolve_project_root();
     let rust_root = resolve_rust_root();
+    let cli = parse_cli_options(std::env::args());
 
-    if std::env::args().any(|arg| arg == "--smoke-test") {
+    if cli.smoke_test {
         if let Err(err) = run_smoke_test(&project_root, &rust_root) {
             tracing::error!("[LAUNCHER SMOKE TEST FAIL] {err}");
             std::process::exit(1);
@@ -1732,19 +2190,28 @@ fn main() {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Vox Launcher — Vox Engine v2")
+            .with_title("Vox — Lanzador")
             .with_inner_size([1080.0, 680.0])
-            .with_min_inner_size([920.0, 580.0]),
+            .with_min_inner_size([920.0, 600.0]),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+
+    let initial_tab = cli.initial_tab;
+    let capture_preview = cli.capture_preview;
 
     let res = eframe::run_native(
         "Vox Launcher",
         options,
         Box::new(move |cc| {
-            apply_vox_theme(&cc.egui_ctx);
-            Ok(Box::new(VoxLauncherApp::new(project_root, rust_root)))
+            apply_launcher_meadow_theme(&cc.egui_ctx);
+            Ok(Box::new(VoxLauncherApp::new(
+                &cc.egui_ctx,
+                project_root,
+                rust_root,
+                initial_tab,
+                capture_preview,
+            )))
         }),
     );
 
@@ -1777,7 +2244,6 @@ mod tests {
         assert_eq!(created.folder_name, "My-Birch-Valley");
         assert!(created.size_bytes > 0);
 
-        // Simular un archivo chunk delta dentro del mundo
         std::fs::write(created.path.join("chunks").join("c_0_0_0.voxc"), [42u8; 512])
             .expect("write mock chunk");
 
@@ -1792,7 +2258,6 @@ mod tests {
         assert_eq!(scanned[0].chunk_files, 1);
         assert!(scanned[0].size_bytes >= 512);
 
-        // Protección contra path traversal
         assert!(delete_world(&saves, "../escape").is_err());
 
         delete_world(&saves, &created.folder_name).expect("delete world");
@@ -1821,12 +2286,10 @@ mod tests {
         std::fs::create_dir_all(rust_root.join("cargo")).unwrap();
         std::fs::create_dir_all(project_root.join(".vox-data").join("config")).unwrap();
 
-        // Intermedios de compilación que deben eliminarse (2048 + 512 + 256 = 2816 B)
         std::fs::write(debug_deps.join("libfoo.rlib"), vec![1u8; 2048]).unwrap();
         std::fs::write(debug_inc.join("session.bin"), vec![3u8; 512]).unwrap();
         std::fs::write(release_fp.join("hash.json"), vec![4u8; 256]).unwrap();
 
-        // Ejecutables que deben preservarse intactos (500 + 600 + 300 = 1400 B)
         let launcher_exe = release_dir.join("vox-launcher.exe");
         let client_exe = release_dir.join("vox-client.exe");
         let custom_exe = rust_root.join("target").join("debug").join("running-self.exe");
@@ -1836,7 +2299,10 @@ mod tests {
 
         std::fs::write(rust_root.join("cargo").join("index.dat"), vec![2u8; 1024]).unwrap();
         std::fs::write(
-            project_root.join(".vox-data").join("config").join("settings.toml"),
+            project_root
+                .join(".vox-data")
+                .join("config")
+                .join("settings.toml"),
             b"test",
         )
         .unwrap();
@@ -1869,6 +2335,89 @@ mod tests {
     }
 
     #[test]
+    fn procedural_meadow_art_and_png_roundtrip_work() {
+        let hero = art::generate_meadow_hero_image(440, 216);
+        assert_eq!(hero.size, [440, 216]);
+        // Verificar que la pradera contiene píxeles verdes de pasto y azules de cielo soleado
+        let green_pixels = hero
+            .pixels
+            .iter()
+            .filter(|c| {
+                c.g() > 140
+                    && c.g() > c.r().saturating_add(20)
+                    && c.g() > c.b().saturating_add(20)
+            })
+            .count();
+        let sky_pixels = hero
+            .pixels
+            .iter()
+            .filter(|c| c.b() > 180 && c.b() > c.r().saturating_add(30))
+            .count();
+        assert!(green_pixels > 2_000, "meadow should have lush green grass");
+        assert!(sky_pixels > 5_000, "meadow should have sunlit blue sky");
+
+        let trim = art::generate_grass_trim_image(96, 20);
+        assert_eq!(trim.size, [96, 20]);
+        assert!(trim.pixels.iter().any(|c| c.a() == 0), "overhang has cutout transparency");
+        assert!(trim.pixels.iter().any(|c| c.g() > 180 && c.a() == 255));
+
+        let emblem = art::generate_grass_block_emblem(64);
+        assert_eq!(emblem.size, [64, 64]);
+
+        let logo = art::generate_vox_title_logo();
+        assert!(logo.width() >= 120 && logo.height() >= 40);
+
+        for kind in [
+            SidebarIconKind::Play,
+            SidebarIconKind::Worlds,
+            SidebarIconKind::Graphics,
+            SidebarIconKind::Storage,
+            SidebarIconKind::Console,
+        ] {
+            let icon = art::generate_tab_icon(kind);
+            assert_eq!(icon.size, [16, 16]);
+        }
+
+        let dice = art::generate_dice_icon();
+        assert_eq!(dice.size, [16, 16]);
+
+        for cat in BIOME_CATEGORY_ORDER {
+            let crest = art::generate_biome_crest_image(cat);
+            assert_eq!(crest.size, [32, 32]);
+        }
+
+        // Verificar guardado real de PNG
+        let tmp_png = std::env::temp_dir().join(format!(
+            "vox_launcher_preview_test_{}.png",
+            std::process::id()
+        ));
+        save_color_image_png(&tmp_png, &emblem).expect("save png");
+        let bytes = std::fs::read(&tmp_png).expect("read png");
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        let _ = std::fs::remove_file(&tmp_png);
+    }
+
+    #[test]
+    fn cli_options_parse_smoke_capture_and_tab() {
+        let opts = parse_cli_options(vec![
+            "vox-launcher.exe".to_string(),
+            "--capture-preview".to_string(),
+            "out/preview.png".to_string(),
+            "--tab".to_string(),
+            "worlds".to_string(),
+        ]);
+        assert!(!opts.smoke_test);
+        assert_eq!(opts.capture_preview, Some(PathBuf::from("out/preview.png")));
+        assert_eq!(opts.initial_tab, LauncherTab::Worlds);
+
+        let smoke = parse_cli_options(vec![
+            "vox-launcher.exe".to_string(),
+            "--smoke-test".to_string(),
+        ]);
+        assert!(smoke.smoke_test);
+    }
+
+    #[test]
     fn format_bytes_formats_all_scales() {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KB");
@@ -1880,6 +2429,9 @@ mod tests {
     fn sanitize_world_name_guards_empty_and_invalid_chars() {
         assert_eq!(sanitize_world_folder_name("  "), "vox-world");
         assert_eq!(sanitize_world_folder_name("../bad/name"), "bad_name");
-        assert_eq!(sanitize_world_folder_name("Valle Dorado 2026"), "Valle-Dorado-2026");
+        assert_eq!(
+            sanitize_world_folder_name("Valle Dorado 2026"),
+            "Valle-Dorado-2026"
+        );
     }
 }

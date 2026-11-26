@@ -20,6 +20,33 @@ use std::path::Path;
 pub use egui;
 pub use egui_wgpu;
 use serde::{Deserialize, Serialize};
+use vox_core::GraphicsPreset;
+
+/// Recomienda un `GraphicsPreset` inicial según la GPU detectada (`wgpu::AdapterInfo`):
+/// - GPUs integradas / software / virtuales -> `Low` (máxima fluidez universal en portátiles)
+/// - GPUs dedicadas flagship (RTX 4080/4090/5080/5090, RX 7900 XTX/XT) -> `Ultra`
+/// - GPUs dedicadas modernas y gama media/alta (incluida RX 9060 XT) -> `High`
+pub fn recommended_preset_for_adapter(info: &wgpu::AdapterInfo) -> GraphicsPreset {
+    match info.device_type {
+        wgpu::DeviceType::IntegratedGpu
+        | wgpu::DeviceType::Cpu
+        | wgpu::DeviceType::VirtualGpu
+        | wgpu::DeviceType::Other => GraphicsPreset::Low,
+        wgpu::DeviceType::DiscreteGpu => {
+            let upper = info.name.to_ascii_uppercase();
+            let is_flagship = upper.contains("RTX 4090")
+                || upper.contains("RTX 4080")
+                || upper.contains("RTX 5090")
+                || upper.contains("RTX 5080")
+                || upper.contains("RX 7900");
+            if is_flagship {
+                GraphicsPreset::Ultra
+            } else {
+                GraphicsPreset::High
+            }
+        }
+    }
+}
 
 /// Modo de cámara soportado por el motor (Primera Persona + Isométrico estilo `@jj3maj`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -131,5 +158,34 @@ mod tests {
         let bytes = std::fs::read(&out).expect("read test png");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn recommended_preset_matches_gpu_tier() {
+        let make = |name: &str, device_type: wgpu::DeviceType| wgpu::AdapterInfo {
+            name: name.to_string(),
+            vendor: 0,
+            device: 0,
+            device_type,
+            driver: String::new(),
+            driver_info: String::new(),
+            backend: wgpu::Backend::Vulkan,
+        };
+        assert_eq!(
+            recommended_preset_for_adapter(&make("Intel(R) Iris(R) Xe Graphics", wgpu::DeviceType::IntegratedGpu)),
+            GraphicsPreset::Low
+        );
+        assert_eq!(
+            recommended_preset_for_adapter(&make("Microsoft Basic Render Driver", wgpu::DeviceType::Cpu)),
+            GraphicsPreset::Low
+        );
+        assert_eq!(
+            recommended_preset_for_adapter(&make("AMD Radeon RX 9060 XT", wgpu::DeviceType::DiscreteGpu)),
+            GraphicsPreset::High
+        );
+        assert_eq!(
+            recommended_preset_for_adapter(&make("NVIDIA GeForce RTX 4090", wgpu::DeviceType::DiscreteGpu)),
+            GraphicsPreset::Ultra
+        );
     }
 }

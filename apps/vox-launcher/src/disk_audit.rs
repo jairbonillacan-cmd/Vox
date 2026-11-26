@@ -53,31 +53,31 @@ pub fn run_disk_audit(rust_root: &Path, project_root: &Path) -> DiskAuditReport 
             "Compilaciones (target/)",
             rust_root.join("target"),
             AuditCategory::IsolatedRust,
-            Color32::from_rgb(245, 184, 65),
+            Color32::from_rgb(235, 178, 66),
         ),
         (
             "Caché de Crates (cargo/)",
             rust_root.join("cargo"),
             AuditCategory::IsolatedRust,
-            Color32::from_rgb(45, 212, 191),
+            Color32::from_rgb(92, 189, 76),
         ),
         (
             "Toolchain Rust (rustup/)",
             rust_root.join("rustup"),
             AuditCategory::IsolatedRust,
-            Color32::from_rgb(96, 165, 250),
+            Color32::from_rgb(102, 176, 224),
         ),
         (
             "Linker Portable (llvm-mingw/)",
             rust_root.join("llvm-mingw"),
             AuditCategory::IsolatedRust,
-            Color32::from_rgb(167, 139, 250),
+            Color32::from_rgb(196, 126, 72),
         ),
         (
             "Datos Portables (.vox-data/)",
             project_root.join(".vox-data"),
             AuditCategory::VoxData,
-            Color32::from_rgb(52, 211, 153),
+            Color32::from_rgb(78, 196, 176),
         ),
     ];
 
@@ -86,13 +86,13 @@ pub fn run_disk_audit(rust_root: &Path, project_root: &Path) -> DiskAuditReport 
             "Higiene: %USERPROFILE%\\.cargo",
             profile.join(".cargo"),
             AuditCategory::HygieneLeak,
-            Color32::from_rgb(244, 92, 108),
+            Color32::from_rgb(217, 92, 78),
         ));
         specs.push((
             "Higiene: %USERPROFILE%\\.rustup",
             profile.join(".rustup"),
             AuditCategory::HygieneLeak,
-            Color32::from_rgb(244, 92, 108),
+            Color32::from_rgb(217, 92, 78),
         ));
     }
 
@@ -100,7 +100,7 @@ pub fn run_disk_audit(rust_root: &Path, project_root: &Path) -> DiskAuditReport 
         "Higiene: Vox\\target local",
         project_root.join("target"),
         AuditCategory::HygieneLeak,
-        Color32::from_rgb(244, 92, 108),
+        Color32::from_rgb(217, 92, 78),
     ));
 
     let mut entries = Vec::with_capacity(specs.len());

@@ -17,6 +17,9 @@ pub const BRICKMAP_D: usize = 48;
 pub const BRICKMAP_CELLS: usize = BRICKMAP_W * BRICKMAP_H * BRICKMAP_D; // 36,864
 pub const UNIFORM_BRICK_FLAG: u32 = 0x8000_0000;
 pub const MAX_GPU_MATERIALS: usize = 128;
+/// Capacidad mínima pre-asignada en la primera subida real del GPU Brickmap (`32,768` slots = 18 MB VRAM).
+/// Evita realocaciones + reconstrucción de bind groups durante el vuelo en streaming (elimina picos `p99` de 20 ms!).
+pub const MIN_ACTIVE_BRICK_SLOTS: usize = 32_768;
 
 pub const PROBE_GRID_X: u32 = 32;
 pub const PROBE_GRID_Y: u32 = 16;
@@ -145,17 +148,27 @@ pub struct LightingSystem {
     compute_pipeline: wgpu::ComputePipeline,
 
     brickmap_valid: bool,
+    cached_origin_bricks: [i32; 3],
+    cached_dims_bricks: [u32; 4],
+    cached_brick_grid: Vec<u32>,
+    cached_brick_occ: Vec<u32>,
+    cached_brick_mat: Vec<u32>,
+    lut_uploaded: bool,
     probe_origin: IVec3,
     probe_origin_initialized: bool,
     /// Coordenada de celda mundial actual almacenada en cada slot toroidal.
     slot_coords: Vec<IVec3>,
     slot_stale: Vec<bool>,
     stale_count: usize,
+    stale_candidates_scratch: Vec<(f32, usize)>,
+    dispatch_list_scratch: Vec<u32>,
     rr_near_cursor: usize,
     rr_far_cursor: usize,
     frame_counter: u32,
     last_sun_dir: Vec3,
+    last_probe_enabled: bool,
     pub probes_updated_last_frame: u32,
+    pub last_brickmap_upload_bytes: usize,
 }
 
 impl LightingSystem {
@@ -177,9 +190,11 @@ impl LightingSystem {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
-        // Capacidad inicial razonable (2048 bricks detallados) — crece dinámicamente si el mundo tiene más.
-        let init_occ_u32 = 2048 * 16;
-        let init_mat_u32 = 2048 * 128;
+        // Buffers dummy mínimos (576 B totales) para ahorrar VRAM en modo `Low` (sin brickmap).
+        // Al primer `upload_brickmap` real se pre-asignan `>= MIN_ACTIVE_BRICK_SLOTS` (32,768 slots) de una vez
+        // para no realocar buffers ni bind groups jamás en medio del vuelo!
+        let init_occ_u32 = 16;
+        let init_mat_u32 = 128;
         let brick_occ_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vox_brick_occupancy"),
             size: (init_occ_u32 * 4) as u64,
@@ -310,16 +325,26 @@ impl LightingSystem {
             compute_bind_group,
             compute_pipeline,
             brickmap_valid: false,
+            cached_origin_bricks: [i32::MIN; 3],
+            cached_dims_bricks: [BRICKMAP_W as u32, BRICKMAP_H as u32, BRICKMAP_D as u32, 0],
+            cached_brick_grid: Vec::new(),
+            cached_brick_occ: Vec::new(),
+            cached_brick_mat: Vec::new(),
+            lut_uploaded: false,
             probe_origin: IVec3::ZERO,
             probe_origin_initialized: false,
             slot_coords: vec![IVec3::new(i32::MIN, i32::MIN, i32::MIN); PROBE_COUNT],
             slot_stale: vec![true; PROBE_COUNT],
             stale_count: PROBE_COUNT,
+            stale_candidates_scratch: Vec::with_capacity(2048),
+            dispatch_list_scratch: Vec::with_capacity(MAX_PROBE_UPDATES_PER_FRAME),
             rr_near_cursor: 0,
             rr_far_cursor: 0,
             frame_counter: 0,
             last_sun_dir: Vec3::Y,
+            last_probe_enabled: true,
             probes_updated_last_frame: 0,
+            last_brickmap_upload_bytes: 0,
         }
     }
 
@@ -414,6 +439,8 @@ impl LightingSystem {
     }
 
     /// Sube los buffers del GPU Brickmap y redimensiona pools si es necesario.
+    /// Cuando el origen de bricks no cambió (ej. edición en vivo de un bloque), realiza subida parcial
+    /// inteligente únicamente sobre los rangos sucios (`queue.write_buffer`) para cero stalls de GPU.
     pub fn upload_brickmap(
         &mut self,
         device: &wgpu::Device,
@@ -423,8 +450,9 @@ impl LightingSystem {
         let mut rebuilt = false;
 
         let occ_len = data.brick_occupancy.len().max(16);
-        if occ_len > self.brick_occ_cap_u32 {
-            let new_cap = occ_len.next_power_of_two();
+        let target_occ_min = MIN_ACTIVE_BRICK_SLOTS * 16;
+        if occ_len > self.brick_occ_cap_u32 || (!self.brickmap_valid && self.brick_occ_cap_u32 < target_occ_min) {
+            let new_cap = occ_len.max(target_occ_min).next_power_of_two();
             self.brick_occ_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vox_brick_occupancy"),
                 size: (new_cap * 4) as u64,
@@ -436,8 +464,9 @@ impl LightingSystem {
         }
 
         let mat_len = data.brick_materials.len().max(128);
-        if mat_len > self.brick_mat_cap_u32 {
-            let new_cap = mat_len.next_power_of_two();
+        let target_mat_min = MIN_ACTIVE_BRICK_SLOTS * 128;
+        if mat_len > self.brick_mat_cap_u32 || (!self.brickmap_valid && self.brick_mat_cap_u32 < target_mat_min) {
+            let new_cap = mat_len.max(target_mat_min).next_power_of_two();
             self.brick_mat_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vox_brick_materials"),
                 size: (new_cap * 4) as u64,
@@ -472,53 +501,201 @@ impl LightingSystem {
             );
         }
 
-        let header = GpuBrickmapHeader {
-            origin_bricks: [
-                data.origin_bricks[0],
-                data.origin_bricks[1],
-                data.origin_bricks[2],
-                1, // valid flag
-            ],
-            dims_bricks: data.dims_bricks,
-        };
-        queue.write_buffer(&self.header_buf, 0, bytemuck::bytes_of(&header));
-
+        let new_origin = [
+            data.origin_bricks[0],
+            data.origin_bricks[1],
+            data.origin_bricks[2],
+        ];
         let grid_count = data.brick_grid.len().min(BRICKMAP_CELLS);
-        if grid_count > 0 {
-            queue.write_buffer(
+        let grid_slice = &data.brick_grid[..grid_count];
+
+        let incremental = self.brickmap_valid
+            && !rebuilt
+            && self.cached_origin_bricks == new_origin
+            && self.cached_brick_grid.len() == grid_count;
+
+        let mut uploaded_bytes = 0usize;
+
+        if incremental {
+            if self.cached_dims_bricks != data.dims_bricks {
+                let header = GpuBrickmapHeader {
+                    origin_bricks: [new_origin[0], new_origin[1], new_origin[2], 1],
+                    dims_bricks: data.dims_bricks,
+                };
+                queue.write_buffer(&self.header_buf, 0, bytemuck::bytes_of(&header));
+                self.cached_dims_bricks = data.dims_bricks;
+                uploaded_bytes += std::mem::size_of::<GpuBrickmapHeader>();
+            }
+            uploaded_bytes += write_dirty_u32_ranges(
+                queue,
                 &self.brick_grid_buf,
-                0,
-                bytemuck::cast_slice(&data.brick_grid[..grid_count]),
+                &mut self.cached_brick_grid,
+                grid_slice,
+                16,
             );
-        }
-        if !data.brick_occupancy.is_empty() {
-            queue.write_buffer(
+            uploaded_bytes += write_dirty_u32_ranges(
+                queue,
                 &self.brick_occ_buf,
-                0,
-                bytemuck::cast_slice(data.brick_occupancy),
+                &mut self.cached_brick_occ,
+                data.brick_occupancy,
+                16,
             );
-        }
-        if !data.brick_materials.is_empty() {
-            queue.write_buffer(
+            uploaded_bytes += write_dirty_u32_ranges(
+                queue,
                 &self.brick_mat_buf,
-                0,
-                bytemuck::cast_slice(data.brick_materials),
+                &mut self.cached_brick_mat,
+                data.brick_materials,
+                128,
             );
+        } else {
+            let header = GpuBrickmapHeader {
+                origin_bricks: [new_origin[0], new_origin[1], new_origin[2], 1],
+                dims_bricks: data.dims_bricks,
+            };
+            queue.write_buffer(&self.header_buf, 0, bytemuck::bytes_of(&header));
+            uploaded_bytes += std::mem::size_of::<GpuBrickmapHeader>();
+
+            if grid_count > 0 {
+                queue.write_buffer(&self.brick_grid_buf, 0, bytemuck::cast_slice(grid_slice));
+                uploaded_bytes += grid_count * 4;
+            }
+            if !data.brick_occupancy.is_empty() {
+                queue.write_buffer(
+                    &self.brick_occ_buf,
+                    0,
+                    bytemuck::cast_slice(data.brick_occupancy),
+                );
+                uploaded_bytes += data.brick_occupancy.len() * 4;
+            }
+            if !data.brick_materials.is_empty() {
+                queue.write_buffer(
+                    &self.brick_mat_buf,
+                    0,
+                    bytemuck::cast_slice(data.brick_materials),
+                );
+                uploaded_bytes += data.brick_materials.len() * 4;
+            }
+
+            self.cached_origin_bricks = new_origin;
+            self.cached_dims_bricks = data.dims_bricks;
+            self.cached_brick_grid.clear();
+            self.cached_brick_grid.extend_from_slice(grid_slice);
+            self.cached_brick_occ.clear();
+            self.cached_brick_occ.extend_from_slice(data.brick_occupancy);
+            self.cached_brick_mat.clear();
+            self.cached_brick_mat.extend_from_slice(data.brick_materials);
         }
-        if !data.materials_lut.is_empty() {
+
+        if !self.lut_uploaded && !data.materials_lut.is_empty() {
             let count = data.materials_lut.len().min(MAX_GPU_MATERIALS);
             queue.write_buffer(
                 &self.materials_lut_buf,
                 0,
                 bytemuck::cast_slice(&data.materials_lut[..count]),
             );
+            uploaded_bytes += count * std::mem::size_of::<GpuMaterialEntry>();
+            self.lut_uploaded = true;
         }
+
+        self.last_brickmap_upload_bytes = uploaded_bytes;
 
         if !self.brickmap_valid {
             self.brickmap_valid = true;
             // Primer brickmap válido: marcar todas las probes como stale para rellenar la caché rápido.
             self.slot_stale.fill(true);
             self.stale_count = PROBE_COUNT;
+        }
+    }
+
+    /// Parchea en O(1) una sola celda de `brick_grid` (4 B) y, si es detallada, su único brick `8³`
+    /// (`64 B` ocupación + `512 B` materiales) sin escanear ni re-subir el volumen completo.
+    /// Devuelve `true` si aplicó en sitio; `false` si se requiere `upload_brickmap` (ej. pools llenos).
+    pub fn patch_brickmap_cell(
+        &mut self,
+        queue: &wgpu::Queue,
+        grid_index: usize,
+        cell_value: u32,
+        detailed_slot: Option<(u32, &[u32], &[u32])>,
+        detailed_brick_count: Option<u32>,
+    ) -> bool {
+        if !self.brickmap_valid || grid_index >= BRICKMAP_CELLS {
+            return false;
+        }
+
+        let mut uploaded_bytes = 0usize;
+
+        if let Some((slot, occ_words, mat_words)) = detailed_slot {
+            if occ_words.len() != 16 || mat_words.len() != 128 {
+                return false;
+            }
+            let occ_start = (slot as usize) * 16;
+            let occ_end = occ_start + 16;
+            let mat_start = (slot as usize) * 128;
+            let mat_end = mat_start + 128;
+            if occ_end > self.brick_occ_cap_u32 || mat_end > self.brick_mat_cap_u32 {
+                return false;
+            }
+
+            queue.write_buffer(
+                &self.brick_occ_buf,
+                (occ_start * 4) as u64,
+                bytemuck::cast_slice(occ_words),
+            );
+            queue.write_buffer(
+                &self.brick_mat_buf,
+                (mat_start * 4) as u64,
+                bytemuck::cast_slice(mat_words),
+            );
+            uploaded_bytes += (16 + 128) * 4;
+
+            if self.cached_brick_occ.len() < occ_end {
+                self.cached_brick_occ.resize(occ_end, 0);
+            }
+            self.cached_brick_occ[occ_start..occ_end].copy_from_slice(occ_words);
+
+            if self.cached_brick_mat.len() < mat_end {
+                self.cached_brick_mat.resize(mat_end, 0);
+            }
+            self.cached_brick_mat[mat_start..mat_end].copy_from_slice(mat_words);
+        }
+
+        queue.write_buffer(
+            &self.brick_grid_buf,
+            (grid_index * 4) as u64,
+            bytemuck::bytes_of(&cell_value),
+        );
+        uploaded_bytes += 4;
+        if grid_index < self.cached_brick_grid.len() {
+            self.cached_brick_grid[grid_index] = cell_value;
+        }
+
+        if let Some(count) = detailed_brick_count
+            && self.cached_dims_bricks[3] != count
+        {
+            self.cached_dims_bricks[3] = count;
+            let header = GpuBrickmapHeader {
+                origin_bricks: [
+                    self.cached_origin_bricks[0],
+                    self.cached_origin_bricks[1],
+                    self.cached_origin_bricks[2],
+                    1,
+                ],
+                dims_bricks: self.cached_dims_bricks,
+            };
+            queue.write_buffer(&self.header_buf, 0, bytemuck::bytes_of(&header));
+            uploaded_bytes += std::mem::size_of::<GpuBrickmapHeader>();
+        }
+
+        self.last_brickmap_upload_bytes = uploaded_bytes;
+        true
+    }
+
+    #[inline]
+    pub fn cached_origin_bricks(&self) -> Option<[i32; 3]> {
+        if self.brickmap_valid {
+            Some(self.cached_origin_bricks)
+        } else {
+            None
         }
     }
 
@@ -579,6 +756,31 @@ impl LightingSystem {
         probe_gi_enabled: bool,
         budget: u32,
     ) -> u32 {
+        // Bypass real de coste cero: cuando RTGI está desactivado o no hay brickmap válido,
+        // omitir completamente el escaneo toroidal CPU y el Compute Pass en GPU.
+        if !probe_gi_enabled || !self.brickmap_valid {
+            self.probes_updated_last_frame = 0;
+            if self.last_probe_enabled {
+                let disabled_uniform = ProbeGridUniforms {
+                    origin_probes: [self.probe_origin.x, self.probe_origin.y, self.probe_origin.z, 0],
+                    dims_and_dispatch: [PROBE_GRID_X, PROBE_GRID_Y, PROBE_GRID_Z, 0],
+                    params: [
+                        PROBE_SPACING,
+                        40.0,
+                        self.frame_counter as f32,
+                        if self.brickmap_valid { 1.0 } else { 0.0 },
+                    ],
+                };
+                queue.write_buffer(
+                    &self.probe_uniform_buf,
+                    0,
+                    bytemuck::bytes_of(&disabled_uniform),
+                );
+                self.last_probe_enabled = false;
+            }
+            return 0;
+        }
+        self.last_probe_enabled = true;
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
         // Si el sol saltó bruscamente (slider manual de hora del día), refrescar la caché rápidamente.
@@ -621,12 +823,12 @@ impl LightingSystem {
         }
 
         let max_updates = (budget as usize).clamp(16, MAX_PROBE_UPDATES_PER_FRAME);
-        let mut dispatch_list: Vec<u32> = Vec::with_capacity(max_updates);
+        self.dispatch_list_scratch.clear();
 
         if probe_gi_enabled && self.brickmap_valid {
             // 1. Prioridad máxima: probes `stale` ordenadas por proximidad al jugador
             if self.stale_count > 0 {
-                let mut stale_candidates: Vec<(f32, usize)> = Vec::new();
+                self.stale_candidates_scratch.clear();
                 for (slot, &is_stale) in self.slot_stale.iter().enumerate() {
                     if is_stale {
                         let c = self.slot_coords[slot];
@@ -635,24 +837,25 @@ impl LightingSystem {
                             c.y as f32 * PROBE_SPACING + PROBE_SPACING * 0.5,
                             c.z as f32 * PROBE_SPACING + PROBE_SPACING * 0.5,
                         );
-                        stale_candidates.push((wp.distance_squared(player_pos), slot));
+                        self.stale_candidates_scratch
+                            .push((wp.distance_squared(player_pos), slot));
                     }
                 }
-                if stale_candidates.len() > max_updates {
-                    stale_candidates.select_nth_unstable_by(max_updates, |a, b| {
-                        a.0.total_cmp(&b.0)
-                    });
-                    stale_candidates.truncate(max_updates);
+                if self.stale_candidates_scratch.len() > max_updates {
+                    self.stale_candidates_scratch
+                        .select_nth_unstable_by(max_updates, |a, b| a.0.total_cmp(&b.0));
+                    self.stale_candidates_scratch.truncate(max_updates);
                 }
-                for (_, slot) in stale_candidates {
+                for &(_, slot) in &self.stale_candidates_scratch {
                     self.slot_stale[slot] = false;
                     self.stale_count = self.stale_count.saturating_sub(1);
-                    dispatch_list.push(pack_dispatch_entry(slot as u32, true));
+                    self.dispatch_list_scratch
+                        .push(pack_dispatch_entry(slot as u32, true));
                 }
             }
 
             // 2. Presupuesto restante: round-robin priorizado por distancia (60% anillo cercano, 40% volumen global)
-            let remaining = max_updates.saturating_sub(dispatch_list.len());
+            let remaining = max_updates.saturating_sub(self.dispatch_list_scratch.len());
             if remaining > 0 {
                 let near_quota = (remaining * 3) / 5;
                 let far_quota = remaining - near_quota;
@@ -678,18 +881,20 @@ impl LightingSystem {
                         near_origin.y + ly,
                         near_origin.z + lz,
                     );
-                    dispatch_list.push(pack_dispatch_entry(slot as u32, false));
+                    self.dispatch_list_scratch
+                        .push(pack_dispatch_entry(slot as u32, false));
                 }
 
                 for _ in 0..far_quota {
                     let slot = self.rr_far_cursor % PROBE_COUNT;
                     self.rr_far_cursor = (self.rr_far_cursor + 1) % PROBE_COUNT;
-                    dispatch_list.push(pack_dispatch_entry(slot as u32, false));
+                    self.dispatch_list_scratch
+                        .push(pack_dispatch_entry(slot as u32, false));
                 }
             }
         }
 
-        let dispatch_count = dispatch_list.len() as u32;
+        let dispatch_count = self.dispatch_list_scratch.len() as u32;
         self.probes_updated_last_frame = dispatch_count;
 
         let probe_uniform = ProbeGridUniforms {
@@ -714,7 +919,11 @@ impl LightingSystem {
         queue.write_buffer(&self.probe_uniform_buf, 0, bytemuck::bytes_of(&probe_uniform));
 
         if dispatch_count > 0 {
-            queue.write_buffer(&self.dispatch_buf, 0, bytemuck::cast_slice(&dispatch_list));
+            queue.write_buffer(
+                &self.dispatch_buf,
+                0,
+                bytemuck::cast_slice(&self.dispatch_list_scratch),
+            );
             let workgroups = dispatch_count.div_ceil(64);
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("vox_rtgi_probes_compute_pass"),
@@ -732,6 +941,75 @@ impl LightingSystem {
     pub fn is_brickmap_valid(&self) -> bool {
         self.brickmap_valid
     }
+
+    /// Capacidad actual en slots de bricks `8³` del pool de ocupación/materiales en GPU.
+    #[inline]
+    pub fn brick_pool_capacity_slots(&self) -> usize {
+        (self.brick_occ_cap_u32 / 16).min(self.brick_mat_cap_u32 / 128)
+    }
+}
+
+/// Compara `src` contra `cache` en bloques de `chunk_words` y sube únicamente los rangos
+/// contiguos modificados mediante `queue.write_buffer` (coalesciendo bloques adyacentes sucios).
+fn write_dirty_u32_ranges(
+    queue: &wgpu::Queue,
+    buf: &wgpu::Buffer,
+    cache: &mut Vec<u32>,
+    src: &[u32],
+    chunk_words: usize,
+) -> usize {
+    let step = chunk_words.max(1);
+    let old_len = cache.len();
+    let new_len = src.len();
+    let common_len = old_len.min(new_len);
+    let mut bytes_written = 0usize;
+
+    let mut run_start: Option<usize> = None;
+    let mut i = 0usize;
+    while i < common_len {
+        let end = (i + step).min(common_len);
+        let dirty = cache[i..end] != src[i..end];
+        if dirty {
+            if run_start.is_none() {
+                run_start = Some(i);
+            }
+        } else if let Some(rs) = run_start.take() {
+            cache[rs..i].copy_from_slice(&src[rs..i]);
+            queue.write_buffer(buf, (rs * 4) as u64, bytemuck::cast_slice(&src[rs..i]));
+            bytes_written += (i - rs) * 4;
+        }
+        i = end;
+    }
+
+    if let Some(rs) = run_start {
+        if new_len > common_len {
+            // Coalescer el rango sucio final con la cola recién agregada en una sola llamada `write_buffer`
+            cache[rs..common_len].copy_from_slice(&src[rs..common_len]);
+            cache.extend_from_slice(&src[common_len..new_len]);
+            queue.write_buffer(buf, (rs * 4) as u64, bytemuck::cast_slice(&src[rs..new_len]));
+            bytes_written += (new_len - rs) * 4;
+            return bytes_written;
+        }
+        cache[rs..common_len].copy_from_slice(&src[rs..common_len]);
+        queue.write_buffer(
+            buf,
+            (rs * 4) as u64,
+            bytemuck::cast_slice(&src[rs..common_len]),
+        );
+        bytes_written += (common_len - rs) * 4;
+    } else if new_len > common_len {
+        cache.extend_from_slice(&src[common_len..new_len]);
+        queue.write_buffer(
+            buf,
+            (common_len * 4) as u64,
+            bytemuck::cast_slice(&src[common_len..new_len]),
+        );
+        bytes_written += (new_len - common_len) * 4;
+    } else if new_len < old_len {
+        cache.truncate(new_len);
+    }
+
+    bytes_written
 }
 
 fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {

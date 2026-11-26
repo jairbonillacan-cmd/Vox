@@ -445,7 +445,7 @@ impl GraphicsSettings {
                 rt_shadow_steps: 48,
                 probe_gi_enabled: false,
                 probe_updates_per_frame: 32,
-                bloom_intensity: 0.15,
+                bloom_intensity: 0.0,
                 water_quality: WaterQuality::Low,
                 cloud_shadows: false,
                 vsync: false,

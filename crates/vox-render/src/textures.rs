@@ -936,6 +936,17 @@ pub fn generate_layer_mips(layer: u32) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
 /// Crea ambos `Texture2DArray` (`16×16×83`, 5 mipmaps: Albedo sRGB + PBR lineal) y el sampler
 /// anisotrópico 8× (`Linear` min/mag/mip válido en `wgpu 24`; el shader aplica box-AA pixel-art nítido de cerca).
 pub fn create_voxel_textures(device: &wgpu::Device, queue: &wgpu::Queue) -> VoxelTextureBundle {
+    create_voxel_textures_with_anisotropy(device, queue, 8)
+}
+
+/// Igual que [`create_voxel_textures`], permitiendo ajustar `anisotropy_clamp` (`1..=16`)
+/// para máxima compatibilidad en adaptadores GL/downlevel o GPUs integradas antiguas.
+pub fn create_voxel_textures_with_anisotropy(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    anisotropy_clamp: u16,
+) -> VoxelTextureBundle {
+    let anisotropy_clamp = anisotropy_clamp.clamp(1, 16);
     let layers = tile::LAYER_COUNT;
     let size = wgpu::Extent3d {
         width: TILE_SIZE,
@@ -1026,7 +1037,7 @@ pub fn create_voxel_textures(device: &wgpu::Device, queue: &wgpu::Queue) -> Voxe
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         mipmap_filter: wgpu::FilterMode::Linear,
-        anisotropy_clamp: 8,
+        anisotropy_clamp,
         ..Default::default()
     });
 

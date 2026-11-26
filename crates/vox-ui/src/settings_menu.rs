@@ -1,13 +1,19 @@
-//! Ventana modal de Pausa y Ajustes (`ESC`) con 4 pestañas + editor gráfico compartido
-//! 1:1 con `apps/vox-launcher`.
+//! Ventana modal artesanal de Pausa y Ajustes (`ESC`) coronada con pasto pixel-art y
+//! flores silvestres + editor gráfico compartido 1:1 con `apps/vox-launcher`.
 
-use egui::{Align2, Color32, CornerRadius, FontId, Order, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
 use serde::{Deserialize, Serialize};
 use vox_core::{BiomeId, GameSettings, GraphicsPreset, GraphicsSettings, WaterQuality};
 use vox_render::CameraMode;
 
+use crate::pixel_art::{grass_crest_texture, paint_voxel_icon};
 use crate::theme::{
-    VoxPalette, biome_category_color, card_frame, draw_modal_backdrop, modal_frame, pill_badge,
+    VoxPalette, biome_category_color, biome_signature_voxel, draw_modal_backdrop, pill_badge,
+};
+use crate::widgets::{
+    draw_carved_stone_card, draw_grass_crowned_panel, draw_oak_timber_panel, draw_pixel_bevel_box,
+    vox_grass_button, vox_nature_checkbox, vox_nature_slider, vox_nature_slider_u32,
+    vox_section_header, vox_terracotta_button, vox_wood_button,
 };
 use crate::{HudState, UiAction, UiTelemetry};
 
@@ -32,62 +38,38 @@ impl SettingsTab {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Graphics => "Gráficos",
-            Self::Controls => "Controles y Cámara",
-            Self::WorldBiomes => "Mundo y 24 Biomas",
-            Self::Diagnostics => "Diagnóstico",
+            Self::Controls => "Controles",
+            Self::WorldBiomes => "24 Biomas",
+            Self::Diagnostics => "Rendimiento",
         }
     }
 }
 
-fn full_width_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    card_frame().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        add_contents(ui);
-    });
+/// Etiqueta amigable universal por perfil gráfico (compartida con el Launcher).
+pub const fn preset_friendly_label(preset: GraphicsPreset) -> &'static str {
+    match preset {
+        GraphicsPreset::Low => "Bajo (Portátil / Máx. FPS)",
+        GraphicsPreset::Medium => "Medio (Equilibrado)",
+        GraphicsPreset::High => "Alto (RTGI)",
+        GraphicsPreset::Ultra => "Ultra",
+        GraphicsPreset::Extreme => "Extremo",
+    }
 }
 
 /// Editor compartido de `GraphicsSettings` usado tanto en el menú in-game `ESC`
-/// como en la pestaña "Ajustes Gráficos" del Launcher nativo.
+/// como en la pestaña "Gráficos" del Launcher nativo.
 /// Devuelve `true` si el usuario modificó cualquier parámetro.
 pub fn draw_graphics_settings_editor(ui: &mut egui::Ui, graphics: &mut GraphicsSettings) -> bool {
     let mut changed = false;
 
-    // 1. Selector rápido de Presets
-    full_width_card(ui, |ui| {
-        ui.label(
-            egui::RichText::new("PERFIL GRÁFICO RÁPIDO")
-                .size(11.5)
-                .strong()
-                .color(VoxPalette::ACCENT_TEAL),
-        );
-        ui.add_space(4.0);
+    // 1. Perfil Gráfico Rápido
+    draw_carved_stone_card(ui, |ui| {
+        vox_section_header(ui, "Perfil Gráfico Rápido");
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             for preset in GraphicsPreset::ALL {
                 let selected = graphics.preset == preset;
-                let btn = egui::Button::new(
-                    egui::RichText::new(preset.display_name())
-                        .strong()
-                        .color(if selected {
-                            Color32::WHITE
-                        } else {
-                            VoxPalette::TEXT_SECONDARY
-                        }),
-                )
-                .fill(if selected {
-                    VoxPalette::ACCENT_TEAL_BG
-                } else {
-                    VoxPalette::BG_INPUT
-                })
-                .stroke(Stroke::new(
-                    if selected { 1.4 } else { 1.0_f32 },
-                    if selected {
-                        VoxPalette::ACCENT_TEAL
-                    } else {
-                        VoxPalette::BORDER_SUBTLE
-                    },
-                ));
-
-                if ui.add(btn).clicked() {
+                if vox_wood_button(ui, preset_friendly_label(preset), selected).clicked() {
                     let prev_time = graphics.time_of_day;
                     let prev_auto = graphics.auto_day_cycle;
                     let prev_fov = graphics.fov_deg;
@@ -99,50 +81,46 @@ pub fn draw_graphics_settings_editor(ui: &mut egui::Ui, graphics: &mut GraphicsS
                 }
             }
         });
+        ui.label(
+            egui::RichText::new(
+                "Tip: desactivar RTGI, Sombras DDA, Bloom (0.00) o MSAA omite esos pases de GPU por completo para máximo rendimiento en cualquier PC.",
+            )
+            .size(11.5)
+            .color(VoxPalette::TEXT_MUTED),
+        );
     });
 
-    ui.add_space(6.0);
+    ui.add_space(2.0);
 
-    // 2. Geometría, Antialiasing y Presentación
-    full_width_card(ui, |ui| {
-        ui.label(
-            egui::RichText::new("GEOMETRÍA Y RENDIMIENTO")
-                .size(11.5)
-                .strong()
-                .color(VoxPalette::ACCENT_TEAL),
-        );
-        ui.add_space(4.0);
+    // 2. Calidad y Rendimiento
+    draw_carved_stone_card(ui, |ui| {
+        vox_section_header(ui, "Calidad y Rendimiento");
 
         egui::Grid::new("vox_gfx_perf_grid")
             .num_columns(2)
-            .min_col_width(240.0)
-            .spacing(Vec2::new(22.0, 7.5))
+            .min_col_width(215.0)
+            .spacing(Vec2::new(18.0, 5.0))
             .show(ui, |ui| {
                 ui.label("Distancia de Renderizado");
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::Slider::new(&mut graphics.render_distance_chunks, 4..=14)
-                            .suffix(" chunks"),
-                    );
-                    if resp.changed() {
-                        changed = true;
-                    }
-                    let meters = graphics.render_distance_chunks * 64;
-                    ui.label(
-                        egui::RichText::new(format!("(~{meters} m)"))
-                            .size(11.5)
-                            .color(VoxPalette::TEXT_MUTED),
-                    );
-                });
+                if vox_nature_slider_u32(
+                    ui,
+                    "vox_slider_render_dist",
+                    &mut graphics.render_distance_chunks,
+                    4..=14,
+                    |v| format!("{v} ch ({}m)", v * 64),
+                )
+                .changed()
+                {
+                    changed = true;
+                }
                 ui.end_row();
 
                 ui.label("Antialiasing MSAA");
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     for (samples, label) in [(1u32, "Off"), (2, "2x"), (4, "4x")] {
-                        if ui
-                            .selectable_value(&mut graphics.msaa_samples, samples, label)
-                            .changed()
-                        {
+                        if vox_wood_button(ui, label, graphics.msaa_samples == samples).clicked() {
+                            graphics.msaa_samples = samples;
                             changed = true;
                         }
                     }
@@ -150,34 +128,34 @@ pub fn draw_graphics_settings_editor(ui: &mut egui::Ui, graphics: &mut GraphicsS
                 ui.end_row();
 
                 ui.label("Escala de Resolución");
-                ui.horizontal(|ui| {
-                    let mut scale_pct = (graphics.render_scale * 100.0).clamp(50.0, 100.0);
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut scale_pct, 50.0..=100.0)
-                                .step_by(5.0)
-                                .fixed_decimals(0)
-                                .suffix("%"),
-                        )
-                        .changed()
-                    {
-                        graphics.render_scale = (scale_pct / 100.0).clamp(0.5, 1.0);
-                        changed = true;
-                    }
-                });
+                let mut scale_pct = (graphics.render_scale * 100.0).clamp(50.0, 100.0);
+                if vox_nature_slider(
+                    ui,
+                    "vox_slider_render_scale",
+                    &mut scale_pct,
+                    50.0..=100.0,
+                    Some(5.0),
+                    |v| format!("{v:.0}%"),
+                )
+                .changed()
+                {
+                    graphics.render_scale = (scale_pct / 100.0).clamp(0.5, 1.0);
+                    changed = true;
+                }
                 ui.end_row();
 
-                ui.label("Calidad del Agua (Beer-Lambert)");
+                ui.label("Calidad del Agua");
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     for quality in WaterQuality::ALL {
-                        if ui
-                            .selectable_value(
-                                &mut graphics.water_quality,
-                                quality,
-                                quality.display_name(),
-                            )
-                            .changed()
+                        let q_label = match quality {
+                            WaterQuality::Low => "Baja (Rápida)",
+                            WaterQuality::Medium => "Media",
+                            WaterQuality::High => "Alta",
+                        };
+                        if vox_wood_button(ui, q_label, graphics.water_quality == quality).clicked()
                         {
+                            graphics.water_quality = quality;
                             changed = true;
                         }
                     }
@@ -186,15 +164,15 @@ pub fn draw_graphics_settings_editor(ui: &mut egui::Ui, graphics: &mut GraphicsS
 
                 ui.label("Sincronización y FPS");
                 ui.horizontal(|ui| {
-                    if ui.checkbox(&mut graphics.vsync, "VSync").changed() {
+                    if vox_nature_checkbox(ui, &mut graphics.vsync, "VSync").changed() {
                         changed = true;
                     }
                     ui.add_space(10.0);
                     egui::ComboBox::from_id_salt("vox_fps_limit_combo")
                         .selected_text(if graphics.fps_limit == 0 {
-                            "FPS: Sin límite".to_string()
+                            "Sin límite".to_string()
                         } else {
-                            format!("FPS: {}", graphics.fps_limit)
+                            format!("{} FPS", graphics.fps_limit)
                         })
                         .show_ui(ui, |ui| {
                             for (limit, text) in [
@@ -218,35 +196,32 @@ pub fn draw_graphics_settings_editor(ui: &mut egui::Ui, graphics: &mut GraphicsS
             });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(2.0);
 
-    // 3. Iluminación Ray-Traced, Probe RTGI y Post-Proceso
-    full_width_card(ui, |ui| {
-        ui.label(
-            egui::RichText::new("ILUMINACIÓN RAY-TRACED Y ATMÓSFERA")
-                .size(11.5)
-                .strong()
-                .color(VoxPalette::ACCENT_AMBER),
-        );
-        ui.add_space(4.0);
+    // 3. Iluminación Ray-Traced, Atmósfera y Ciclo Solar
+    draw_carved_stone_card(ui, |ui| {
+        vox_section_header(ui, "Iluminación, Sombras y Ciclo Solar");
 
         egui::Grid::new("vox_gfx_rt_grid")
             .num_columns(2)
-            .min_col_width(240.0)
-            .spacing(Vec2::new(22.0, 7.5))
+            .min_col_width(215.0)
+            .spacing(Vec2::new(18.0, 5.0))
             .show(ui, |ui| {
-                ui.label("Sombras Solares Ray-Traced");
+                ui.label("Sombras Solares DDA");
                 ui.horizontal(|ui| {
-                    if ui.checkbox(&mut graphics.rt_sun_shadows, "Activar DDA").changed() {
+                    if vox_nature_checkbox(ui, &mut graphics.rt_sun_shadows, "Activar").changed() {
                         changed = true;
                     }
+                    ui.add_space(4.0);
                     ui.add_enabled_ui(graphics.rt_sun_shadows, |ui| {
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut graphics.rt_shadow_steps, 32..=256)
-                                    .suffix(" pasos"),
-                            )
-                            .changed()
+                        if vox_nature_slider_u32(
+                            ui,
+                            "vox_slider_shadow_steps",
+                            &mut graphics.rt_shadow_steps,
+                            32..=256,
+                            |v| format!("{v} pasos"),
+                        )
+                        .changed()
                         {
                             changed = true;
                         }
@@ -254,21 +229,22 @@ pub fn draw_graphics_settings_editor(ui: &mut egui::Ui, graphics: &mut GraphicsS
                 });
                 ui.end_row();
 
-                ui.label("Probe RTGI (Iluminación Global)");
+                ui.label("Probe RTGI (Luz Global)");
                 ui.horizontal(|ui| {
-                    if ui.checkbox(&mut graphics.probe_gi_enabled, "Activar").changed() {
+                    if vox_nature_checkbox(ui, &mut graphics.probe_gi_enabled, "Activar").changed()
+                    {
                         changed = true;
                     }
+                    ui.add_space(4.0);
                     ui.add_enabled_ui(graphics.probe_gi_enabled, |ui| {
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut graphics.probe_updates_per_frame,
-                                    16..=512,
-                                )
-                                .suffix(" probes/f"),
-                            )
-                            .changed()
+                        if vox_nature_slider_u32(
+                            ui,
+                            "vox_slider_probe_budget",
+                            &mut graphics.probe_updates_per_frame,
+                            16..=512,
+                            |v| format!("{v} pr/f"),
+                        )
+                        .changed()
                         {
                             changed = true;
                         }
@@ -276,79 +252,66 @@ pub fn draw_graphics_settings_editor(ui: &mut egui::Ui, graphics: &mut GraphicsS
                 });
                 ui.end_row();
 
-                ui.label("Intensidad de Bloom Físico");
-                if ui
-                    .add(
-                        egui::Slider::new(&mut graphics.bloom_intensity, 0.0..=1.5)
-                            .fixed_decimals(2),
-                    )
-                    .changed()
+                ui.label("Intensidad de Bloom");
+                if vox_nature_slider(
+                    ui,
+                    "vox_slider_bloom",
+                    &mut graphics.bloom_intensity,
+                    0.0..=1.5,
+                    Some(0.05),
+                    |v| format!("{v:.2}"),
+                )
+                .changed()
                 {
                     changed = true;
                 }
                 ui.end_row();
 
-                ui.label("Sombras de Nubes 16×16");
-                if ui
-                    .checkbox(&mut graphics.cloud_shadows, "Proyectar sombras en terreno")
-                    .changed()
+                ui.label("Sombras de Nubes");
+                if vox_nature_checkbox(
+                    ui,
+                    &mut graphics.cloud_shadows,
+                    "Proyectar sombras de nubes en el terreno",
+                )
+                .changed()
+                {
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label("Hora del Día");
+                if vox_nature_slider(
+                    ui,
+                    "vox_slider_time_of_day",
+                    &mut graphics.time_of_day,
+                    0.0..=24.0,
+                    Some(0.25),
+                    format_time_of_day,
+                )
+                .changed()
                 {
                     changed = true;
                 }
                 ui.end_row();
             });
-    });
 
-    ui.add_space(6.0);
-
-    // 4. Hora del Día y Ciclo Solar
-    full_width_card(ui, |ui| {
-        ui.label(
-            egui::RichText::new("SOL Y CICLO DÍA / NOCHE")
-                .size(11.5)
-                .strong()
-                .color(VoxPalette::ACCENT_AMBER),
-        );
-        ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
-            ui.label("Hora del día");
-            let formatted = format_time_of_day(graphics.time_of_day);
-            if ui
-                .add(
-                    egui::Slider::new(&mut graphics.time_of_day, 0.0..=24.0)
-                        .step_by(0.25)
-                        .custom_formatter(|v, _| format_time_of_day(v as f32)),
-                )
-                .changed()
-            {
-                changed = true;
-            }
-            ui.label(
-                egui::RichText::new(formatted)
-                    .monospace()
-                    .color(VoxPalette::ACCENT_AMBER),
-            );
-        });
-
-        ui.add_space(4.0);
+        ui.add_space(3.0);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             for (label, hour) in [
                 ("Amanecer", 6.25f32),
                 ("Mediodía", 12.5f32),
-                ("Hora Dorada", 17.5f32),
-                ("Noche", 22.5f32),
+                ("Hora Dorada", 17.25f32),
+                ("Noche", 22.25f32),
             ] {
-                if ui.button(label).clicked() {
+                let is_near = (graphics.time_of_day - hour).abs() < 0.75;
+                if vox_wood_button(ui, label, is_near).clicked() {
                     graphics.time_of_day = hour;
                     changed = true;
                 }
             }
-            ui.add_space(12.0);
-            if ui
-                .checkbox(&mut graphics.auto_day_cycle, "Ciclo Día/Noche Automático")
-                .changed()
-            {
+            ui.add_space(8.0);
+            if vox_nature_checkbox(ui, &mut graphics.auto_day_cycle, "Ciclo automático").changed() {
                 changed = true;
             }
         });
@@ -371,148 +334,175 @@ pub fn draw_settings_modal(
     draw_modal_backdrop(ctx, "vox_pause_backdrop");
 
     let screen = ctx.screen_rect();
-    let modal_w = (screen.width() - 48.0).clamp(480.0, 900.0);
-    let modal_h = (screen.height() - 108.0).clamp(480.0, 690.0);
+    let modal_w = (screen.width() - 64.0).clamp(560.0, 900.0);
+    let modal_h = (screen.height() - 56.0).clamp(500.0, 764.0);
 
     egui::Area::new(egui::Id::new("vox_pause_settings_modal"))
-        .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, -24.0))
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .order(Order::Foreground)
         .show(ctx, |ui| {
-            modal_frame().show(ui, |ui| {
+            draw_grass_crowned_panel(ui, |ui| {
                 ui.set_width(modal_w);
                 ui.set_height(modal_h);
 
-                // Cabecera + Tabs
+                // Cabecera con emblema 3D del bloque de pasto y título cálido
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("VOX ENGINE")
-                            .size(19.0)
-                            .strong()
-                            .color(VoxPalette::ACCENT_TEAL),
+                    let (emblem_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+                    draw_pixel_bevel_box(
+                        ui.painter(),
+                        emblem_rect,
+                        VoxPalette::BG_INPUT,
+                        VoxPalette::BEVEL_DARK,
+                        VoxPalette::BEVEL_LIGHT,
+                        VoxPalette::OUTLINE_DARK,
+                        1.5,
                     );
-                    ui.label(
-                        egui::RichText::new("// PAUSA Y AJUSTES")
-                            .size(16.0)
-                            .strong()
-                            .color(VoxPalette::TEXT_PRIMARY),
+                    let crest = grass_crest_texture(ctx);
+                    ui.painter().image(
+                        crest,
+                        emblem_rect.shrink(2.0),
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
                     );
 
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(
+                            egui::RichText::new("VOX — Pausa y Ajustes")
+                                .size(20.0)
+                                .strong()
+                                .color(VoxPalette::TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Mundo: {}  ·  Semilla {}",
+                                telemetry.world_name, telemetry.world_seed
+                            ))
+                            .size(12.0)
+                            .color(VoxPalette::TEXT_MUTED),
+                        );
+                    });
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let world_badge = format!(
-                            "{}  •  Seed {}",
-                            telemetry.world_name, telemetry.world_seed
-                        );
-                        pill_badge(
-                            ui,
-                            &world_badge,
-                            VoxPalette::TEXT_SECONDARY,
-                            VoxPalette::BG_INPUT,
-                        );
+                        // Insignia del bioma actual con su icono 3D real
+                        egui::Frame::new()
+                            .fill(VoxPalette::BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (ic, _) =
+                                        ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                                    paint_voxel_icon(
+                                        ctx,
+                                        ui.painter(),
+                                        ic,
+                                        biome_signature_voxel(telemetry.current_biome),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(telemetry.current_biome.display_name())
+                                            .size(12.0)
+                                            .strong()
+                                            .color(VoxPalette::TEXT_SECONDARY),
+                                    );
+                                });
+                            });
                     });
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(4.0);
 
+                // Pestañas táctiles de madera tallada con remate de musgo verde en la activa
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
                     for tab in SettingsTab::ALL {
                         let active = hud.settings_tab == tab;
-                        let btn = egui::Button::new(
-                            egui::RichText::new(tab.label())
-                                .size(13.5)
-                                .strong()
-                                .color(if active {
-                                    Color32::WHITE
-                                } else {
-                                    VoxPalette::TEXT_SECONDARY
-                                }),
-                        )
-                        .fill(if active {
-                            VoxPalette::ACCENT_TEAL_BG
-                        } else {
-                            VoxPalette::BG_CARD
-                        })
-                        .stroke(Stroke::new(
-                            if active { 1.4 } else { 1.0_f32 },
-                            if active {
-                                VoxPalette::ACCENT_TEAL
-                            } else {
-                                VoxPalette::BORDER_SUBTLE
-                            },
-                        ));
-                        if ui.add(btn).clicked() {
+                        if vox_wood_button(ui, tab.label(), active).clicked() {
                             hud.settings_tab = tab;
                         }
                     }
                 });
 
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+                draw_carved_divider(ui);
+                ui.add_space(4.0);
 
-                // Cuerpo con ScrollArea
-                let content_h = (modal_h - 134.0).max(200.0);
+                // Cuerpo desplazable con altura calculada exactamente respecto al dock inferior (cero recortes)
+                let bottom_dock_reserve = 68.0;
+                let scroll_h = (ui.available_height() - bottom_dock_reserve).max(180.0);
                 egui::ScrollArea::vertical()
                     .id_salt("vox_settings_content_scroll")
-                    .max_height(content_h)
+                    .max_height(scroll_h)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match hud.settings_tab {
-                        SettingsTab::Graphics => {
-                            if draw_graphics_settings_editor(ui, &mut settings.graphics) {
-                                actions.push(UiAction::SettingsChanged);
+                    .show(ui, |ui| {
+                        match hud.settings_tab {
+                            SettingsTab::Graphics => {
+                                if draw_graphics_settings_editor(ui, &mut settings.graphics) {
+                                    actions.push(UiAction::SettingsChanged);
+                                }
+                            }
+                            SettingsTab::Controls => {
+                                draw_controls_tab(ui, hud, settings, telemetry, actions);
+                            }
+                            SettingsTab::WorldBiomes => {
+                                draw_world_biomes_tab(ctx, ui, hud, telemetry, actions);
+                            }
+                            SettingsTab::Diagnostics => {
+                                draw_diagnostics_tab(ui, telemetry);
                             }
                         }
-                        SettingsTab::Controls => {
-                            draw_controls_tab(ui, hud, settings, telemetry, actions);
-                        }
-                        SettingsTab::WorldBiomes => {
-                            draw_world_biomes_tab(ui, hud, telemetry, actions);
-                        }
-                        SettingsTab::Diagnostics => {
-                            draw_diagnostics_tab(ui, telemetry);
-                        }
+                        ui.add_space(6.0);
                     });
 
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
+                ui.add_space(4.0);
 
-                // Barra inferior de acciones rápidas
-                ui.horizontal(|ui| {
-                    let resume_btn = egui::Button::new(
-                        egui::RichText::new("▶ Reanudar (ESC)")
-                            .strong()
-                            .color(VoxPalette::BG_DEEP),
-                    )
-                    .fill(VoxPalette::ACCENT_TEAL)
-                    .stroke(Stroke::NONE);
-                    if ui.add(resume_btn).clicked() {
-                        hud.pause_open = false;
-                        actions.push(UiAction::ResumeGame);
-                    }
+                // Dock inferior de madera tallada (Reanudar en pasto esmeralda, Roble Guardar/Captura, Terracota Salir)
+                draw_oak_timber_panel(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
 
-                    if ui.button("Guardar Mundo").clicked() {
-                        actions.push(UiAction::SaveWorld);
-                    }
-
-                    if ui.button("Captura (F2)").clicked() {
-                        actions.push(UiAction::TakeScreenshot);
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let quit_btn = egui::Button::new(
-                            egui::RichText::new("Salir al Escritorio")
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(VoxPalette::DANGER_BG)
-                        .stroke(Stroke::new(1.0_f32, VoxPalette::DANGER));
-                        if ui.add(quit_btn).clicked() {
-                            actions.push(UiAction::QuitToDesktop);
+                        if vox_grass_button(ui, "▶ Reanudar", true).clicked() {
+                            hud.pause_open = false;
+                            actions.push(UiAction::ResumeGame);
                         }
+
+                        if vox_wood_button(ui, "Guardar", false).clicked() {
+                            actions.push(UiAction::SaveWorld);
+                        }
+
+                        if vox_wood_button(ui, "Captura (F2)", false).clicked() {
+                            actions.push(UiAction::TakeScreenshot);
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if vox_terracotta_button(ui, "Salir").clicked() {
+                                actions.push(UiAction::QuitToDesktop);
+                            }
+                        });
                     });
                 });
             });
         });
+}
+
+fn draw_carved_divider(ui: &mut egui::Ui) {
+    let w = ui.available_width().max(40.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 3.0), Sense::hover());
+    ui.painter().rect_filled(
+        Rect::from_min_size(rect.min, Vec2::new(w, 1.5)),
+        CornerRadius::ZERO,
+        VoxPalette::BEVEL_DARK,
+    );
+    ui.painter().rect_filled(
+        Rect::from_min_size(Pos2::new(rect.min.x, rect.min.y + 1.5), Vec2::new(w, 1.0)),
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(110, 92, 70, 120),
+    );
 }
 
 fn draw_controls_tab(
@@ -524,69 +514,67 @@ fn draw_controls_tab(
 ) {
     let mut changed = false;
 
-    full_width_card(ui, |ui| {
-        ui.label(
-            egui::RichText::new("CÁMARA Y SENSIBILIDAD")
-                .size(11.5)
-                .strong()
-                .color(VoxPalette::ACCENT_TEAL),
-        );
-        ui.add_space(4.0);
+    draw_carved_stone_card(ui, |ui| {
+        vox_section_header(ui, "Cámara y Sensibilidad");
 
         egui::Grid::new("vox_controls_grid")
             .num_columns(2)
-            .min_col_width(220.0)
-            .spacing(Vec2::new(22.0, 7.5))
+            .min_col_width(215.0)
+            .spacing(Vec2::new(18.0, 6.0))
             .show(ui, |ui| {
                 ui.label("Campo de Visión (FOV)");
-                if ui
-                    .add(
-                        egui::Slider::new(&mut settings.graphics.fov_deg, 60.0..=110.0)
-                            .fixed_decimals(0)
-                            .suffix("°"),
-                    )
-                    .changed()
+                if vox_nature_slider(
+                    ui,
+                    "vox_slider_fov",
+                    &mut settings.graphics.fov_deg,
+                    60.0..=110.0,
+                    Some(1.0),
+                    |v| format!("{v:.0}°"),
+                )
+                .changed()
                 {
                     changed = true;
                 }
                 ui.end_row();
 
                 ui.label("Sensibilidad del Ratón");
-                if ui
-                    .add(
-                        egui::Slider::new(&mut settings.gameplay.mouse_sensitivity, 0.1..=5.0)
-                            .fixed_decimals(2)
-                            .suffix("x"),
-                    )
-                    .changed()
+                if vox_nature_slider(
+                    ui,
+                    "vox_slider_mouse_sens",
+                    &mut settings.gameplay.mouse_sensitivity,
+                    0.1..=5.0,
+                    Some(0.05),
+                    |v| format!("{v:.2}x"),
+                )
+                .changed()
                 {
                     changed = true;
                 }
                 ui.end_row();
 
-                ui.label("Opciones de Entrada y HUD");
+                ui.label("Opciones de Entrada");
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .checkbox(&mut settings.gameplay.invert_y, "Invertir Eje Y")
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+                    if vox_nature_checkbox(ui, &mut settings.gameplay.invert_y, "Invertir Eje Y")
                         .changed()
                     {
                         changed = true;
                     }
-                    if ui
-                        .checkbox(
-                            &mut settings.gameplay.show_debug_hud,
-                            "Mostrar HUD Diagnóstico (F3)",
-                        )
-                        .changed()
+                    if vox_nature_checkbox(
+                        ui,
+                        &mut settings.gameplay.show_debug_hud,
+                        "HUD Diagnóstico (F3)",
+                    )
+                    .changed()
                     {
                         changed = true;
                     }
-                    if ui
-                        .checkbox(
-                            &mut settings.gameplay.start_in_walk_mode,
-                            "Iniciar con Físicas",
-                        )
-                        .changed()
+                    if vox_nature_checkbox(
+                        ui,
+                        &mut settings.gameplay.start_in_walk_mode,
+                        "Iniciar con Físicas",
+                    )
+                    .changed()
                     {
                         changed = true;
                     }
@@ -595,11 +583,12 @@ fn draw_controls_tab(
 
                 ui.label("Modo de Cámara");
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let is_fps = hud.camera_mode == CameraMode::FirstPerson;
-                    if ui.selectable_label(is_fps, "Primera Persona").clicked() && !is_fps {
+                    if vox_wood_button(ui, "Primera Persona", is_fps).clicked() && !is_fps {
                         actions.push(UiAction::ToggleCameraMode);
                     }
-                    if ui.selectable_label(!is_fps, "Isométrico").clicked() && is_fps {
+                    if vox_wood_button(ui, "Isométrico", !is_fps).clicked() && is_fps {
                         actions.push(UiAction::ToggleCameraMode);
                     }
                 });
@@ -607,19 +596,12 @@ fn draw_controls_tab(
 
                 ui.label("Modo de Movimiento");
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let walk_active = telemetry.walk_mode;
-                    if ui
-                        .selectable_label(walk_active, "Exploración Físicas")
-                        .clicked()
-                        && !walk_active
-                    {
+                    if vox_wood_button(ui, "Exploración", walk_active).clicked() && !walk_active {
                         actions.push(UiAction::ToggleWalkMode);
                     }
-                    if ui
-                        .selectable_label(!walk_active, "Vuelo Libre")
-                        .clicked()
-                        && walk_active
-                    {
+                    if vox_wood_button(ui, "Vuelo Libre", !walk_active).clicked() && walk_active {
                         actions.push(UiAction::ToggleWalkMode);
                     }
                 });
@@ -632,41 +614,34 @@ fn draw_controls_tab(
         actions.push(UiAction::SettingsChanged);
     }
 
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 
-    // Guía visual de atajos
-    full_width_card(ui, |ui| {
-        ui.label(
-            egui::RichText::new("ATAJOS DE TECLADO Y RATÓN")
-                .size(11.5)
-                .strong()
-                .color(VoxPalette::ACCENT_AMBER),
-        );
-        ui.add_space(6.0);
+    draw_carved_stone_card(ui, |ui| {
+        vox_section_header(ui, "Atajos de Teclado y Ratón");
 
         let binds = [
             ("WASD", "Moverse / Volar"),
             ("Space", "Saltar / Ascender / Nadar"),
-            ("Shift / Ctrl", "Descender / Sprint Turbo"),
-            ("F", "Disparar Gancho de Agarre"),
-            ("Click Izq", "Minar bloque apuntado"),
-            ("Click Der", "Colocar bloque de hotbar"),
-            ("1 – 9 / Scroll", "Cambiar espacio de hotbar"),
-            ("E / Tab", "Abrir Inventario (70 bloques)"),
-            ("I", "Alternar Primera Persona / Isométrico"),
-            ("V", "Alternar Físicas / Vuelo Libre"),
-            ("F2", "Guardar captura de pantalla PNG"),
+            ("Shift / Ctrl", "Descender / Sprint"),
+            ("F", "Gancho de Agarre"),
+            ("Click Izq", "Minar bloque"),
+            ("Click Der", "Colocar bloque"),
+            ("1 – 9 / Rueda", "Cambiar espacio de hotbar"),
+            ("E / Tab", "Abrir Cofre de Bloques"),
+            ("I", "Primera Persona / Isométrico"),
+            ("V", "Físicas / Vuelo Libre"),
+            ("F2", "Guardar captura PNG"),
             ("F3", "Alternar métricas en HUD"),
-            ("ESC", "Abrir / Cerrar Menú de Pausa"),
+            ("ESC", "Pausa y Ajustes"),
         ];
 
         egui::Grid::new("vox_keybind_cheatsheet")
             .num_columns(4)
-            .spacing(Vec2::new(16.0, 7.0))
+            .spacing(Vec2::new(14.0, 6.0))
             .show(ui, |ui| {
                 for pair in binds.chunks(2) {
                     for (key, desc) in pair {
-                        pill_badge(ui, key, VoxPalette::ACCENT_TEAL, VoxPalette::BG_INPUT);
+                        pill_badge(ui, key, VoxPalette::GOLD_BRIGHT, VoxPalette::BG_INPUT);
                         ui.label(
                             egui::RichText::new(*desc)
                                 .size(12.5)
@@ -680,50 +655,37 @@ fn draw_controls_tab(
 }
 
 fn draw_world_biomes_tab(
+    ctx: &egui::Context,
     ui: &mut egui::Ui,
     hud: &mut HudState,
     telemetry: &UiTelemetry,
     actions: &mut Vec<UiAction>,
 ) {
-    // 1. Semilla y Regeneración de Mundo
-    full_width_card(ui, |ui| {
-        ui.label(
-            egui::RichText::new("MUNDO ACTIVO Y SEMILLA")
-                .size(11.5)
-                .strong()
-                .color(VoxPalette::ACCENT_TEAL),
-        );
-        ui.add_space(4.0);
+    // 1. Semilla y Regeneración
+    draw_carved_stone_card(ui, |ui| {
+        vox_section_header(ui, "Mundo Activo y Semilla");
 
         ui.horizontal_wrapped(|ui| {
             ui.label("Nombre:");
             ui.add(
                 egui::TextEdit::singleline(&mut hud.pending_world_name)
-                    .desired_width(170.0)
+                    .desired_width(165.0)
                     .hint_text("vox-world"),
             );
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.label("Semilla:");
             ui.add(
                 egui::TextEdit::singleline(&mut hud.pending_seed_text)
-                    .desired_width(130.0)
+                    .desired_width(125.0)
                     .hint_text("2026"),
             );
 
-            if ui.button("Aleatoria").clicked() {
+            if vox_wood_button(ui, "Aleatoria", false).clicked() {
                 let next_seed = generate_pseudo_random_seed(telemetry.world_seed);
                 hud.pending_seed_text = next_seed.to_string();
             }
 
-            let regen_btn = egui::Button::new(
-                egui::RichText::new("Regenerar Mundo")
-                    .strong()
-                    .color(VoxPalette::BG_DEEP),
-            )
-            .fill(VoxPalette::ACCENT_AMBER)
-            .stroke(Stroke::NONE);
-
-            if ui.add(regen_btn).clicked() {
+            if vox_grass_button(ui, "Regenerar Mundo", false).clicked() {
                 let seed = parse_seed_or_hash(&hud.pending_seed_text, telemetry.world_seed);
                 hud.pending_seed_text = seed.to_string();
                 actions.push(UiAction::RegenerateSeed(seed));
@@ -731,17 +693,12 @@ fn draw_world_biomes_tab(
         });
     });
 
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 
-    // 2. Explorador y Teletransportador de los 24 Biomas
-    full_width_card(ui, |ui| {
+    // 2. Teletransportador de los 24 Biomas
+    draw_carved_stone_card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("EXPLORADOR DE LOS 24 BIOMAS")
-                    .size(11.5)
-                    .strong()
-                    .color(VoxPalette::ACCENT_AMBER),
-            );
+            vox_section_header(ui, "Viaje Rápido — 24 Biomas");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     egui::RichText::new(format!(
@@ -749,12 +706,11 @@ fn draw_world_biomes_tab(
                         telemetry.current_biome.display_name()
                     ))
                     .size(12.0)
-                    .color(VoxPalette::ACCENT_TEAL),
+                    .strong()
+                    .color(VoxPalette::GRASS_HIGHLIGHT),
                 );
             });
         });
-
-        ui.add_space(6.0);
 
         ui.horizontal(|ui| {
             ui.add(
@@ -762,14 +718,13 @@ fn draw_world_biomes_tab(
                     .desired_width(240.0)
                     .hint_text("Buscar entre los 24 biomas..."),
             );
-            if !hud.biome_search.is_empty() && ui.small_button("✕").clicked() {
+            if !hud.biome_search.is_empty() && vox_wood_button(ui, "Limpiar", false).clicked() {
                 hud.biome_search.clear();
             }
         });
 
-        ui.add_space(6.0);
+        ui.add_space(5.0);
 
-        // Chips de categoría
         let categories = [
             "Todos",
             "Forest",
@@ -790,7 +745,7 @@ fn draw_world_biomes_tab(
                 } else {
                     hud.biome_category_filter == cat
                 };
-                if ui.selectable_label(selected, cat).clicked() {
+                if vox_wood_button(ui, cat, selected).clicked() {
                     hud.biome_category_filter = if cat == "Todos" {
                         String::new()
                     } else {
@@ -800,7 +755,7 @@ fn draw_world_biomes_tab(
             }
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         let query = hud.biome_search.trim().to_ascii_lowercase();
         let filtered: Vec<BiomeId> = BiomeId::ALL
@@ -828,60 +783,69 @@ fn draw_world_biomes_tab(
         ui.add_space(6.0);
 
         let avail_w = ui.available_width();
-        let col_w = ((avail_w - 12.0) / 2.0).max(240.0);
+        let col_w = ((avail_w - 10.0) / 2.0).max(240.0);
 
         egui::Grid::new("vox_biomes_24_grid")
             .num_columns(2)
-            .spacing(Vec2::new(10.0, 10.0))
+            .spacing(Vec2::new(10.0, 8.0))
             .show(ui, |ui| {
                 for (idx, biome) in filtered.iter().copied().enumerate() {
                     let is_current = biome == telemetry.current_biome;
                     let cat_col = biome_category_color(biome.category());
+                    let sig_voxel = biome_signature_voxel(biome);
 
-                    egui::Frame::new()
-                        .fill(if is_current {
-                            Color32::from_rgba_premultiplied(18, 48, 52, 225)
-                        } else {
-                            VoxPalette::BG_INPUT
+                    let card_bg_slot = ui.painter().add(Shape::Noop);
+                    let card_resp = egui::Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .inner_margin(egui::Margin {
+                            left: 12,
+                            right: 10,
+                            top: 8,
+                            bottom: 8,
                         })
-                        .stroke(Stroke::new(
-                            if is_current { 1.4 } else { 1.0_f32 },
-                            if is_current {
-                                VoxPalette::ACCENT_TEAL
-                            } else {
-                                VoxPalette::BORDER_SUBTLE
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(9))
-                        .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
-                            ui.set_width(col_w - 22.0);
+                            ui.set_width(col_w - 24.0);
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(biome.display_name())
-                                        .size(13.0)
-                                        .strong()
-                                        .color(VoxPalette::TEXT_PRIMARY),
+                                // Icono 3D isométrico del bloque característico del bioma
+                                let (ic_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                                draw_pixel_bevel_box(
+                                    ui.painter(),
+                                    ic_rect,
+                                    VoxPalette::BG_DEEP,
+                                    VoxPalette::BEVEL_DARK,
+                                    VoxPalette::BORDER_SUBTLE,
+                                    VoxPalette::OUTLINE_DARK,
+                                    1.0,
                                 );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        pill_badge(
-                                            ui,
-                                            biome.category(),
-                                            cat_col,
-                                            Color32::from_rgba_unmultiplied(
-                                                cat_col.r(),
-                                                cat_col.g(),
-                                                cat_col.b(),
-                                                34,
-                                            ),
+                                paint_voxel_icon(ctx, ui.painter(), ic_rect.shrink(2.0), sig_voxel);
+
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(biome.display_name())
+                                                .size(13.0)
+                                                .strong()
+                                                .color(VoxPalette::TEXT_PRIMARY),
                                         );
-                                    },
-                                );
+                                    });
+                                    pill_badge(
+                                        ui,
+                                        biome.category(),
+                                        cat_col,
+                                        Color32::from_rgba_unmultiplied(
+                                            cat_col.r(),
+                                            cat_col.g(),
+                                            cat_col.b(),
+                                            34,
+                                        ),
+                                    );
+                                });
                             });
 
-                            ui.add_space(3.0);
+                            ui.add_space(4.0);
                             ui.label(
                                 egui::RichText::new(biome.description())
                                     .size(11.5)
@@ -893,15 +857,15 @@ fn draw_world_biomes_tab(
                                 if is_current {
                                     pill_badge(
                                         ui,
-                                        "UBICACIÓN ACTUAL",
-                                        VoxPalette::ACCENT_TEAL,
-                                        VoxPalette::ACCENT_TEAL_BG,
+                                        "AQUÍ ESTÁS",
+                                        VoxPalette::GRASS_HIGHLIGHT,
+                                        VoxPalette::MOSS_DARK_BG,
                                     );
                                 }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.small_button("✦ Teletransportar").clicked() {
+                                        if vox_grass_button(ui, "Viajar", false).clicked() {
                                             actions.push(UiAction::TeleportToBiome(biome));
                                             hud.pause_open = false;
                                         }
@@ -909,6 +873,38 @@ fn draw_world_biomes_tab(
                                 );
                             });
                         });
+
+                    let r = card_resp.response.rect;
+                    let mut shapes = crate::widgets::pixel_bevel_box_shapes(
+                        r,
+                        if is_current {
+                            Color32::from_rgb(41, 56, 34)
+                        } else {
+                            VoxPalette::BG_INPUT
+                        },
+                        if is_current {
+                            VoxPalette::GRASS_BRIGHT
+                        } else {
+                            Color32::from_rgb(76, 63, 49)
+                        },
+                        VoxPalette::BEVEL_DARK,
+                        if is_current {
+                            VoxPalette::GOLD_SUN
+                        } else {
+                            VoxPalette::OUTLINE_DARK
+                        },
+                        1.5,
+                    );
+                    // Franja lateral con la paleta natural del bioma
+                    shapes.push(Shape::rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(r.min.x + 2.0, r.min.y + 3.0),
+                            Vec2::new(4.0, (r.height() - 6.0).max(0.0)),
+                        ),
+                        CornerRadius::same(1),
+                        cat_col,
+                    ));
+                    ui.painter().set(card_bg_slot, Shape::Vec(shapes));
 
                     if idx % 2 == 1 {
                         ui.end_row();
@@ -919,44 +915,33 @@ fn draw_world_biomes_tab(
 }
 
 fn draw_diagnostics_tab(ui: &mut egui::Ui, telemetry: &UiTelemetry) {
-    // 1. Gráfica Sparkline de Frametime / FPS
-    full_width_card(ui, |ui| {
+    // 1. Gráfica de Frametime / FPS
+    draw_carved_stone_card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("TELEMETRÍA DE FRAMETIME EN VIVO")
-                    .size(11.5)
-                    .strong()
-                    .color(VoxPalette::ACCENT_TEAL),
-            );
+            vox_section_header(ui, "Rendimiento de Frametime en Vivo");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     egui::RichText::new(format!(
-                        "{:.1} FPS  •  {:.2} ms",
+                        "{:.1} FPS  ·  {:.2} ms",
                         telemetry.fps, telemetry.frame_time_ms
                     ))
                     .monospace()
                     .strong()
-                    .color(VoxPalette::ACCENT_AMBER),
+                    .color(VoxPalette::GOLD_BRIGHT),
                 );
             });
         });
 
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         draw_frametime_sparkline(ui, &telemetry.frame_history, telemetry.frame_time_ms);
     });
 
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 
-    // 2. Tarjetas de GPU, Geometría y Posición
+    // 2. GPU y Estado del Jugador
     ui.columns(2, |cols| {
-        full_width_card(&mut cols[0], |ui| {
-            ui.label(
-                egui::RichText::new("GPU Y PIPELINE")
-                    .size(11.5)
-                    .strong()
-                    .color(VoxPalette::ACCENT_TEAL),
-            );
-            ui.add_space(6.0);
+        draw_carved_stone_card(&mut cols[0], |ui| {
+            vox_section_header(ui, "GPU y Escena");
             metric_row(ui, "Adaptador GPU", &telemetry.gpu_name);
             metric_row(ui, "Backend", &telemetry.gpu_backend);
             metric_row(
@@ -972,21 +957,15 @@ fn draw_diagnostics_tab(ui: &mut egui::Ui, telemetry: &UiTelemetry) {
             );
         });
 
-        full_width_card(&mut cols[1], |ui| {
-            ui.label(
-                egui::RichText::new("ESTADO DEL JUGADOR Y ACÚSTICA")
-                    .size(11.5)
-                    .strong()
-                    .color(VoxPalette::ACCENT_AMBER),
-            );
-            ui.add_space(6.0);
+        draw_carved_stone_card(&mut cols[1], |ui| {
+            vox_section_header(ui, "Explorador y Acústica");
             let [x, y, z] = telemetry.player_pos;
             metric_row(ui, "Coordenadas", &format!("X {x:.1}  Y {y:.1}  Z {z:.1}"));
             metric_row(ui, "Velocidad", &format!("{:.2} m/s", telemetry.speed_mps));
             metric_row(ui, "Bioma Actual", telemetry.current_biome.display_name());
             metric_row(
                 ui,
-                "Modo",
+                "Movimiento",
                 if telemetry.walk_mode {
                     "Exploración Físicas"
                 } else {
@@ -998,7 +977,7 @@ fn draw_diagnostics_tab(ui: &mut egui::Ui, telemetry: &UiTelemetry) {
             let enclosure = telemetry.cave_enclosure.clamp(0.0, 1.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Oclusión Acústica de Cueva")
+                    egui::RichText::new("Oclusión de Cueva")
                         .size(12.0)
                         .color(VoxPalette::TEXT_SECONDARY),
                 );
@@ -1007,7 +986,7 @@ fn draw_diagnostics_tab(ui: &mut egui::Ui, telemetry: &UiTelemetry) {
                         egui::RichText::new(format!("{:.0}%", enclosure * 100.0))
                             .monospace()
                             .strong()
-                            .color(VoxPalette::ACCENT_TEAL),
+                            .color(VoxPalette::GRASS_HIGHLIGHT),
                     );
                 });
             });
@@ -1017,16 +996,18 @@ fn draw_diagnostics_tab(ui: &mut egui::Ui, telemetry: &UiTelemetry) {
 }
 
 fn draw_frametime_sparkline(ui: &mut egui::Ui, history: &[f32], current_ms: f32) {
-    let desired = Vec2::new(ui.available_width().max(260.0), 118.0);
-    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let desired = Vec2::new(ui.available_width().max(260.0), 116.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
 
-    painter.rect_filled(rect, CornerRadius::same(8), VoxPalette::BG_INPUT);
-    painter.rect_stroke(
+    draw_pixel_bevel_box(
+        painter,
         rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE),
-        StrokeKind::Inside,
+        VoxPalette::BG_INPUT,
+        VoxPalette::BEVEL_DARK,
+        Color32::from_rgb(76, 63, 49),
+        VoxPalette::OUTLINE_DARK,
+        1.5,
     );
 
     let plot = rect.shrink2(Vec2::new(8.0, 10.0));
@@ -1036,10 +1017,9 @@ fn draw_frametime_sparkline(ui: &mut egui::Ui, history: &[f32], current_ms: f32)
         .fold(25.0f32, f32::max)
         .clamp(20.0, 60.0);
 
-    // Líneas guía de 60 FPS (16.67 ms) y 120 FPS (8.33 ms)
     for (ms_ref, label, color) in [
-        (16.67f32, "60 FPS (16.7ms)", Color32::from_rgba_unmultiplied(251, 191, 36, 90)),
-        (8.33f32, "120 FPS (8.3ms)", Color32::from_rgba_unmultiplied(52, 211, 153, 95)),
+        (16.67f32, "60 FPS (16.7ms)", Color32::from_rgba_unmultiplied(242, 193, 78, 105)),
+        (8.33f32, "120 FPS (8.3ms)", Color32::from_rgba_unmultiplied(118, 212, 87, 110)),
     ] {
         let t = (ms_ref / max_ms).clamp(0.0, 1.0);
         let y = plot.max.y - t * plot.height();
@@ -1073,15 +1053,14 @@ fn draw_frametime_sparkline(ui: &mut egui::Ui, history: &[f32], current_ms: f32)
         points.push(Pos2::new(x, y));
     }
 
-    // Relleno suave bajo la curva usando barras verticales ligeras
     for window in points.windows(2) {
         let a = window[0];
         let b = window[1];
         let mid_ms = (1.0 - ((a.y - plot.min.y) / plot.height().max(1.0))) * max_ms;
         let seg_color = if mid_ms <= 10.0 {
-            VoxPalette::ACCENT_TEAL
+            VoxPalette::GRASS_HIGHLIGHT
         } else if mid_ms <= 17.5 {
-            VoxPalette::ACCENT_AMBER
+            VoxPalette::GOLD_SUN
         } else {
             VoxPalette::DANGER
         };
@@ -1092,12 +1071,11 @@ fn draw_frametime_sparkline(ui: &mut egui::Ui, history: &[f32], current_ms: f32)
         painter.rect_filled(
             fill_rect,
             CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(seg_color.r(), seg_color.g(), seg_color.b(), 34),
+            Color32::from_rgba_unmultiplied(seg_color.r(), seg_color.g(), seg_color.b(), 36),
         );
         painter.line_segment([a, b], Stroke::new(2.0_f32, seg_color));
     }
 
-    // Resumen estadístico min / avg / p99
     let mut sorted = samples.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let min_ms = sorted.first().copied().unwrap_or(0.0);
@@ -1108,7 +1086,7 @@ fn draw_frametime_sparkline(ui: &mut egui::Ui, history: &[f32], current_ms: f32)
     painter.text(
         Pos2::new(plot.min.x + 4.0, plot.min.y + 2.0),
         Align2::LEFT_TOP,
-        format!("Min {min_ms:.2}ms  •  Avg {avg_ms:.2}ms  •  P99 {p99_ms:.2}ms"),
+        format!("Min {min_ms:.2}ms  ·  Avg {avg_ms:.2}ms  ·  P99 {p99_ms:.2}ms"),
         FontId::monospace(10.5),
         VoxPalette::TEXT_SECONDARY,
     );
@@ -1116,24 +1094,27 @@ fn draw_frametime_sparkline(ui: &mut egui::Ui, history: &[f32], current_ms: f32)
 
 fn draw_enclosure_bar(ui: &mut egui::Ui, ratio: f32) {
     let desired = Vec2::new(ui.available_width().max(120.0), 12.0);
-    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(6), VoxPalette::BG_INPUT);
-    let fill_w = rect.width() * ratio.clamp(0.0, 1.0);
+    painter.rect_filled(rect, CornerRadius::same(3), VoxPalette::BG_INPUT);
+    let fill_w = (rect.width() - 2.0) * ratio.clamp(0.0, 1.0);
     if fill_w > 1.0 {
-        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        let fill_rect = Rect::from_min_size(
+            Pos2::new(rect.min.x + 1.0, rect.min.y + 1.0),
+            Vec2::new(fill_w, rect.height() - 2.0),
+        );
         let fill_col = if ratio < 0.4 {
-            VoxPalette::ACCENT_TEAL
+            VoxPalette::GRASS_BRIGHT
         } else if ratio < 0.75 {
-            VoxPalette::ACCENT_AMBER
+            VoxPalette::GOLD_SUN
         } else {
-            Color32::from_rgb(167, 139, 250)
+            Color32::from_rgb(176, 134, 224)
         };
-        painter.rect_filled(fill_rect, CornerRadius::same(6), fill_col);
+        painter.rect_filled(fill_rect, CornerRadius::same(2), fill_col);
     }
     painter.rect_stroke(
         rect,
-        CornerRadius::same(6),
+        CornerRadius::same(3),
         Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE),
         StrokeKind::Inside,
     );

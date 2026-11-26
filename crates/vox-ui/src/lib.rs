@@ -1,21 +1,36 @@
-//! Interfaz gráfica in-game de Vox Engine v2 sobre `egui 0.31`:
-//! - Tema dark-glass coherente (`apply_vox_theme`)
-//! - HUD jugable (mira central, píldora superior izquierda, hotbar de 9 espacios)
-//! - Ventana modal `ESC` de Pausa y Ajustes (4 pestañas + teletransporte a 24 biomas)
-//! - Inventario buscable (`E` / `Tab`) con los 70 materiales colocables
+//! Interfaz gráfica artesanal de Vox Engine v2.1 sobre `egui 0.31`:
+//! - Tema cálido de pasto esmeralda, musgo, roble tallado y piedra (`apply_vox_theme`)
+//! - Sistema procedural de arte pixel-art e iconos 3D isométricos (`pixel_art`)
+//! - Widgets táctiles artesanales compartidos con `vox-launcher` (`widgets`)
+//! - HUD limpio e inmersivo (mira pixel-art, placa acogedora de bioma, hotbar de roble y musgo)
+//! - Ventana modal `ESC` coronada con pasto y flores silvestres (4 pestañas + 24 biomas)
+//! - Cofre de Bloques buscable (`E` / `Tab`) con iconos 3D reales para los 70 materiales
 
 pub mod hud;
 pub mod inventory;
+pub mod pixel_art;
 pub mod settings_menu;
 pub mod theme;
+pub mod widgets;
 
 pub use egui;
 pub use hud::draw_hud;
 pub use inventory::{draw_inventory_modal, filtered_materials};
+pub use pixel_art::{
+    UiArtCache, build_grass_banner_image, build_grass_crest_image, build_voxel_icon_image,
+    grass_banner_texture, grass_crest_texture, paint_voxel_icon, voxel_icon_texture,
+};
 pub use settings_menu::{
     SettingsTab, draw_graphics_settings_editor, draw_settings_modal, parse_seed_or_hash,
+    preset_friendly_label,
 };
 pub use theme::{VoxPalette, apply_vox_theme};
+pub use widgets::{
+    draw_carved_stone_card, draw_grass_crowned_panel, draw_grass_overhang_strip,
+    draw_oak_timber_panel, draw_pixel_bevel_box, paint_pixel_sparkle, vox_grass_button,
+    vox_nature_checkbox, vox_nature_slider, vox_nature_slider_u32, vox_section_header,
+    vox_terracotta_button, vox_wood_button,
+};
 
 use serde::{Deserialize, Serialize};
 use vox_core::{BiomeId, GameSettings};
@@ -246,13 +261,14 @@ pub fn draw_game_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn run_headless_frame(
+        ctx: &egui::Context,
         hud: &mut HudState,
         settings: &mut GameSettings,
         telemetry: &UiTelemetry,
     ) -> Vec<UiAction> {
-        let ctx = egui::Context::default();
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -300,9 +316,81 @@ mod tests {
     }
 
     #[test]
+    fn all_70_placeable_blocks_generate_distinct_3d_isometric_icons() {
+        assert_eq!(VoxelId::ALL_PLACEABLE.len(), 70);
+        let ctx = egui::Context::default();
+        let mut unique_tex_ids = HashSet::new();
+
+        for &id in VoxelId::ALL_PLACEABLE {
+            let img = build_voxel_icon_image(id);
+            assert_eq!(img.size, [pixel_art::VOXEL_ICON_SIZE, pixel_art::VOXEL_ICON_SIZE]);
+
+            let opaque_count = img.pixels.iter().filter(|p| p.a() > 128).count();
+            assert!(
+                opaque_count > 300,
+                "3D icon for {:?} has too few visible pixels ({opaque_count})",
+                id
+            );
+
+            // Verificar que el sombreado 3D produce múltiples tonos reales (no un bloque plano)
+            let unique_colors: HashSet<[u8; 3]> = img
+                .pixels
+                .iter()
+                .filter(|p| p.a() > 200)
+                .map(|p| [p.r(), p.g(), p.b()])
+                .collect();
+            assert!(
+                unique_colors.len() >= 6,
+                "3D icon for {:?} should have rich multi-face shading (got {} colors)",
+                id,
+                unique_colors.len()
+            );
+
+            let tex_id = voxel_icon_texture(&ctx, id);
+            assert!(unique_tex_ids.insert(tex_id), "duplicate TextureId for {:?}", id);
+            // Verificar caché idempotente
+            assert_eq!(voxel_icon_texture(&ctx, id), tex_id);
+        }
+        assert_eq!(unique_tex_ids.len(), 70);
+    }
+
+    #[test]
+    fn grass_banner_and_grass_crest_generate_crisp_nature_pixel_art() {
+        let banner = build_grass_banner_image();
+        assert_eq!(
+            banner.size,
+            [pixel_art::GRASS_BANNER_WIDTH, pixel_art::GRASS_BANNER_HEIGHT]
+        );
+        let green_px = banner
+            .pixels
+            .iter()
+            .filter(|p| p.a() == 255 && p.g() > p.r() && p.g() > p.b())
+            .count();
+        assert!(green_px > 400, "grass banner should be richly green ({green_px} px)");
+        // Debe tener transparencia en los huecos inferiores y sobre las puntas
+        let transparent_px = banner.pixels.iter().filter(|p| p.a() == 0).count();
+        assert!(transparent_px > 100);
+
+        let crest = build_grass_crest_image();
+        assert_eq!(
+            crest.size,
+            [pixel_art::GRASS_CREST_SIZE, pixel_art::GRASS_CREST_SIZE]
+        );
+        let crest_visible = crest.pixels.iter().filter(|p| p.a() > 200).count();
+        assert!(crest_visible > 1_200, "grass crest 64×64 should fill its isometric cube");
+
+        let ctx = egui::Context::default();
+        let b1 = grass_banner_texture(&ctx);
+        assert_eq!(grass_banner_texture(&ctx), b1);
+        let c1 = grass_crest_texture(&ctx);
+        assert_eq!(grass_crest_texture(&ctx), c1);
+        assert_ne!(b1, c1);
+    }
+
+    #[test]
     fn draw_game_ui_renders_hud_inventory_and_all_settings_tabs_without_panic() {
+        let ctx = egui::Context::default();
         let mut settings = GameSettings::default();
-        settings.gameplay.show_debug_hud = true;
         let telemetry = UiTelemetry {
             fps: 124.5,
             frame_time_ms: 8.03,
@@ -324,26 +412,31 @@ mod tests {
             world_seed: 424242,
         };
 
-        // 1. HUD only
+        // 1. HUD limpio normal (show_debug_hud == false) y con F3 activo
         let mut hud = HudState::default();
-        let actions = run_headless_frame(&mut hud, &mut settings, &telemetry);
+        settings.gameplay.show_debug_hud = false;
+        let actions = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
         assert!(actions.is_empty());
         assert!(hud.theme_applied);
         assert_eq!(hud.pending_world_name, "emerald-test");
         assert_eq!(hud.pending_seed_text, "424242");
 
-        // 2. Inventory modal
+        settings.gameplay.show_debug_hud = true;
+        let _ = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
+
+        // 2. Cofre de Bloques (Inventario completo con los 70 iconos 3D)
         hud.toggle_inventory();
         assert!(hud.inventory_open);
+        let _ = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
         hud.search_query = "mushroom".to_string();
-        let _ = run_headless_frame(&mut hud, &mut settings, &telemetry);
+        let _ = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
 
-        // 3. ESC Pause modal across all 4 tabs
+        // 3. Modal ESC Pausa y Ajustes en las 4 pestañas
         hud.inventory_open = false;
         hud.pause_open = true;
         for tab in SettingsTab::ALL {
             hud.settings_tab = tab;
-            let _ = run_headless_frame(&mut hud, &mut settings, &telemetry);
+            let _ = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
         }
     }
 
@@ -363,5 +456,85 @@ mod tests {
         assert!(c.g() > 200 && c.b() > 200);
         let air = voxel_swatch_color(VoxelId::AIR);
         assert_eq!(air, egui::Color32::BLACK);
+    }
+
+    #[test]
+    fn cached_ui_art_performs_zero_per_frame_texture_reallocations() {
+        let ctx = egui::Context::default();
+        let mut settings = GameSettings::default();
+        let telemetry = UiTelemetry::default();
+        let mut hud = HudState {
+            pause_open: true,
+            settings_tab: SettingsTab::Graphics,
+            ..HudState::default()
+        };
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1440.0, 860.0),
+            )),
+            ..Default::default()
+        };
+
+        // Frame 1 carga fuentes + emblema + banner + icono de bioma
+        let out1 = ctx.run(raw_input.clone(), |ctx| {
+            let _ = draw_game_ui(ctx, &mut hud, &mut settings, &telemetry);
+        });
+        assert!(!out1.textures_delta.set.is_empty());
+
+        // Frame 2 y 3 no deben subir nuevas texturas de arte (caché estática estable)
+        let _ = ctx.run(raw_input.clone(), |ctx| {
+            let _ = draw_game_ui(ctx, &mut hud, &mut settings, &telemetry);
+        });
+        let out3 = ctx.run(raw_input, |ctx| {
+            let _ = draw_game_ui(ctx, &mut hud, &mut settings, &telemetry);
+        });
+        assert!(
+            out3.textures_delta.set.is_empty(),
+            "expected zero per-frame texture uploads on steady frame, got {}",
+            out3.textures_delta.set.len()
+        );
+    }
+
+    #[test]
+    fn preset_friendly_labels_cover_all_presets() {
+        for preset in vox_core::GraphicsPreset::ALL {
+            let label = preset_friendly_label(preset);
+            assert!(!label.is_empty());
+        }
+    }
+
+    #[test]
+    fn esc_graphics_tab_fits_without_vertical_clipping_at_1440x860() {
+        let ctx = egui::Context::default();
+        apply_vox_theme(&ctx);
+        let mut settings = GameSettings::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1440.0, 860.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut editor_height = 0.0_f32;
+        for _ in 0..2 {
+            let _ = ctx.run(raw_input.clone(), |ctx| {
+                egui::Area::new(egui::Id::new("measure_gfx_editor"))
+                    .fixed_pos(egui::Pos2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.set_width(884.0);
+                        let start_y = ui.cursor().min.y;
+                        let _ = draw_graphics_settings_editor(ui, &mut settings.graphics);
+                        editor_height = ui.cursor().min.y - start_y;
+                    });
+            });
+        }
+        // Modal height at 1440x860 is 764px -> ~605px available for ScrollArea; verify ample room!
+        assert!(
+            editor_height < 595.0,
+            "Graphics settings editor height ({editor_height:.1}px) risks clipping inside 1440x860 ESC modal"
+        );
     }
 }

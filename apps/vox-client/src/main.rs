@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use glam::Vec3;
 use vox_audio::{AudioConfig, measure_cave_enclosure};
-use vox_core::{EngineConfig, GameSettings, GraphicsSettings, PortablePaths};
+use vox_core::{EngineConfig, GameSettings, GraphicsPreset, GraphicsSettings, PortablePaths};
 use vox_net::{ClientMessage, ServerMessage, create_local_transport};
 use vox_physics::{MovementMode, PlayerController, PlayerInput, VoxelHit, raycast_voxels};
 use vox_render::{
@@ -44,6 +44,7 @@ struct VoxApp {
     paths: PortablePaths,
     settings_path: PathBuf,
     settings: GameSettings,
+    first_boot_auto_preset: bool,
     world: WorldSession,
     player: PlayerController,
     camera: DualCamera,
@@ -60,6 +61,8 @@ struct VoxApp {
     sun_forward: bool,
     sun_backward: bool,
     current_hit: Option<VoxelHit>,
+    cached_biome_cell: Option<(i64, i64)>,
+    cached_biome: vox_core::BiomeId,
     cave_enclosure: f32,
     acoustics_timer: f32,
     sim_accumulator: f32,
@@ -82,11 +85,13 @@ struct VoxApp {
 }
 
 impl VoxApp {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         cli: CliArgs,
         paths: PortablePaths,
         settings_path: PathBuf,
         settings: GameSettings,
+        first_boot_auto_preset: bool,
         world: WorldSession,
         player: PlayerController,
         process_start: Instant,
@@ -102,6 +107,7 @@ impl VoxApp {
             paths,
             settings_path,
             settings,
+            first_boot_auto_preset,
             world,
             player,
             camera,
@@ -116,6 +122,8 @@ impl VoxApp {
             sun_forward: false,
             sun_backward: false,
             current_hit: None,
+            cached_biome_cell: None,
+            cached_biome: vox_core::BiomeId::BirchWhisperForest,
             cave_enclosure: 0.0,
             acoustics_timer: 0.0,
             sim_accumulator: 0.0,
@@ -194,6 +202,10 @@ impl VoxApp {
         self.camera.set_fov_deg(self.settings.graphics.fov_deg);
         self.world
             .set_render_distance(self.settings.graphics.render_distance_chunks);
+        let needs_brickmap =
+            self.settings.graphics.rt_sun_shadows || self.settings.graphics.probe_gi_enabled;
+        self.world
+            .set_brickmap_enabled(needs_brickmap, self.camera.position);
         if let Some(renderer) = &mut self.renderer {
             renderer.apply_settings(&self.settings.graphics);
         }
@@ -260,6 +272,7 @@ impl VoxApp {
                         );
                         self.player.teleport(safe_feet);
                         self.sync_camera_from_player();
+                        self.cached_biome_cell = None;
                         tracing::info!(
                             "Teletransportado a bioma '{}' en ({:.1}, {:.1}, {:.1})",
                             biome.display_name(),
@@ -280,6 +293,7 @@ impl VoxApp {
                         self.player.yaw = yaw;
                         self.player.pitch = pitch;
                         self.sync_camera_from_player();
+                        self.cached_biome_cell = None;
                         self.hud.pending_seed_text = new_seed.to_string();
                         self.save_world_quietly();
                         tracing::info!("Mundo regenerado con nueva semilla: {new_seed}");
@@ -355,9 +369,44 @@ impl ApplicationHandler for VoxApp {
         };
         let mut renderer =
             VoxRenderer::new(window.clone(), &render_cfg).expect("inicializar VoxRenderer");
-        renderer.apply_settings(&self.settings.graphics);
 
         let focus = self.player.eye_position();
+        if self.first_boot_auto_preset {
+            self.first_boot_auto_preset = false;
+            let recommended = renderer.recommended_preset();
+            let prev_time = self.settings.graphics.time_of_day;
+            let prev_auto = self.settings.graphics.auto_day_cycle;
+            let prev_fov = self.settings.graphics.fov_deg;
+            self.settings.graphics = GraphicsSettings::from_preset(recommended);
+            self.settings.graphics.time_of_day = prev_time;
+            self.settings.graphics.auto_day_cycle = prev_auto;
+            self.settings.graphics.fov_deg = prev_fov;
+            if let Some(radius) = self.cli.radius_override {
+                self.settings.graphics.render_distance_chunks = radius.clamp(4, 14);
+            }
+            self.settings = self.settings.clone().sanitized();
+            self.camera.set_fov_deg(self.settings.graphics.fov_deg);
+            self.world
+                .set_render_distance(self.settings.graphics.render_distance_chunks);
+            let needs_brickmap =
+                self.settings.graphics.rt_sun_shadows || self.settings.graphics.probe_gi_enabled;
+            if needs_brickmap {
+                self.world.enable_brickmap_sync_for_boot(focus);
+            } else {
+                self.world.set_brickmap_enabled(false, focus);
+            }
+            if !self.cli.is_automated() {
+                self.save_settings_quietly();
+            }
+            tracing::info!(
+                "Primer arranque: preset automático {:?} para GPU '{}' ({})",
+                recommended,
+                renderer.adapter_info.name,
+                renderer.adapter_info.device_type
+            );
+        }
+
+        renderer.apply_settings(&self.settings.graphics);
         self.world.upload_initial_to_renderer(&mut renderer, focus);
 
         apply_vox_theme(&self.egui_ctx);
@@ -389,14 +438,16 @@ impl ApplicationHandler for VoxApp {
             "Controles: Click=Capturar/Minar | Click Der=Colocar | WASD+Space/Shift (+Ctrl sprint) | F=Gancho | V=Walk/Fly | I=Isométrico | E/Tab=Inventario | 1-9/Scroll=Hotbar | F2=Captura | F3=Debug | ESC=Settings"
         );
 
-        // Modo automatizado --capture-shots <dir>: capturar las 8 escenas y salir limpiamente
+        // Modo automatizado --capture-shots <dir>: capturar las 10 escenas QA y salir limpiamente
         if let Some(shots_dir) = self.cli.capture_shots_dir.clone() {
+            let preserve_low_preset = self.cli.profile_override == Some(GraphicsPreset::Low);
             let res = run_capture_shots_suite(
                 &shots_dir,
                 &mut self.world,
                 &mut renderer,
                 &self.settings,
                 &self.egui_ctx,
+                preserve_low_preset,
             );
             if let Err(err) = res {
                 tracing::error!("[CAPTURE SHOTS ERROR] {err}");
@@ -515,7 +566,7 @@ impl ApplicationHandler for VoxApp {
                         MouseButton::Middle
                             if self.cursor_captured && self.camera.mode == CameraMode::FirstPerson =>
                         {
-                            self.player.toggle_grapple(&self.world.chunks);
+                            self.player.toggle_grapple(&self.world);
                         }
                         _ => {}
                     }
@@ -638,7 +689,7 @@ impl ApplicationHandler for VoxApp {
                     }
                     KeyCode::KeyF => {
                         if pressed && !event.repeat && self.camera.mode == CameraMode::FirstPerson {
-                            self.player.toggle_grapple(&self.world.chunks);
+                            self.player.toggle_grapple(&self.world);
                         }
                         self.player_input.grapple_reel = pressed && self.player.grapple.active;
                     }
@@ -723,7 +774,7 @@ impl ApplicationHandler for VoxApp {
                                 self.player.update(
                                     &self.player_input,
                                     FIXED_SIM_DT,
-                                    &self.world.chunks,
+                                    &self.world,
                                 );
                                 self.player_input.jump_pressed = false;
                                 self.sim_accumulator -= FIXED_SIM_DT;
@@ -757,7 +808,7 @@ impl ApplicationHandler for VoxApp {
                         self.player.eye_position(),
                         self.player.forward(),
                         RAYCAST_REACH,
-                        &self.world.chunks,
+                        &self.world,
                     )
                 } else {
                     None
@@ -776,8 +827,7 @@ impl ApplicationHandler for VoxApp {
                 self.acoustics_timer += dt;
                 if self.acoustics_timer >= 0.25 {
                     self.acoustics_timer = 0.0;
-                    let acoustic =
-                        measure_cave_enclosure(self.player.eye_position(), &self.world.chunks);
+                    let acoustic = measure_cave_enclosure(self.player.eye_position(), &self.world);
                     self.cave_enclosure = acoustic.cave_enclosure;
                 }
 
@@ -787,7 +837,15 @@ impl ApplicationHandler for VoxApp {
                 let fog_range = self.world.fog_range();
 
                 let mut ui_actions = Vec::new();
-                let current_biome = self.world.biome_at(focus_pos);
+                let biome_cell = (
+                    (focus_pos.x.floor() as i64) >> 2,
+                    (focus_pos.z.floor() as i64) >> 2,
+                );
+                if self.cached_biome_cell != Some(biome_cell) {
+                    self.cached_biome = self.world.biome_at(focus_pos);
+                    self.cached_biome_cell = Some(biome_cell);
+                }
+                let current_biome = self.cached_biome;
                 let (adapter_name, adapter_backend, loaded_chunks, surf_w, surf_h) = self
                     .renderer
                     .as_ref()
@@ -1016,6 +1074,8 @@ fn main() {
     }
 
     let settings_path = GameSettings::default_settings_path(&paths);
+    let settings_existed = settings_path.is_file();
+    let first_boot_auto_preset = !settings_existed && cli.profile_override.is_none();
     let mut settings = GameSettings::load_or_default(&settings_path);
 
     // Aplicar perfil CLI (si lo envió vox-launcher o línea de comandos)
@@ -1096,6 +1156,13 @@ fn main() {
         .is_none_or(|m| cli.seed_override.is_none() || cli.seed_override == Some(m.seed));
     let use_saved_deltas = !cli.is_automated() && seed_matches_saved;
 
+    let initial_brickmap_enabled = if first_boot_auto_preset {
+        // Se decide tras detectar el adaptador GPU en `resumed()` para ahorrar CPU/VRAM en portátiles iGPU.
+        false
+    } else {
+        settings.graphics.rt_sun_shadows || settings.graphics.probe_gi_enabled
+    };
+
     let world = WorldSession::open_and_boot(
         &paths.saves,
         &cli.world_name,
@@ -1103,6 +1170,7 @@ fn main() {
         settings.graphics.render_distance_chunks,
         initial_focus_xz,
         use_saved_deltas,
+        initial_brickmap_enabled,
     )
     .expect("inicializar WorldSession");
 
@@ -1157,6 +1225,7 @@ fn main() {
         paths,
         settings_path,
         settings,
+        first_boot_auto_preset,
         world,
         player,
         process_start,

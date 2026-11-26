@@ -2719,6 +2719,7 @@ dependencies = [
 name = "vox-client"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "egui",
  "egui-winit",
  "glam",
@@ -2762,6 +2763,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui",
+ "png 0.17.16",
  "serde",
  "toml",
  "tracing",

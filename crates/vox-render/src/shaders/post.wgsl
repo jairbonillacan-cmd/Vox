@@ -1,5 +1,5 @@
 // Post-proceso final: mezcla HDR + Bloom físico, AgX Filmic Tone Mapping (Troy Sobotka),
-// exposición balanceada, viñeta sutil y dithering IGN anti-banding.
+// negros profundos limpios, sutil calidez solar en altas luces, viñeta suave y dithering IGN anti-banding.
 
 struct PostUniforms {
     bloom_intensity: f32,
@@ -67,10 +67,19 @@ fn agx_tonemap_srgb(val_in: vec3<f32>) -> vec3<f32> {
     v = agx_default_contrast_approx(v);
     v = max(agx_mat_inv * v, vec3<f32>(0.0));
 
-    // Look AgX Punchy sutil en espacio de salida (colores ricos sin sesgar matices)
+    // Negros profundos limpios (toe suave anti-gris embarrado) + gradación solar cálida/fría equilibrada
     let luma = dot(v, vec3<f32>(0.2126, 0.7152, 0.0722));
-    v = pow(v, vec3<f32>(1.06));
-    v = vec3<f32>(luma) + (v - vec3<f32>(luma)) * 1.12;
+    let shadow_toe = smoothstep(0.0, 0.14, luma);
+    v *= mix(0.86, 1.0, shadow_toe);
+    v = pow(max(v, vec3<f32>(0.0)), vec3<f32>(1.05));
+
+    // Sutil calidez en altas luces solares + contraste cromático natural sin saturación artificial
+    let hi_mask = smoothstep(0.45, 0.92, luma);
+    v *= mix(vec3<f32>(0.992, 1.000, 1.012), vec3<f32>(1.028, 1.008, 0.976), hi_mask);
+
+    let luma_post = dot(v, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let sat = mix(1.14, 1.05, smoothstep(0.75, 1.0, luma_post));
+    v = vec3<f32>(luma_post) + (v - vec3<f32>(luma_post)) * sat;
     return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
@@ -100,7 +109,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Viñeta cinematográfica muy sutil
     let centered = in.uv * 2.0 - vec2<f32>(1.0);
     let r2 = dot(centered, centered);
-    let vig = 1.0 - smoothstep(0.65, 2.25, r2) * post.vignette;
+    let vig = 1.0 - smoothstep(0.70, 2.35, r2) * post.vignette;
     col_srgb *= vig;
 
     // Dithering anti-banding sutil

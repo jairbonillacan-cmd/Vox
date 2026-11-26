@@ -4,11 +4,12 @@
 //! - Continuous background streaming up to `render_distance_chunks` sorted by
 //!   `(distance - frustum_bonus)` so chunks in front of the camera always load first.
 //! - Automatic unloading of distant chunks outside `render_distance + unload_margin`.
-//! - Epoch cancellation on world reset / biome teleport so stale tasks drop in O(1).
+//! - Early worker-side out-of-range pruning during fast flight and O(1) epoch cancellation
+//!   on world reset / biome teleport so stale tasks never waste CPU.
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use glam::Vec3;
@@ -63,16 +64,56 @@ pub struct StreamUpdate {
     pub unloaded: Vec<ChunkPos>,
 }
 
+/// Shared live camera bounds so worker threads can drop queued chunks left far behind during fast flight.
+struct StreamBounds {
+    center_cx: AtomicI32,
+    center_cz: AtomicI32,
+    unload_radius_sq: AtomicI32,
+}
+
+impl StreamBounds {
+    fn new(unload_radius: i32) -> Self {
+        Self {
+            center_cx: AtomicI32::new(0),
+            center_cz: AtomicI32::new(0),
+            unload_radius_sq: AtomicI32::new(unload_radius * unload_radius),
+        }
+    }
+
+    #[inline]
+    fn update(&self, cx: i32, cz: i32, unload_radius: i32) {
+        self.center_cx.store(cx, Ordering::Relaxed);
+        self.center_cz.store(cz, Ordering::Relaxed);
+        self.unload_radius_sq
+            .store(unload_radius * unload_radius, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn is_within_unload_range(&self, pos: ChunkPos) -> bool {
+        let dx = pos.0.x - self.center_cx.load(Ordering::Relaxed);
+        let dz = pos.0.z - self.center_cz.load(Ordering::Relaxed);
+        let r_sq = self.unload_radius_sq.load(Ordering::Relaxed);
+        dx * dx + dz * dz <= r_sq
+    }
+}
+
 /// Infinite background chunk streamer backed by a dedicated `rayon` thread pool and `crossbeam_channel`.
 pub struct ChunkStreamer {
     generator: Arc<dyn WorldGenerator>,
     config: StreamerConfig,
     pool: rayon::ThreadPool,
-    tx: Sender<(u64, Chunk64)>,
-    rx: Receiver<(u64, Chunk64)>,
+    tx: Sender<(u64, ChunkPos, Option<Chunk64>)>,
+    rx: Receiver<(u64, ChunkPos, Option<Chunk64>)>,
     epoch: Arc<AtomicU64>,
+    bounds: Arc<StreamBounds>,
     loaded: HashSet<ChunkPos>,
     in_flight: HashSet<ChunkPos>,
+    /// Reusable scratch buffer to avoid per-frame allocations during candidate discovery.
+    candidates_buf: Vec<(f32, ChunkPos)>,
+    /// Cached `(center_cx, center_cz, render_distance)` of the last unload pass.
+    last_unload_key: Option<(i32, i32, i32)>,
+    /// Cached `(center_cx, center_cz, render_distance)` once every chunk in range is loaded/in-flight.
+    settled_key: Option<(i32, i32, i32)>,
 }
 
 impl ChunkStreamer {
@@ -84,8 +125,13 @@ impl ChunkStreamer {
             let avail = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4);
-            // Reserve 1 core for main/render thread while keeping at least 2 workers.
-            avail.saturating_sub(1).max(2)
+            // Friendly scaling from dual-core laptops (1 worker) up to high-core desktops (max 8).
+            match avail {
+                0..=2 => 1,
+                3..=4 => 2,
+                5..=8 => avail - 2,
+                _ => (avail - 2).min(8),
+            }
         };
 
         let pool = rayon::ThreadPoolBuilder::new()
@@ -95,6 +141,7 @@ impl ChunkStreamer {
             .expect("build rayon chunk streamer thread pool");
 
         let (tx, rx) = unbounded();
+        let unload_r = config.render_distance_chunks + config.unload_margin;
 
         Self {
             generator,
@@ -103,8 +150,12 @@ impl ChunkStreamer {
             tx,
             rx,
             epoch: Arc::new(AtomicU64::new(1)),
+            bounds: Arc::new(StreamBounds::new(unload_r)),
             loaded: HashSet::new(),
             in_flight: HashSet::new(),
+            candidates_buf: Vec::with_capacity(512),
+            last_unload_key: None,
+            settled_key: None,
         }
     }
 
@@ -135,7 +186,12 @@ impl ChunkStreamer {
 
     /// Updates horizontal render distance dynamically (e.g., from in-game ESC Settings).
     pub fn set_render_distance(&mut self, render_distance_chunks: i32) {
-        self.config.render_distance_chunks = render_distance_chunks.clamp(2, 16);
+        let clamped = render_distance_chunks.clamp(2, 16);
+        if self.config.render_distance_chunks != clamped {
+            self.config.render_distance_chunks = clamped;
+            self.last_unload_key = None;
+            self.settled_key = None;
+        }
     }
 
     /// Cancels all in-flight work, clears loaded tracking, and switches to a new world generator
@@ -145,6 +201,8 @@ impl ChunkStreamer {
         self.generator = generator;
         self.loaded.clear();
         self.in_flight.clear();
+        self.last_unload_key = None;
+        self.settled_key = None;
         while self.rx.try_recv().is_ok() {}
     }
 
@@ -154,6 +212,8 @@ impl ChunkStreamer {
         let center_cx = (center_world.x.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
         let center_cz = (center_world.z.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
         let r = self.config.sync_core_radius.max(0);
+        let unload_r = self.config.render_distance_chunks + self.config.unload_margin;
+        self.bounds.update(center_cx, center_cz, unload_r);
 
         let mut coords = Vec::new();
         for dz in -r..=r {
@@ -186,13 +246,15 @@ impl ChunkStreamer {
             self.in_flight.remove(&c.pos);
             self.loaded.insert(c.pos);
         }
+        self.last_unload_key = None;
+        self.settled_key = None;
 
         chunks
     }
 
     /// Advances async streaming for the current frame:
     /// 1. Collects up to `max_completed_per_frame` finished chunks from worker threads (0 = unlimited).
-    /// 2. Unloads all chunks outside `render_distance_chunks + unload_margin`.
+    /// 2. Unloads all chunks outside `render_distance_chunks + unload_margin` when the camera cell changes.
     /// 3. Dispatches the highest-priority missing chunks sorted by `(distance - frustum_bonus)`.
     pub fn update(
         &mut self,
@@ -204,9 +266,12 @@ impl ChunkStreamer {
 
         let center_cx = (camera_pos.x.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
         let center_cz = (camera_pos.z.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
+        let rd = self.config.render_distance_chunks;
+        let key = (center_cx, center_cz, rd);
         let current_epoch = self.epoch.load(Ordering::Acquire);
-        let unload_radius = (self.config.render_distance_chunks + self.config.unload_margin) as f32;
+        let unload_radius = rd + self.config.unload_margin;
         let unload_radius_sq = unload_radius * unload_radius;
+        self.bounds.update(center_cx, center_cz, unload_radius);
 
         // 1. Drain completed chunks from background workers (bounded per frame for zero stutter).
         let limit = if max_completed_per_frame == 0 {
@@ -215,18 +280,24 @@ impl ChunkStreamer {
             max_completed_per_frame
         };
 
+        let mut pruned_any_in_flight = false;
         while update.loaded.len() < limit {
             match self.rx.try_recv() {
-                Ok((chunk_epoch, chunk)) => {
+                Ok((chunk_epoch, pos, maybe_chunk)) => {
                     if chunk_epoch != current_epoch {
                         continue;
                     }
-                    let pos = chunk.pos;
                     self.in_flight.remove(&pos);
-                    // Skip if camera already moved far past unload range while this chunk was generating.
-                    let dx = (pos.0.x - center_cx) as f32;
-                    let dz = (pos.0.z - center_cz) as f32;
+                    let Some(chunk) = maybe_chunk else {
+                        // Dropped early by worker because camera flew past unload range.
+                        pruned_any_in_flight = true;
+                        continue;
+                    };
+                    // Skip if camera moved past unload range while this chunk was generating.
+                    let dx = pos.0.x - center_cx;
+                    let dz = pos.0.z - center_cz;
                     if dx * dx + dz * dz > unload_radius_sq {
+                        pruned_any_in_flight = true;
                         continue;
                     }
                     if self.loaded.insert(pos) {
@@ -236,19 +307,32 @@ impl ChunkStreamer {
                 Err(_) => break,
             }
         }
+        if pruned_any_in_flight {
+            self.settled_key = None;
+        }
 
-        // 2. Unload distant chunks beyond `render_distance_chunks + unload_margin`.
-        let mut to_unload = Vec::new();
-        for &pos in &self.loaded {
-            let dx = (pos.0.x - center_cx) as f32;
-            let dz = (pos.0.z - center_cz) as f32;
-            if dx * dx + dz * dz > unload_radius_sq {
-                to_unload.push(pos);
+        // 2. Unload distant chunks beyond `render_distance_chunks + unload_margin`
+        //    (only scans `self.loaded` when the camera chunk or render distance changed).
+        if self.last_unload_key != Some(key) {
+            self.last_unload_key = Some(key);
+            self.loaded.retain(|&pos| {
+                let dx = pos.0.x - center_cx;
+                let dz = pos.0.z - center_cz;
+                if dx * dx + dz * dz > unload_radius_sq {
+                    update.unloaded.push(pos);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !update.unloaded.is_empty() {
+                self.settled_key = None;
             }
         }
-        for pos in to_unload {
-            self.loaded.remove(&pos);
-            update.unloaded.push(pos);
+
+        // Fast path: all chunks within render distance at this cell are already loaded/in-flight.
+        if self.settled_key == Some(key) {
+            return update;
         }
 
         // 3. Schedule highest-priority missing chunks up to `max_in_flight`.
@@ -264,11 +348,11 @@ impl ChunkStreamer {
             Vec3::new(0.0, 0.0, -1.0)
         };
 
-        let r = self.config.render_distance_chunks.max(1);
+        let r = rd.max(1);
         let r_sq = (r as f32 + 0.5) * (r as f32 + 0.5);
         let frustum_bonus = self.config.frustum_bonus;
 
-        let mut candidates: Vec<(f32, ChunkPos)> = Vec::new();
+        self.candidates_buf.clear();
         for dz in -r..=r {
             for dx in -r..=r {
                 let d_sq = (dx * dx + dz * dz) as f32;
@@ -291,31 +375,43 @@ impl ChunkStreamer {
                     }
                     // Slight preference for lower terrain layer (cy == 0) so ground appears first.
                     let y_bias = (cy - self.config.min_chunk_y) as f32 * 0.15;
-                    candidates.push((base_priority + y_bias, pos));
+                    self.candidates_buf.push((base_priority + y_bias, pos));
                 }
             }
         }
 
-        if candidates.is_empty() {
+        if self.candidates_buf.is_empty() {
+            self.settled_key = Some(key);
             return update;
         }
 
-        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if self.candidates_buf.len() > available_slots {
+            self.candidates_buf
+                .select_nth_unstable_by(available_slots, |a, b| a.0.total_cmp(&b.0));
+            self.candidates_buf.truncate(available_slots);
+        }
+        self.candidates_buf
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
-        for &(_, pos) in candidates.iter().take(available_slots) {
+        for &(_, pos) in &self.candidates_buf {
             self.in_flight.insert(pos);
             let generator = Arc::clone(&self.generator);
             let tx = self.tx.clone();
             let epoch_ref = Arc::clone(&self.epoch);
+            let bounds_ref = Arc::clone(&self.bounds);
             let task_epoch = current_epoch;
 
             self.pool.spawn(move || {
                 if epoch_ref.load(Ordering::Relaxed) != task_epoch {
                     return;
                 }
+                if !bounds_ref.is_within_unload_range(pos) {
+                    let _ = tx.send((task_epoch, pos, None));
+                    return;
+                }
                 let chunk = generator.generate_chunk(pos);
                 if epoch_ref.load(Ordering::Relaxed) == task_epoch {
-                    let _ = tx.send((task_epoch, chunk));
+                    let _ = tx.send((task_epoch, pos, Some(chunk)));
                 }
             });
         }

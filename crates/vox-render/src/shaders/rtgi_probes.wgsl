@@ -1,8 +1,11 @@
-// Compute Shader de World-Space Cached Light Probes RTGI (arquitectura @jj3maj).
+// Compute Shader de World-Space Cached Light Probes RTGI Multi-Rebote (arquitectura @jj3maj v2.1).
 // Cada probe actualizada traza 40 rayos DDA en espiral dorada de Fibonacci contra el GPU Brickmap:
-// - Saltando bricks vacíos 8³ en 1 paso y consultando bitmasks de ocupación 512 bits.
-// - Acumulando luz del cielo físico, rebote solar coloreado sobre materiales y emisión HDR
-//   (hongos bioluminiscentes cian/magenta, lava, cristales de amatista y linternas cálidas).
+// - DDA jerárquico 2-niveles con caché de brick (evita lecturas redundantes a `brick_grid` dentro del mismo brick 8³).
+// - 1.er rebote: cielo físico, rebote solar cálido saturado sobre materiales, translucidez de copas de follaje
+//   y sangrado HDR intenso desde emisivos (hongos cian/magenta, lava, amatista y linternas cálidas).
+// - 2.º+ rebote real: los impactos en superficies sólidas muestrean la irradiancia previa en caché de `probes`
+//   (ponderada por albedo * 0.55) -> luz indirecta cálida y color bleed real penetrando en cuevas, arcos y bosques.
+// - Filtrado temporal EMA suave (`0.35` en rotación continua para cero parpadeo, `1.0` snap instantáneo en `stale`).
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
@@ -46,32 +49,31 @@ struct LightProbe {
 @group(1) @binding(7) var<storage, read> dispatch_indices: array<u32>;
 
 const UNIFORM_BRICK_FLAG: u32 = 0x80000000u;
-const PI: f32 = 3.14159265;
 const GOLDEN_ANGLE: f32 = 2.39996323;
 
 fn eval_sky_radiance(dir: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let sun_elev = clamp(sun.y, -0.25, 1.0);
-    let day = smoothstep(-0.08, 0.30, sun_elev);
-    let golden = exp(-abs(sun_elev - 0.15) * 5.2);
+    let day = smoothstep(-0.08, 0.28, sun_elev);
+    let golden = exp(-abs(sun_elev - 0.14) * 5.2);
 
-    let zenith_day = vec3<f32>(0.06, 0.24, 0.78);
-    let zenith_golden = vec3<f32>(0.06, 0.16, 0.48);
-    let zenith_night = vec3<f32>(0.012, 0.022, 0.058);
-    let zenith = mix(mix(zenith_night, zenith_day, day), zenith_golden, golden * 0.65);
+    let zenith_day = vec3<f32>(0.036, 0.22, 0.84);
+    let zenith_golden = vec3<f32>(0.032, 0.20, 0.76);
+    let zenith_night = vec3<f32>(0.010, 0.020, 0.056);
+    let zenith = mix(mix(zenith_night, zenith_day, day), zenith_golden, golden * 0.55);
 
-    let horizon_day = vec3<f32>(0.36, 0.66, 0.96);
-    let horizon_cool_golden = vec3<f32>(0.34, 0.42, 0.66);
-    let horizon_night = vec3<f32>(0.025, 0.042, 0.085);
-    var horizon = mix(mix(horizon_night, horizon_day, day), horizon_cool_golden, golden * 0.65);
+    let horizon_day = vec3<f32>(0.38, 0.72, 1.02);
+    let horizon_cool_golden = vec3<f32>(0.28, 0.54, 0.90);
+    let horizon_night = vec3<f32>(0.022, 0.038, 0.082);
+    var horizon = mix(mix(horizon_night, horizon_day, day), horizon_cool_golden, golden * 0.55);
 
-    let sun_side = smoothstep(-0.2, 0.85, dot(dir, sun));
-    horizon = mix(horizon, vec3<f32>(1.25, 0.52, 0.18), golden * sun_side * 0.65);
+    let sun_side = smoothstep(-0.20, 0.85, dot(dir, sun));
+    horizon = mix(horizon, vec3<f32>(1.78, 0.82, 0.26), golden * sun_side * 0.78);
 
     let up = clamp(dir.y, 0.0, 1.0);
-    var col = mix(horizon, zenith, pow(up, 0.46));
+    var col = mix(horizon, zenith, pow(up, 0.50));
     let sun_cos = max(dot(dir, sun), 0.0);
-    let sun_tint = mix(vec3<f32>(1.0, 0.94, 0.82), vec3<f32>(1.20, 0.56, 0.22), golden);
-    col += sun_tint * pow(sun_cos, 10.0) * (0.20 + golden * 0.38) * day;
+    let sun_tint = mix(vec3<f32>(1.06, 0.96, 0.84), vec3<f32>(1.52, 0.76, 0.26), golden);
+    col += sun_tint * pow(sun_cos, 8.0) * (0.24 + golden * 0.48) * day;
     return col;
 }
 
@@ -90,7 +92,6 @@ fn is_voxel_solid_local(v: vec3<i32>) -> bool {
     }
     if (cell & UNIFORM_BRICK_FLAG) != 0u {
         let mat = cell & 0xFFFFu;
-        // Agua (6, 56) no bloquea luz
         return mat != 0u && mat != 6u && mat != 56u;
     }
     let slot = cell - 1u;
@@ -109,7 +110,7 @@ struct TraceHit {
     mat_id: u32,
 }
 
-// Trazador DDA jerárquico de 2 niveles (bricks 8³ vacíos + bitmask 512 bits).
+// Trazador DDA jerárquico 2-niveles con caché de brick (evita releer `brick_grid` al avanzar dentro del mismo brick).
 fn trace_brickmap(ro_world: vec3<f32>, rd_in: vec3<f32>, max_steps: i32, max_dist: f32) -> TraceHit {
     var result: TraceHit;
     result.hit = false;
@@ -120,6 +121,8 @@ fn trace_brickmap(ro_world: vec3<f32>, rd_in: vec3<f32>, max_steps: i32, max_dis
     let origin_vox = vec3<f32>(brickmap.origin_bricks.xyz * 8);
     let size_vox = vec3<f32>(brickmap.dims_bricks.xyz * 8u);
     let dims = vec3<i32>(brickmap.dims_bricks.xyz);
+    let dims_x = brickmap.dims_bricks.x;
+    let dims_xz = dims_x * brickmap.dims_bricks.z;
     let max_v = dims * 8;
 
     let ro = ro_world - origin_vox;
@@ -130,7 +133,6 @@ fn trace_brickmap(ro_world: vec3<f32>, rd_in: vec3<f32>, max_steps: i32, max_dis
         select(1.0 / rd.z, select(-1e30, 1e30, rd.z >= 0.0), abs(rd.z) < 1e-6),
     );
 
-    // Intersección AABB con el volumen del brickmap
     let t0 = (vec3<f32>(0.0) - ro) * inv_rd;
     let t1 = (size_vox - ro) * inv_rd;
     let tmin = min(t0, t1);
@@ -146,6 +148,11 @@ fn trace_brickmap(ro_world: vec3<f32>, rd_in: vec3<f32>, max_steps: i32, max_dis
         select(-1, 1, rd.y >= 0.0),
         select(-1, 1, rd.z >= 0.0),
     );
+    let step_off = vec3<i32>(
+        select(0, 1, step_i.x > 0),
+        select(0, 1, step_i.y > 0),
+        select(0, 1, step_i.z > 0),
+    );
     let t_delta = abs(inv_rd);
 
     var t = t_enter + 0.0005;
@@ -153,12 +160,11 @@ fn trace_brickmap(ro_world: vec3<f32>, rd_in: vec3<f32>, max_steps: i32, max_dis
     var v = vec3<i32>(floor(p));
     var last_normal = -sign(rd);
 
-    var next_bound = vec3<f32>(
-        f32(v.x + select(0, 1, step_i.x > 0)),
-        f32(v.y + select(0, 1, step_i.y > 0)),
-        f32(v.z + select(0, 1, step_i.z > 0)),
-    );
+    var next_bound = vec3<f32>(v + step_off);
     var t_max = (next_bound - ro) * inv_rd;
+
+    var cached_b = vec3<i32>(-1, -1, -1);
+    var cached_cell = 0u;
 
     for (var s = 0; s < max_steps; s++) {
         if t > t_leave || v.x < 0 || v.y < 0 || v.z < 0 || v.x >= max_v.x || v.y >= max_v.y || v.z >= max_v.z {
@@ -166,19 +172,17 @@ fn trace_brickmap(ro_world: vec3<f32>, rd_in: vec3<f32>, max_steps: i32, max_dis
         }
 
         let b = v >> vec3<u32>(3u);
-        let b_idx = u32(b.x) + u32(b.z) * brickmap.dims_bricks.x
-            + u32(b.y) * brickmap.dims_bricks.x * brickmap.dims_bricks.z;
-        let cell = brick_grid[b_idx];
+        if b.x != cached_b.x || b.y != cached_b.y || b.z != cached_b.z {
+            cached_b = b;
+            let b_idx = u32(b.x) + u32(b.z) * dims_x + u32(b.y) * dims_xz;
+            cached_cell = brick_grid[b_idx];
+        }
+        let cell = cached_cell;
 
         if cell == 0u {
-            // Saltar brick vacío 8×8×8 completo en 1 iteración
-            let b_next = vec3<f32>(
-                f32((b.x + select(0, 1, step_i.x > 0)) * 8),
-                f32((b.y + select(0, 1, step_i.y > 0)) * 8),
-                f32((b.z + select(0, 1, step_i.z > 0)) * 8),
-            );
+            let b_next = vec3<f32>((b + step_off) * 8);
             let tb = (b_next - ro) * inv_rd;
-            var t_exit = min(tb.x, min(tb.y, tb.z));
+            let t_exit = min(tb.x, min(tb.y, tb.z));
             if tb.x <= tb.y && tb.x <= tb.z {
                 last_normal = vec3<f32>(-f32(step_i.x), 0.0, 0.0);
             } else if tb.y <= tb.z {
@@ -189,11 +193,7 @@ fn trace_brickmap(ro_world: vec3<f32>, rd_in: vec3<f32>, max_steps: i32, max_dis
             t = max(t + 0.002, t_exit + 0.0008);
             p = ro + rd * t;
             v = vec3<i32>(floor(p));
-            next_bound = vec3<f32>(
-                f32(v.x + select(0, 1, step_i.x > 0)),
-                f32(v.y + select(0, 1, step_i.y > 0)),
-                f32(v.z + select(0, 1, step_i.z > 0)),
-            );
+            next_bound = vec3<f32>(v + step_off);
             t_max = (next_bound - ro) * inv_rd;
             continue;
         }
@@ -207,21 +207,12 @@ fn trace_brickmap(ro_world: vec3<f32>, rd_in: vec3<f32>, max_steps: i32, max_dis
                 result.mat_id = min(mat, 127u);
                 return result;
             }
-            // Brick uniforme de agua: saltar completo
-            let b_next = vec3<f32>(
-                f32((b.x + select(0, 1, step_i.x > 0)) * 8),
-                f32((b.y + select(0, 1, step_i.y > 0)) * 8),
-                f32((b.z + select(0, 1, step_i.z > 0)) * 8),
-            );
+            let b_next = vec3<f32>((b + step_off) * 8);
             let tb = (b_next - ro) * inv_rd;
             t = max(t + 0.002, min(tb.x, min(tb.y, tb.z)) + 0.0008);
             p = ro + rd * t;
             v = vec3<i32>(floor(p));
-            next_bound = vec3<f32>(
-                f32(v.x + select(0, 1, step_i.x > 0)),
-                f32(v.y + select(0, 1, step_i.y > 0)),
-                f32(v.z + select(0, 1, step_i.z > 0)),
-            );
+            next_bound = vec3<f32>(v + step_off);
             t_max = (next_bound - ro) * inv_rd;
             continue;
         }
@@ -242,7 +233,6 @@ fn trace_brickmap(ro_world: vec3<f32>, rd_in: vec3<f32>, max_steps: i32, max_dis
             return result;
         }
 
-        // Paso DDA de 1 voxel
         if t_max.x < t_max.y {
             if t_max.x < t_max.z {
                 t = t_max.x;
@@ -293,6 +283,89 @@ fn slot_to_world_probe_coord(slot: u32) -> vec3<i32> {
     return vec3<i32>(gx, gy, gz);
 }
 
+fn world_coord_to_probe_slot(g: vec3<i32>) -> u32 {
+    let gx = i32(probe_grid.dims_and_dispatch.x);
+    let gy = i32(probe_grid.dims_and_dispatch.y);
+    let gz = i32(probe_grid.dims_and_dispatch.z);
+    let sx = ((g.x % gx) + gx) % gx;
+    let sy = ((g.y % gy) + gy) % gy;
+    let sz = ((g.z % gz) + gz) % gz;
+    return u32(sx) + u32(sz) * probe_grid.dims_and_dispatch.x
+        + u32(sy) * probe_grid.dims_and_dispatch.x * probe_grid.dims_and_dispatch.z;
+}
+
+fn eval_probe_dir_rgb(p: LightProbe, n: vec3<f32>) -> vec3<f32> {
+    let n2 = n * n;
+    let cx = select(p.faces[1].rgb, p.faces[0].rgb, n.x >= 0.0);
+    let cy = select(p.faces[3].rgb, p.faces[2].rgb, n.y >= 0.0);
+    let cz = select(p.faces[5].rgb, p.faces[4].rgb, n.z >= 0.0);
+    return cx * n2.x + cy * n2.y + cz * n2.z;
+}
+
+// 2.º+ rebote real: muestrea trilinealmente la irradiancia previa en caché de `probes` en `hit_pos`,
+// filtrando solo probes válidas en el hemisferio visible de `hit_normal` (cero light-leaking).
+fn sample_cached_probe_bounce(
+    hit_pos: vec3<f32>,
+    hit_normal: vec3<f32>,
+    self_slot: u32,
+    prev_self: LightProbe,
+) -> vec3<f32> {
+    let spacing = probe_grid.params.x;
+    let sample_pos = hit_pos + hit_normal * 0.65;
+    let rel = (sample_pos - vec3<f32>(spacing * 0.5)) / spacing;
+    let base_g = vec3<i32>(floor(rel));
+    let frac_g = fract(rel);
+
+    let origin = probe_grid.origin_probes.xyz;
+    let dims = vec3<i32>(probe_grid.dims_and_dispatch.xyz);
+
+    if base_g.x < origin.x - 1 || base_g.y < origin.y - 1 || base_g.z < origin.z - 1
+        || base_g.x >= origin.x + dims.x || base_g.y >= origin.y + dims.y || base_g.z >= origin.z + dims.z
+    {
+        return vec3<f32>(0.0);
+    }
+
+    var irr_sum = vec3<f32>(0.0);
+    var w_sum = 0.0;
+
+    for (var dz = 0; dz <= 1; dz++) {
+        let wz = select(1.0 - frac_g.z, frac_g.z, dz == 1);
+        for (var dy = 0; dy <= 1; dy++) {
+            let wy = select(1.0 - frac_g.y, frac_g.y, dy == 1);
+            for (var dx = 0; dx <= 1; dx++) {
+                let wx = select(1.0 - frac_g.x, frac_g.x, dx == 1);
+                let g = base_g + vec3<i32>(dx, dy, dz);
+                if g.x < origin.x || g.y < origin.y || g.z < origin.z
+                    || g.x >= origin.x + dims.x || g.y >= origin.y + dims.y || g.z >= origin.z + dims.z
+                {
+                    continue;
+                }
+                let p_slot = world_coord_to_probe_slot(g);
+                var p: LightProbe;
+                if p_slot == self_slot {
+                    p = prev_self;
+                } else {
+                    p = probes[p_slot];
+                }
+                if p.pos_valid.w < 0.5 {
+                    continue;
+                }
+                let to_p = p.pos_valid.xyz - hit_pos;
+                let dir_w = clamp(dot(normalize(to_p + vec3<f32>(1e-4)), hit_normal) * 0.5 + 0.5, 0.05, 1.0);
+                let w = wx * wy * wz * dir_w;
+                irr_sum += eval_probe_dir_rgb(p, hit_normal) * w;
+                w_sum += w;
+            }
+        }
+    }
+
+    if w_sum <= 1e-4 {
+        return vec3<f32>(0.0);
+    }
+    // Límite suave de seguridad energética para garantizar convergencia estable en múltiples rebotes
+    return min(irr_sum / w_sum, vec3<f32>(3.5));
+}
+
 @compute @workgroup_size(64)
 fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -311,7 +384,7 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     let origin_vox = brickmap.origin_bricks.xyz * 8;
     let center_local = vec3<i32>(floor(world_pos)) - origin_vox;
 
-    // Si la probe cae dentro de roca sólida, intentar desplazarla ligeramente al aire cercano.
+    // Si la probe cae dentro de roca sólida, desplazarla ligeramente al aire cercano.
     var valid = !is_voxel_solid_local(center_local);
     if !valid {
         let offsets = array<vec3<f32>, 12>(
@@ -340,7 +413,6 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if !valid {
-        // Completamente enterrada bajo tierra: marcar inválida para que la interpolación trilineal la omita.
         var empty_probe: LightProbe;
         for (var f = 0; f < 6; f++) {
             empty_probe.faces[f] = vec4<f32>(0.0);
@@ -350,11 +422,15 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    let prev = probes[slot];
+    let was_valid = prev.pos_valid.w > 0.5;
+
     let sun = normalize(frame.sun_dir.xyz);
     let sun_elev = clamp(sun.y, -0.25, 1.0);
     let day = smoothstep(-0.08, 0.25, sun_elev);
-    let golden = exp(-abs(sun_elev - 0.15) * 5.2);
-    let sun_color = mix(vec3<f32>(2.15, 1.98, 1.72), vec3<f32>(2.85, 1.38, 0.54), golden) * day;
+    let golden = exp(-abs(sun_elev - 0.14) * 5.0);
+    let sun_color = mix(vec3<f32>(2.35, 2.12, 1.78), vec3<f32>(3.15, 1.48, 0.54), golden) * day;
+    let sky_bounce_col = mix(vec3<f32>(0.09, 0.17, 0.34), vec3<f32>(0.13, 0.17, 0.32), golden);
 
     var accum_rgb = array<vec3<f32>, 6>(
         vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
@@ -364,7 +440,6 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     var accum_w = array<f32, 6>(0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001);
 
     let ray_count = clamp(u32(probe_grid.params.y), 24u, 48u);
-    // Pequeña rotación estable por probe para evitar artefactos de aliasing direccional
     let hash_rot = fract(sin(dot(vec3<f32>(gcoord), vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453) * 6.283185;
 
     for (var i = 0u; i < ray_count; i++) {
@@ -379,33 +454,57 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
         var sky_vis = 0.0;
 
         if !hit.hit {
-            // Rayo escapa al cielo físico: relleno aéreo equilibrado para que las sombras DDA conserven alto contraste
-            rad = eval_sky_radiance(ray_dir, sun) * 0.40;
+            // Rayo escapa al cielo físico: relleno aéreo azul frío que contrasta con el sol dorado
+            rad = eval_sky_radiance(ray_dir, sun) * 0.42;
             sky_vis = 1.0;
         } else {
             let mat = materials_lut[hit.mat_id];
-            // 1. Luz emisiva directa (hongos cian/magenta, lava, amatista, linternas)
+            let base_albedo = mat.albedo_roughness.xyz;
+            // Enriquecimiento cromático natural en rebote (pasto, terracota, arena y abedul irradian color cálido)
+            let alb_luma = dot(base_albedo, vec3<f32>(0.299, 0.587, 0.114));
+            let bounce_albedo = max(mix(vec3<f32>(alb_luma), base_albedo, 1.24), vec3<f32>(0.0));
+            let is_foliage_mat = mat.emissive_flags.w > 0.5 && mat.emissive_flags.w < 1.5;
+
+            // 1. Luz emisiva directa HDR con alcance rico en cavernas (hongos cian/magenta, lava, amatista, linternas)
             let em = mat.emissive_flags.xyz;
-            let em_att = 1.0 / (1.0 + 0.013 * hit.dist * hit.dist);
-            rad += em * em_att * 1.58;
+            if (em.x + em.y + em.z) > 0.001 {
+                let em_att = 1.0 / (1.0 + 0.0095 * hit.dist * hit.dist + 0.025 * hit.dist);
+                rad += em * em_att * 1.92;
+            }
 
-            // 2. Rebote solar difuso sobre la superficie golpeada (1 rayo de sombra secundaria)
+            // 2. 1.er rebote solar difuso sobre la superficie golpeada (+ transmisión cálida en copas de árboles)
             let hit_pos = world_pos + ray_dir * hit.dist + hit.normal * 0.08;
-            let ndl = max(dot(hit.normal, sun), 0.0);
-            if ndl > 0.01 && day > 0.01 {
-                let shadow_hit = trace_brickmap(hit_pos, sun, 36, 48.0);
-                if !shadow_hit.hit {
-                    rad += mat.albedo_roughness.xyz * sun_color * ndl * 0.98;
+            let raw_ndl = dot(hit.normal, sun);
+            let ndl = max(raw_ndl, 0.0);
+            if day > 0.01 {
+                if ndl > 0.01 {
+                    let shadow_hit = trace_brickmap(hit_pos, sun, 36, 48.0);
+                    if !shadow_hit.hit {
+                        rad += bounce_albedo * sun_color * ndl * 1.12;
+                    }
+                } else if is_foliage_mat {
+                    // Luz solar filtrándose a través del dosel hacia el suelo del bosque
+                    let canopy_pos = world_pos + ray_dir * hit.dist + sun * 0.85;
+                    let canopy_shadow = trace_brickmap(canopy_pos, sun, 24, 32.0);
+                    if !canopy_shadow.hit {
+                        let trans = max(-raw_ndl, 0.0) * 0.45 + 0.15;
+                        rad += bounce_albedo * sun_color * trans * 0.72;
+                    }
+                }
+
+                // Rebote fresco de cielo en superficies orientadas hacia arriba
+                if hit.normal.y > 0.25 {
+                    let up_hit = trace_brickmap(hit_pos, vec3<f32>(0.0, 1.0, 0.0), 18, 22.0);
+                    if !up_hit.hit {
+                        rad += base_albedo * sky_bounce_col * day * 0.36;
+                    }
                 }
             }
 
-            // 3. Rebote tenue de cielo si el golpe mira hacia arriba y está cerca de superficie
-            if hit.normal.y > 0.25 && day > 0.01 {
-                let up_hit = trace_brickmap(hit_pos, vec3<f32>(0.0, 1.0, 0.0), 18, 22.0);
-                if !up_hit.hit {
-                    rad += mat.albedo_roughness.xyz * vec3<f32>(0.10, 0.16, 0.28) * day * 0.34;
-                }
-            }
+            // 3. 2.º+ REBOTE REAL: muestrear irradiancia en caché de probes previas en el impacto (albedo * 0.55)
+            // Lleva luz indirecta cálida y sangrado bioluminiscente profundo en cuevas, arcos y bajo doseles!
+            let prev_bounce = sample_cached_probe_bounce(hit_pos, hit.normal, slot, prev);
+            rad += bounce_albedo * prev_bounce * 0.55;
         }
 
         // Proyectar radiancia sobre los 6 lóbulos cardinales (+X, -X, +Y, -Y, +Z, -Z)
@@ -424,9 +523,8 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
         accum_rgb[5] += rad * wz_n; accum_sky[5] += sky_vis * wz_n; accum_w[5] += wz_n;
     }
 
-    let prev = probes[slot];
-    let was_valid = prev.pos_valid.w > 0.5;
-    let blend = select(0.32, 1.0, is_stale || !was_valid);
+    // EMA temporal suave (`0.35`) en rotación continua para cero shimmer; snap `1.0` inmediato en `stale`
+    let blend = select(0.35, 1.0, is_stale || !was_valid);
 
     var out_probe: LightProbe;
     for (var f = 0; f < 6; f++) {
