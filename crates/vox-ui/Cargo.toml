@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+egui.workspace = true
 serde.workspace = true
 vox-render.workspace = true
 vox-voxel.workspace = true

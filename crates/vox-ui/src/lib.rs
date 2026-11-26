@@ -1,5 +1,6 @@
 //! Estado de HUD pixel-art (hotbar de 9 espacios, velocidad m/s, buscador de materiales e iconos 3D).
 
+pub use egui;
 use serde::{Deserialize, Serialize};
 use vox_render::CameraMode;
 use vox_voxel::VoxelId;
@@ -44,4 +45,15 @@ impl Default for HudState {
             sort: InventorySort::NameAZ,
         }
     }
+}
+
+/// Convierte el albedo de un `VoxelId` a `egui::Color32` para swatches de hotbar e inventario.
+#[inline]
+pub fn voxel_swatch_color(id: VoxelId) -> egui::Color32 {
+    let [r, g, b] = id.visual().albedo_rgb;
+    egui::Color32::from_rgb(
+        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
 }

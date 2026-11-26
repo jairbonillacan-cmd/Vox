@@ -140,6 +140,8 @@ struct VoxApp {
     world_data: Option<WorldData>,
     window: Option<Arc<Window>>,
     renderer: Option<VoxRenderer>,
+    egui_ctx: egui::Context,
+    egui_state: Option<egui_winit::State>,
     camera: DualCamera,
     spawn_pos: Vec3,
     fog_range: (f32, f32),
@@ -169,6 +171,8 @@ impl VoxApp {
             world_data: Some(world),
             window: None,
             renderer: None,
+            egui_ctx: egui::Context::default(),
+            egui_state: None,
             camera: DualCamera::new(spawn_pos),
             spawn_pos,
             fog_range,
@@ -245,8 +249,18 @@ impl ApplicationHandler for VoxApp {
             "Controles: Click=Capturar ratón | WASD+Space/Shift (+Ctrl turbo) | I=Modo Isométrico (Q/E rotar, Scroll zoom) | T/G=Sol | R=Inicio | Esc=Soltar ratón"
         );
 
+        let egui_state = egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            event_loop,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            None,
+        );
+
         self.window = Some(window);
         self.renderer = Some(renderer);
+        self.egui_state = Some(egui_state);
         let now = Instant::now();
         self.render_start = now;
         self.last_frame = now;
@@ -271,6 +285,9 @@ impl ApplicationHandler for VoxApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if let (Some(win), Some(egui_state)) = (&self.window, &mut self.egui_state) {
+            let _ = egui_state.on_window_event(win, &event);
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(new_size) => {

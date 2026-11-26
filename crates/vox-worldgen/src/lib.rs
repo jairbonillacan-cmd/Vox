@@ -11,6 +11,7 @@ pub mod noise;
 
 use noise::{fbm_2d, hash_f32_2, hash_f32_3, ridged_2d, value_noise_3d};
 use serde::{Deserialize, Serialize};
+pub use vox_core::BiomeId;
 use vox_core::ChunkPos;
 use vox_voxel::{BRICKS_PER_AXIS, CHUNK_SIZE, Chunk64, VoxelId};
 
@@ -18,14 +19,6 @@ pub const SEA_LEVEL: i64 = 26;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorldSeed(pub u64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum BiomeId {
-    BirchForest,
-    AutumnWoodland,
-    CoastalCliffs,
-    HighlandRuins,
-}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ClimateSample {
