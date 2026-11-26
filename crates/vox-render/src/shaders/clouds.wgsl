@@ -38,14 +38,24 @@ fn vs_main(v: VsIn) -> VsOut {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun = normalize(frame.sun_dir.xyz);
-    let day = smoothstep(-0.10, 0.28, sun.y);
-    let golden = exp(-abs(sun.y - 0.13) * 5.2);
+    let day = smoothstep(-0.10, 0.26, sun.y);
+    let golden = exp(-abs(sun.y - 0.15) * 5.2);
 
     let n = normalize(in.normal);
-    let ndl = dot(n, sun) * 0.5 + 0.5;
-    let top_color = mix(vec3<f32>(1.15, 1.14, 1.12), vec3<f32>(1.45, 0.84, 0.52), golden) * (0.06 + 0.94 * day);
-    let under_color = mix(vec3<f32>(0.42, 0.54, 0.72), vec3<f32>(0.68, 0.38, 0.42), golden) * (0.04 + 0.96 * day);
-    let col = mix(under_color, top_color, clamp(ndl * 0.72 + max(n.y, 0.0) * 0.36, 0.0, 1.0));
+    let direct_ndl = max(dot(n, sun), 0.0);
+    let top_mask = smoothstep(-0.2, 0.8, n.y);
+    let lit_factor = clamp(direct_ndl * 0.62 + top_mask * 0.45, 0.0, 1.0);
+
+    // Contraste escultórico nítido: cimas cálidas iluminadas por el sol vs bases frescas azul-violeta
+    let top_color = mix(vec3<f32>(1.38, 1.36, 1.34), vec3<f32>(2.05, 1.08, 0.54), golden) * (0.05 + 0.95 * day);
+    let under_color = mix(vec3<f32>(0.24, 0.36, 0.62), vec3<f32>(0.42, 0.28, 0.48), golden) * (0.04 + 0.96 * day);
+    var col = mix(under_color, top_color, lit_factor);
+
+    // Borde plateado (forward scattering Mie) al mirar nubes cerca del sol
+    let view_dir = normalize(in.world_pos - frame.camera_pos.xyz);
+    let silver = pow(max(dot(view_dir, sun), 0.0), 6.0) * (0.25 + golden * 0.45) * day;
+    let sun_tint = mix(vec3<f32>(1.0, 0.96, 0.88), vec3<f32>(1.4, 0.64, 0.24), golden);
+    col += sun_tint * silver * (1.0 - lit_factor * 0.4);
 
     let dist = length(in.world_pos.xz - frame.camera_pos.xz);
     let fade = 1.0 - smoothstep(280.0, 560.0, dist);
@@ -53,5 +63,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    return vec4<f32>(col, fade * 0.90);
+    return vec4<f32>(col, fade * 0.94);
 }

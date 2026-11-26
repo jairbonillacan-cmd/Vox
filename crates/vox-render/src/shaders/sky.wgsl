@@ -73,33 +73,49 @@ fn eval_stars_and_aurora(dir: vec3<f32>, night_factor: f32, time_sec: f32) -> ve
 
 fn eval_atmosphere_hdr(dir: vec3<f32>, sun: vec3<f32>, time_sec: f32) -> vec3<f32> {
     let sun_elev = clamp(sun.y, -0.35, 1.0);
-    let day = smoothstep(-0.10, 0.28, sun_elev);
-    let golden = exp(-abs(sun_elev - 0.13) * 5.5);
+    let day = smoothstep(-0.10, 0.26, sun_elev);
+    let golden = exp(-abs(sun_elev - 0.15) * 5.2);
     let twilight = exp(-abs(sun_elev + 0.02) * 8.0);
     let night = 1.0 - smoothstep(-0.14, 0.08, sun_elev);
 
-    let zenith_day = vec3<f32>(0.11, 0.34, 0.82);
-    let zenith_twilight = vec3<f32>(0.06, 0.10, 0.28);
-    let zenith_night = vec3<f32>(0.008, 0.015, 0.042);
-    let zenith = mix(mix(zenith_night, zenith_day, day), zenith_twilight, twilight * 0.55);
+    // Cielo profundo y limpio: azul cobalto de día, índigo luminoso en hora dorada (sin gris embarrado)
+    let zenith_day = vec3<f32>(0.05, 0.23, 0.78);
+    let zenith_golden = vec3<f32>(0.06, 0.16, 0.50);
+    let zenith_twilight = vec3<f32>(0.04, 0.07, 0.22);
+    let zenith_night = vec3<f32>(0.006, 0.012, 0.036);
+    var zenith = mix(zenith_night, zenith_day, day);
+    zenith = mix(zenith, zenith_golden, golden * 0.72);
+    zenith = mix(zenith, zenith_twilight, twilight * 0.55);
 
-    let horizon_day = vec3<f32>(0.58, 0.78, 0.96);
-    let horizon_golden = vec3<f32>(1.08, 0.54, 0.26);
-    let horizon_twilight = vec3<f32>(0.45, 0.22, 0.34);
-    let horizon_night = vec3<f32>(0.024, 0.040, 0.085);
+    // Horizonte limpio azul-celeste; en hora dorada el lado opuesto al sol queda lavanda-azul fresco
+    // y el brillo ámbar cálido se concentra en el hemisferio solar!
+    let horizon_day = vec3<f32>(0.36, 0.68, 0.98);
+    let horizon_golden_cool = vec3<f32>(0.36, 0.46, 0.72);
+    let horizon_twilight = vec3<f32>(0.38, 0.18, 0.34);
+    let horizon_night = vec3<f32>(0.020, 0.034, 0.076);
     var horizon = mix(horizon_night, horizon_day, day);
-    horizon = mix(horizon, horizon_golden, golden * 0.78);
+    horizon = mix(horizon, horizon_golden_cool, golden * 0.70);
     horizon = mix(horizon, horizon_twilight, twilight * 0.45);
 
+    let dir_xz = normalize(vec2<f32>(dir.x, dir.z) + vec2<f32>(1e-5, 0.0));
+    let sun_xz = normalize(vec2<f32>(sun.x, sun.z) + vec2<f32>(1e-5, 0.0));
+    let sun_hemi = smoothstep(-0.25, 0.88, dot(dir_xz, sun_xz));
+    let warm_amber = vec3<f32>(1.42, 0.56, 0.16);
+    horizon = mix(horizon, warm_amber, golden * sun_hemi * 0.85);
+
     let up = clamp(dir.y, 0.0, 1.0);
-    let rayleigh = mix(horizon, zenith, pow(up, 0.50));
+    var rayleigh = mix(horizon, zenith, pow(up, 0.42));
+
+    // Banda baja luminosa de hora dorada hacia el sol
+    let low_band = exp(-up * 4.8) * golden * (0.28 + 0.72 * sun_hemi);
+    rayleigh += vec3<f32>(0.88, 0.34, 0.10) * low_band * 0.55;
 
     // Dispersión Mie + disco solar y corona HDR
     let sun_cos = max(dot(dir, sun), 0.0);
-    let mie_wide = pow(sun_cos, 8.0) * (0.24 + golden * 0.62) * day;
-    let mie_tight = pow(sun_cos, 140.0) * (0.95 + golden * 0.85) * day;
-    let sun_disc = smoothstep(0.9991, 0.99965, sun_cos) * 5.5 * day;
-    let sun_tint = mix(vec3<f32>(1.0, 0.95, 0.84), vec3<f32>(1.0, 0.58, 0.28), golden);
+    let mie_wide = pow(sun_cos, 6.0) * (0.20 + golden * 0.78) * day;
+    let mie_tight = pow(sun_cos, 130.0) * (1.05 + golden * 1.10) * day;
+    let sun_disc = smoothstep(0.9990, 0.99965, sun_cos) * 6.2 * day;
+    let sun_tint = mix(vec3<f32>(1.0, 0.95, 0.84), vec3<f32>(1.30, 0.58, 0.20), golden);
 
     // Luna suave en la dirección opuesta al sol durante la noche
     let moon_dir = normalize(-sun);
@@ -112,7 +128,7 @@ fn eval_atmosphere_hdr(dir: vec3<f32>, sun: vec3<f32>, time_sec: f32) -> vec3<f3
     color += eval_stars_and_aurora(dir, night, time_sec);
 
     let below_h = smoothstep(0.0, -0.24, dir.y);
-    let ground_haze = mix(horizon * 0.58, vec3<f32>(0.02, 0.03, 0.055), night);
+    let ground_haze = mix(horizon * 0.54, vec3<f32>(0.018, 0.028, 0.052), night);
     color = mix(color, ground_haze, below_h);
     return color;
 }

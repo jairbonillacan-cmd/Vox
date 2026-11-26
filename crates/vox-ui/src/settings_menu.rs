@@ -39,6 +39,13 @@ impl SettingsTab {
     }
 }
 
+fn full_width_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        add_contents(ui);
+    });
+}
+
 /// Editor compartido de `GraphicsSettings` usado tanto en el menú in-game `ESC`
 /// como en la pestaña "Ajustes Gráficos" del Launcher nativo.
 /// Devuelve `true` si el usuario modificó cualquier parámetro.
@@ -46,7 +53,7 @@ pub fn draw_graphics_settings_editor(ui: &mut egui::Ui, graphics: &mut GraphicsS
     let mut changed = false;
 
     // 1. Selector rápido de Presets
-    card_frame().show(ui, |ui| {
+    full_width_card(ui, |ui| {
         ui.label(
             egui::RichText::new("PERFIL GRÁFICO RÁPIDO")
                 .size(11.5)
@@ -94,21 +101,22 @@ pub fn draw_graphics_settings_editor(ui: &mut egui::Ui, graphics: &mut GraphicsS
         });
     });
 
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 
     // 2. Geometría, Antialiasing y Presentación
-    card_frame().show(ui, |ui| {
+    full_width_card(ui, |ui| {
         ui.label(
             egui::RichText::new("GEOMETRÍA Y RENDIMIENTO")
                 .size(11.5)
                 .strong()
                 .color(VoxPalette::ACCENT_TEAL),
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         egui::Grid::new("vox_gfx_perf_grid")
             .num_columns(2)
-            .spacing(Vec2::new(20.0, 10.0))
+            .min_col_width(240.0)
+            .spacing(Vec2::new(22.0, 7.5))
             .show(ui, |ui| {
                 ui.label("Distancia de Renderizado");
                 ui.horizontal(|ui| {
@@ -210,21 +218,22 @@ pub fn draw_graphics_settings_editor(ui: &mut egui::Ui, graphics: &mut GraphicsS
             });
     });
 
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 
     // 3. Iluminación Ray-Traced, Probe RTGI y Post-Proceso
-    card_frame().show(ui, |ui| {
+    full_width_card(ui, |ui| {
         ui.label(
             egui::RichText::new("ILUMINACIÓN RAY-TRACED Y ATMÓSFERA")
                 .size(11.5)
                 .strong()
                 .color(VoxPalette::ACCENT_AMBER),
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         egui::Grid::new("vox_gfx_rt_grid")
             .num_columns(2)
-            .spacing(Vec2::new(20.0, 10.0))
+            .min_col_width(240.0)
+            .spacing(Vec2::new(22.0, 7.5))
             .show(ui, |ui| {
                 ui.label("Sombras Solares Ray-Traced");
                 ui.horizontal(|ui| {
@@ -290,17 +299,17 @@ pub fn draw_graphics_settings_editor(ui: &mut egui::Ui, graphics: &mut GraphicsS
             });
     });
 
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 
     // 4. Hora del Día y Ciclo Solar
-    card_frame().show(ui, |ui| {
+    full_width_card(ui, |ui| {
         ui.label(
             egui::RichText::new("SOL Y CICLO DÍA / NOCHE")
                 .size(11.5)
                 .strong()
                 .color(VoxPalette::ACCENT_AMBER),
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         ui.horizontal(|ui| {
             ui.label("Hora del día");
@@ -322,7 +331,7 @@ pub fn draw_graphics_settings_editor(ui: &mut egui::Ui, graphics: &mut GraphicsS
             );
         });
 
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for (label, hour) in [
                 ("Amanecer", 6.25f32),
@@ -363,10 +372,10 @@ pub fn draw_settings_modal(
 
     let screen = ctx.screen_rect();
     let modal_w = (screen.width() - 48.0).clamp(480.0, 900.0);
-    let modal_h = (screen.height() - 56.0).clamp(420.0, 620.0);
+    let modal_h = (screen.height() - 108.0).clamp(480.0, 690.0);
 
     egui::Area::new(egui::Id::new("vox_pause_settings_modal"))
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, -24.0))
         .order(Order::Foreground)
         .show(ctx, |ui| {
             modal_frame().show(ui, |ui| {
@@ -402,7 +411,7 @@ pub fn draw_settings_modal(
                     });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
                 ui.horizontal_wrapped(|ui| {
                     for tab in SettingsTab::ALL {
@@ -436,12 +445,12 @@ pub fn draw_settings_modal(
                     }
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(6.0);
 
                 // Cuerpo con ScrollArea
-                let content_h = (modal_h - 156.0).max(180.0);
+                let content_h = (modal_h - 134.0).max(200.0);
                 egui::ScrollArea::vertical()
                     .id_salt("vox_settings_content_scroll")
                     .max_height(content_h)
@@ -463,9 +472,9 @@ pub fn draw_settings_modal(
                         }
                     });
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(6.0);
 
                 // Barra inferior de acciones rápidas
                 ui.horizontal(|ui| {
@@ -481,11 +490,11 @@ pub fn draw_settings_modal(
                         actions.push(UiAction::ResumeGame);
                     }
 
-                    if ui.button("💾 Guardar Mundo").clicked() {
+                    if ui.button("Guardar Mundo").clicked() {
                         actions.push(UiAction::SaveWorld);
                     }
 
-                    if ui.button("📷 Captura (F2)").clicked() {
+                    if ui.button("Captura (F2)").clicked() {
                         actions.push(UiAction::TakeScreenshot);
                     }
 
@@ -515,18 +524,19 @@ fn draw_controls_tab(
 ) {
     let mut changed = false;
 
-    card_frame().show(ui, |ui| {
+    full_width_card(ui, |ui| {
         ui.label(
             egui::RichText::new("CÁMARA Y SENSIBILIDAD")
                 .size(11.5)
                 .strong()
                 .color(VoxPalette::ACCENT_TEAL),
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         egui::Grid::new("vox_controls_grid")
             .num_columns(2)
-            .spacing(Vec2::new(20.0, 10.0))
+            .min_col_width(220.0)
+            .spacing(Vec2::new(22.0, 7.5))
             .show(ui, |ui| {
                 ui.label("Campo de Visión (FOV)");
                 if ui
@@ -622,17 +632,17 @@ fn draw_controls_tab(
         actions.push(UiAction::SettingsChanged);
     }
 
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
     // Guía visual de atajos
-    card_frame().show(ui, |ui| {
+    full_width_card(ui, |ui| {
         ui.label(
             egui::RichText::new("ATAJOS DE TECLADO Y RATÓN")
                 .size(11.5)
                 .strong()
                 .color(VoxPalette::ACCENT_AMBER),
         );
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         let binds = [
             ("WASD", "Moverse / Volar"),
@@ -676,14 +686,14 @@ fn draw_world_biomes_tab(
     actions: &mut Vec<UiAction>,
 ) {
     // 1. Semilla y Regeneración de Mundo
-    card_frame().show(ui, |ui| {
+    full_width_card(ui, |ui| {
         ui.label(
             egui::RichText::new("MUNDO ACTIVO Y SEMILLA")
                 .size(11.5)
                 .strong()
                 .color(VoxPalette::ACCENT_TEAL),
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         ui.horizontal_wrapped(|ui| {
             ui.label("Nombre:");
@@ -700,13 +710,13 @@ fn draw_world_biomes_tab(
                     .hint_text("2026"),
             );
 
-            if ui.button("🎲 Aleatoria").clicked() {
+            if ui.button("Aleatoria").clicked() {
                 let next_seed = generate_pseudo_random_seed(telemetry.world_seed);
                 hud.pending_seed_text = next_seed.to_string();
             }
 
             let regen_btn = egui::Button::new(
-                egui::RichText::new("↻ Regenerar Mundo")
+                egui::RichText::new("Regenerar Mundo")
                     .strong()
                     .color(VoxPalette::BG_DEEP),
             )
@@ -721,10 +731,10 @@ fn draw_world_biomes_tab(
         });
     });
 
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
     // 2. Explorador y Teletransportador de los 24 Biomas
-    card_frame().show(ui, |ui| {
+    full_width_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("EXPLORADOR DE LOS 24 BIOMAS")
@@ -910,7 +920,7 @@ fn draw_world_biomes_tab(
 
 fn draw_diagnostics_tab(ui: &mut egui::Ui, telemetry: &UiTelemetry) {
     // 1. Gráfica Sparkline de Frametime / FPS
-    card_frame().show(ui, |ui| {
+    full_width_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("TELEMETRÍA DE FRAMETIME EN VIVO")
@@ -931,15 +941,15 @@ fn draw_diagnostics_tab(ui: &mut egui::Ui, telemetry: &UiTelemetry) {
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         draw_frametime_sparkline(ui, &telemetry.frame_history, telemetry.frame_time_ms);
     });
 
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
     // 2. Tarjetas de GPU, Geometría y Posición
     ui.columns(2, |cols| {
-        card_frame().show(&mut cols[0], |ui| {
+        full_width_card(&mut cols[0], |ui| {
             ui.label(
                 egui::RichText::new("GPU Y PIPELINE")
                     .size(11.5)
@@ -962,7 +972,7 @@ fn draw_diagnostics_tab(ui: &mut egui::Ui, telemetry: &UiTelemetry) {
             );
         });
 
-        card_frame().show(&mut cols[1], |ui| {
+        full_width_card(&mut cols[1], |ui| {
             ui.label(
                 egui::RichText::new("ESTADO DEL JUGADOR Y ACÚSTICA")
                     .size(11.5)

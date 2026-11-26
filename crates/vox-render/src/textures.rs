@@ -406,13 +406,14 @@ fn eval_texel(layer: u32, x: u32, y: u32) -> Texel {
             Texel::new(rgb, 0.08, 0.96, 0.0, 0.50 + ripple * 0.25).with_alpha(0.82)
         }
         tile::GLOW_MUSHROOM_CYAN => {
-            let spot = tile_noise(x, y, 8, salt ^ 0xC4A0) > 0.72
+            let spot = tile_noise(x, y, 8, salt ^ 0xC4A0) > 0.76
                 || ((x == 4 && y == 5) || (x == 11 && y == 4) || (x == 7 && y == 11) || (x == 13 && y == 12));
             if spot {
-                Texel::new([192, 255, 252], 0.26, 1.0, 1.0, 0.92)
+                Texel::new([170, 255, 252], 0.24, 1.0, 0.98, 0.94)
             } else {
-                let rgb = ramp3([22, 168, 176], [42, 226, 222], [112, 248, 242], fbm);
-                Texel::new(rgb, 0.36, 0.90 + fbm * 0.10, 0.74 + fbm * 0.20, 0.55 + fbm * 0.32)
+                let gill_var = tile_noise(x, y, 4, salt ^ 0x4121);
+                let rgb = ramp3([14, 118, 134], [28, 178, 188], [76, 224, 226], gill_var * 0.65 + fbm * 0.35);
+                Texel::new(rgb, 0.40, 0.80 + fbm * 0.18, 0.36 + fbm * 0.14, 0.48 + fbm * 0.36)
             }
         }
         tile::SAND => {
@@ -705,27 +706,33 @@ fn eval_texel(layer: u32, x: u32, y: u32) -> Texel {
             Texel::new(rgb, 0.16, 0.94, 0.0, 0.45 + ripple * 0.20).with_alpha(0.86)
         }
         tile::LAVA_MAGMA => {
-            let flow = tile_noise(x, y, 4, salt ^ 0x1A7A);
-            let crack = tile_noise(x, y, 8, salt ^ 0xF14E);
-            let heat = (flow * 0.62 + crack * 0.38).clamp(0.0, 1.0);
-            if heat > 0.52 {
-                let t = ((heat - 0.52) / 0.48).clamp(0.0, 1.0);
-                let rgb = ramp3([232, 72, 16], [255, 138, 28], [255, 224, 108], t);
-                Texel::new(rgb, 0.34, 1.0, 0.75 + t * 0.25, 0.40 + t * 0.45)
+            // ~58% costra oscura de basalto carbonizado fracturada por grietas incandescentes rojo-naranja
+            let cell_a = tile_noise(x, y, 4, salt ^ 0x1A7A);
+            let cell_b = tile_noise(x, y, 4, salt ^ 0xF14E);
+            let fine = tile_noise(x, y, 8, salt ^ 0x7711);
+            // Crestas estrechas tipo Voronoi donde `cell_a` cruza 0.5 o coincide con `cell_b`
+            let crack_dist = (cell_a - 0.50).abs().min((cell_a - cell_b).abs() * 0.85);
+            let fissure = (1.0 - (crack_dist / 0.14).clamp(0.0, 1.0)).powf(1.25);
+            let heat = (fissure * 0.82 + fine * 0.24 - 0.12).clamp(0.0, 1.0);
+            if heat > 0.48 {
+                let t = ((heat - 0.48) / 0.52).clamp(0.0, 1.0);
+                let rgb = ramp3([196, 36, 10], [248, 92, 14], [255, 186, 44], t);
+                Texel::new(rgb, 0.36, 0.96, 0.62 + t * 0.38, 0.24 + (1.0 - t) * 0.25)
             } else {
-                let t = (heat / 0.52).clamp(0.0, 1.0);
-                let rgb = ramp3([44, 24, 24], [84, 34, 24], [156, 48, 20], t);
-                Texel::new(rgb, 0.74, 0.76 + t * 0.16, t * 0.35, 0.65 + (1.0 - t) * 0.25)
+                let t = (heat / 0.48).clamp(0.0, 1.0);
+                let rgb = ramp3([22, 18, 20], [38, 24, 24], [88, 28, 18], t * t);
+                Texel::new(rgb, 0.84, 0.70 + (1.0 - t) * 0.22, t * t * 0.18, 0.72 + (1.0 - t) * 0.24)
             }
         }
         tile::GLOW_MUSHROOM_MAGENTA => {
-            let spot = tile_noise(x, y, 8, salt ^ 0x4A9E) > 0.72
+            let spot = tile_noise(x, y, 8, salt ^ 0x4A9E) > 0.76
                 || ((x == 3 && y == 6) || (x == 10 && y == 3) || (x == 12 && y == 11) || (x == 6 && y == 13));
             if spot {
-                Texel::new([255, 198, 250], 0.26, 1.0, 1.0, 0.92)
+                Texel::new([255, 178, 248], 0.24, 1.0, 0.98, 0.94)
             } else {
-                let rgb = ramp3([166, 36, 144], [226, 66, 196], [248, 132, 232], fbm);
-                Texel::new(rgb, 0.38, 0.90 + fbm * 0.10, 0.74 + fbm * 0.20, 0.55 + fbm * 0.32)
+                let gill_var = tile_noise(x, y, 4, salt ^ 0x9271);
+                let rgb = ramp3([118, 22, 108], [184, 42, 162], [232, 92, 212], gill_var * 0.65 + fbm * 0.35);
+                Texel::new(rgb, 0.40, 0.80 + fbm * 0.18, 0.36 + fbm * 0.14, 0.48 + fbm * 0.36)
             }
         }
         tile::MUSHROOM_STEM => {

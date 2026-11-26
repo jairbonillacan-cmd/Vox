@@ -549,6 +549,17 @@ impl WorldGenerator for BaselineGenerator {
                     } else {
                         evaluate_surface_height(self.seed.0, wx, wz + 1)
                     };
+                    let h_xm = if x > 0 {
+                        columns[z * CHUNK_SIZE + x - 1].height
+                    } else {
+                        h
+                    };
+                    let h_zm = if z > 0 {
+                        columns[(z - 1) * CHUNK_SIZE + x].height
+                    } else {
+                        h
+                    };
+                    let min_neighbor_h = h.min(h_xp).min(h_zp).min(h_xm).min(h_zm);
                     let steep = (h - h_xp).abs().max((h - h_zp).abs()) >= 2;
                     let flower_roll = hash_f32_2(wx, wz, self.seed.0 ^ 0xF00D);
 
@@ -632,8 +643,22 @@ impl WorldGenerator for BaselineGenerator {
                                 continue;
                             }
 
-                            // Glowing cave flora & crystals on solid cavern floors!
-                            if prev_solid {
+                            // Glowing cave flora & crystals strictly inside enclosed underground caverns
+                            // (never on shallow sunlit cliff pockets or exposed canyon/arch faces).
+                            let min_glow_depth = match palette.cave_style {
+                                CaveStyle::CrystalKarst | CaveStyle::AbyssGrotto => 6,
+                                CaveStyle::Standard
+                                | CaveStyle::Volcanic
+                                | CaveStyle::Glacial
+                                | CaveStyle::SeaArches => 8,
+                            };
+                            let truly_underground =
+                                depth >= min_glow_depth && (min_neighbor_h - wy) >= min_glow_depth;
+                            let allow_glow = truly_underground
+                                && !(palette.cave_style == CaveStyle::SeaArches
+                                    && wy >= SEA_LEVEL - 2);
+
+                            if prev_solid && allow_glow {
                                 let glow_roll = hash_f32_3(wx, wy, wz, self.seed.0 ^ 0xCAFE_B101);
                                 match palette.cave_style {
                                     CaveStyle::CrystalKarst if glow_roll > 0.90 => {
@@ -908,5 +933,52 @@ mod tests {
             !far_update.unloaded.is_empty(),
             "moving far away must report unloaded ChunkPos values"
         );
+    }
+
+    #[test]
+    fn cave_glow_flora_never_spawns_on_shallow_sunlit_cliffs() {
+        let generator = BaselineGenerator::new(2026);
+        for biome in [
+            BiomeId::StratifiedRedCanyon,
+            BiomeId::VolcanicBasaltCaldera,
+            BiomeId::CoastalSeaArches,
+        ] {
+            let [wx, wz] = generator.locate_biome([0, 0], biome);
+            let cx = wx.div_euclid(CHUNK_SIZE as i64) as i32;
+            let cz = wz.div_euclid(CHUNK_SIZE as i64) as i32;
+            for cy in 0..=1 {
+                let chunk = generator.generate_chunk(ChunkPos::new(cx, cy, cz));
+                let base_x = cx as i64 * CHUNK_SIZE as i64;
+                let base_y = cy as i64 * CHUNK_SIZE as i64;
+                let base_z = cz as i64 * CHUNK_SIZE as i64;
+                for z in 0..CHUNK_SIZE {
+                    for x in 0..CHUNK_SIZE {
+                        let col = evaluate_column(2026, base_x + x as i64, base_z + z as i64);
+                        if matches!(
+                            col.biome,
+                            BiomeId::BioluminescentMushroomForest | BiomeId::BioluminescentAbyssGrotto
+                        ) {
+                            continue;
+                        }
+                        for y in 0..CHUNK_SIZE {
+                            let v = chunk.get(x, y, z);
+                            if matches!(
+                                v,
+                                VoxelId::GLOW_MUSHROOM_CYAN | VoxelId::GLOW_MUSHROOM_MAGENTA
+                            ) {
+                                let wy = base_y + y as i64;
+                                let depth = col.height - wy;
+                                assert!(
+                                    depth >= 8,
+                                    "sunlit shallow glow mushroom in {biome:?} at ({}, {wy}, {}), depth={depth}",
+                                    base_x + x as i64,
+                                    base_z + z as i64
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -52,22 +52,26 @@ const GOLDEN_ANGLE: f32 = 2.39996323;
 fn eval_sky_radiance(dir: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let sun_elev = clamp(sun.y, -0.25, 1.0);
     let day = smoothstep(-0.08, 0.30, sun_elev);
-    let golden = exp(-abs(sun_elev - 0.14) * 5.0);
+    let golden = exp(-abs(sun_elev - 0.15) * 5.2);
 
-    let zenith_day = vec3<f32>(0.16, 0.42, 0.88);
-    let zenith_night = vec3<f32>(0.015, 0.025, 0.065);
-    let zenith = mix(zenith_night, zenith_day, day);
+    let zenith_day = vec3<f32>(0.06, 0.24, 0.78);
+    let zenith_golden = vec3<f32>(0.06, 0.16, 0.48);
+    let zenith_night = vec3<f32>(0.012, 0.022, 0.058);
+    let zenith = mix(mix(zenith_night, zenith_day, day), zenith_golden, golden * 0.65);
 
-    let horizon_day = vec3<f32>(0.62, 0.78, 0.94);
-    let horizon_golden = vec3<f32>(0.96, 0.56, 0.32);
-    let horizon_night = vec3<f32>(0.035, 0.055, 0.10);
-    let horizon = mix(mix(horizon_night, horizon_day, day), horizon_golden, golden * 0.72);
+    let horizon_day = vec3<f32>(0.36, 0.66, 0.96);
+    let horizon_cool_golden = vec3<f32>(0.34, 0.42, 0.66);
+    let horizon_night = vec3<f32>(0.025, 0.042, 0.085);
+    var horizon = mix(mix(horizon_night, horizon_day, day), horizon_cool_golden, golden * 0.65);
+
+    let sun_side = smoothstep(-0.2, 0.85, dot(dir, sun));
+    horizon = mix(horizon, vec3<f32>(1.25, 0.52, 0.18), golden * sun_side * 0.65);
 
     let up = clamp(dir.y, 0.0, 1.0);
-    var col = mix(horizon, zenith, pow(up, 0.55));
+    var col = mix(horizon, zenith, pow(up, 0.46));
     let sun_cos = max(dot(dir, sun), 0.0);
-    let sun_tint = mix(vec3<f32>(1.0, 0.94, 0.82), vec3<f32>(1.0, 0.62, 0.34), golden);
-    col += sun_tint * pow(sun_cos, 10.0) * (0.28 + golden * 0.50) * day;
+    let sun_tint = mix(vec3<f32>(1.0, 0.94, 0.82), vec3<f32>(1.20, 0.56, 0.22), golden);
+    col += sun_tint * pow(sun_cos, 10.0) * (0.20 + golden * 0.38) * day;
     return col;
 }
 
@@ -349,8 +353,8 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sun = normalize(frame.sun_dir.xyz);
     let sun_elev = clamp(sun.y, -0.25, 1.0);
     let day = smoothstep(-0.08, 0.25, sun_elev);
-    let golden = exp(-abs(sun_elev - 0.14) * 5.0);
-    let sun_color = mix(vec3<f32>(1.15, 1.08, 0.96), vec3<f32>(1.45, 0.80, 0.44), golden) * day;
+    let golden = exp(-abs(sun_elev - 0.15) * 5.2);
+    let sun_color = mix(vec3<f32>(2.15, 1.98, 1.72), vec3<f32>(2.85, 1.38, 0.54), golden) * day;
 
     var accum_rgb = array<vec3<f32>, 6>(
         vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
@@ -375,15 +379,15 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
         var sky_vis = 0.0;
 
         if !hit.hit {
-            // Rayo escapa al cielo físico
-            rad = eval_sky_radiance(ray_dir, sun) * 0.92;
+            // Rayo escapa al cielo físico: relleno aéreo equilibrado para que las sombras DDA conserven alto contraste
+            rad = eval_sky_radiance(ray_dir, sun) * 0.40;
             sky_vis = 1.0;
         } else {
             let mat = materials_lut[hit.mat_id];
             // 1. Luz emisiva directa (hongos cian/magenta, lava, amatista, linternas)
             let em = mat.emissive_flags.xyz;
-            let em_att = 1.0 / (1.0 + 0.014 * hit.dist * hit.dist);
-            rad += em * em_att * 1.45;
+            let em_att = 1.0 / (1.0 + 0.013 * hit.dist * hit.dist);
+            rad += em * em_att * 1.58;
 
             // 2. Rebote solar difuso sobre la superficie golpeada (1 rayo de sombra secundaria)
             let hit_pos = world_pos + ray_dir * hit.dist + hit.normal * 0.08;
@@ -391,7 +395,7 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
             if ndl > 0.01 && day > 0.01 {
                 let shadow_hit = trace_brickmap(hit_pos, sun, 36, 48.0);
                 if !shadow_hit.hit {
-                    rad += mat.albedo_roughness.xyz * sun_color * ndl * 0.90;
+                    rad += mat.albedo_roughness.xyz * sun_color * ndl * 0.98;
                 }
             }
 
@@ -399,7 +403,7 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
             if hit.normal.y > 0.25 && day > 0.01 {
                 let up_hit = trace_brickmap(hit_pos, vec3<f32>(0.0, 1.0, 0.0), 18, 22.0);
                 if !up_hit.hit {
-                    rad += mat.albedo_roughness.xyz * vec3<f32>(0.18, 0.26, 0.40) * day * 0.42;
+                    rad += mat.albedo_roughness.xyz * vec3<f32>(0.10, 0.16, 0.28) * day * 0.34;
                 }
             }
         }

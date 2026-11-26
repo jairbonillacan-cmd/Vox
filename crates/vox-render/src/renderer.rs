@@ -320,12 +320,7 @@ impl VoxRenderer {
         .map_err(|e| format!("Error al inicializar dispositivo GPU: {e}"))?;
 
         let caps = surface.get_capabilities(&adapter);
-        let surface_format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
+        let surface_format = select_surface_format(&caps.formats);
 
         let available_present_modes = caps.present_modes.clone();
         let present_mode = select_present_mode(&available_present_modes, render_cfg.vsync);
@@ -614,7 +609,7 @@ impl VoxRenderer {
             label: Some("vox_post_uniforms"),
             contents: bytemuck::bytes_of(&PostUniforms {
                 bloom_intensity: settings.bloom_intensity,
-                exposure: 1.05,
+                exposure: 0.94,
                 vignette: 0.16,
                 output_is_srgb: if surface_format.is_srgb() { 1.0 } else { 0.0 },
             }),
@@ -1230,7 +1225,7 @@ impl VoxRenderer {
 
         let post_uniforms = PostUniforms {
             bloom_intensity: self.settings.bloom_intensity,
-            exposure: 1.05,
+            exposure: 0.94,
             vignette: 0.14,
             output_is_srgb: if self.surface_config.format.is_srgb() { 1.0 } else { 0.0 },
         };
@@ -1652,6 +1647,25 @@ fn resolve_msaa_samples(requested: u32, support_2x: bool, support_4x: bool) -> u
             }
         }
     }
+}
+
+/// Prefiere formatos de swapchain no-sRGB (`Bgra8Unorm` / `Rgba8Unorm`) para que `post.wgsl`
+/// entregue la curva sRGB exacta de AgX sin doble gamma y `egui-wgpu` mezcle UI/cristal oscuro
+/// con máximo contraste y cero advertencias de formato sRGB.
+fn select_surface_format(formats: &[wgpu::TextureFormat]) -> wgpu::TextureFormat {
+    for preferred in [
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba8Unorm,
+    ] {
+        if formats.contains(&preferred) {
+            return preferred;
+        }
+    }
+    formats
+        .iter()
+        .copied()
+        .find(|f| !f.is_srgb())
+        .unwrap_or(formats[0])
 }
 
 fn select_present_mode(modes: &[wgpu::PresentMode], vsync: bool) -> wgpu::PresentMode {
@@ -2776,7 +2790,9 @@ mod tests {
             create_water_pipeline(&device, &frame_layout, &chunk_layout, &water_scene_layout);
         let (bloom_pre, bloom_down, bloom_up) = create_bloom_pipelines(&device, &bloom_layout);
         let post_pipe =
-            create_post_pipeline(&device, wgpu::TextureFormat::Bgra8UnormSrgb, &post_layout);
+            create_post_pipeline(&device, wgpu::TextureFormat::Bgra8Unorm, &post_layout);
+        let _egui_test =
+            egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Bgra8Unorm, None, 1, true);
 
         let hdr_feats = adapter.get_texture_format_features(HDR_FORMAT).flags;
         let depth_feats = adapter.get_texture_format_features(DEPTH_FORMAT).flags;
@@ -2797,7 +2813,7 @@ mod tests {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            format: wgpu::TextureFormat::Bgra8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
@@ -3013,5 +3029,34 @@ mod tests {
     fn block_outline_emits_12_edges_24_vertices() {
         let verts = LineVertex::block_outline(Vec3::ZERO, Vec3::ONE, [1.0, 1.0, 1.0, 0.9]);
         assert_eq!(verts.len(), 24);
+    }
+
+    #[test]
+    fn surface_format_prefers_non_srgb_unorm_for_egui_and_agx_srgb_output() {
+        let caps_win = [
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ];
+        assert_eq!(
+            select_surface_format(&caps_win),
+            wgpu::TextureFormat::Bgra8Unorm
+        );
+
+        let caps_rgba_only = [
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ];
+        assert_eq!(
+            select_surface_format(&caps_rgba_only),
+            wgpu::TextureFormat::Rgba8Unorm
+        );
+
+        let caps_srgb_fallback = [wgpu::TextureFormat::Bgra8UnormSrgb];
+        assert_eq!(
+            select_surface_format(&caps_srgb_fallback),
+            wgpu::TextureFormat::Bgra8UnormSrgb
+        );
     }
 }

@@ -69,6 +69,7 @@ pub fn apply_vox_theme(ctx: &egui::Context) {
 
     visuals.selection.bg_fill = VoxPalette::ACCENT_TEAL_BG;
     visuals.selection.stroke = Stroke::new(1.0_f32, VoxPalette::ACCENT_TEAL);
+    visuals.slider_trailing_fill = true;
 
     let rounding = CornerRadius::same(7);
     visuals.widgets.noninteractive.bg_fill = VoxPalette::BG_CARD;
@@ -77,13 +78,14 @@ pub fn apply_vox_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, VoxPalette::TEXT_SECONDARY);
     visuals.widgets.noninteractive.corner_radius = rounding;
 
-    visuals.widgets.inactive.bg_fill = VoxPalette::BG_CARD;
-    visuals.widgets.inactive.weak_bg_fill = VoxPalette::BG_CARD;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE);
+    // Superficie claramente contrastada sobre BG_CARD para carriles de sliders, checkboxes y botones
+    visuals.widgets.inactive.bg_fill = Color32::from_rgba_premultiplied(36, 50, 70, 244);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgba_premultiplied(29, 41, 58, 238);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, VoxPalette::BORDER_BRIGHT);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, VoxPalette::TEXT_PRIMARY);
     visuals.widgets.inactive.corner_radius = rounding;
 
-    visuals.widgets.hovered.bg_fill = VoxPalette::BG_CARD_HOVER;
+    visuals.widgets.hovered.bg_fill = Color32::from_rgba_premultiplied(45, 62, 86, 248);
     visuals.widgets.hovered.weak_bg_fill = VoxPalette::BG_CARD_HOVER;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, VoxPalette::ACCENT_TEAL);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, VoxPalette::TEXT_PRIMARY);
@@ -102,10 +104,10 @@ pub fn apply_vox_theme(ctx: &egui::Context) {
     visuals.widgets.open.corner_radius = rounding;
 
     style.visuals = visuals;
-    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+    style.spacing.item_spacing = Vec2::new(10.0, 7.5);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.window_margin = Margin::same(16);
-    style.spacing.slider_width = 180.0;
+    style.spacing.slider_width = 200.0;
     style.spacing.scroll.bar_width = 8.0;
 
     style.text_styles.insert(
@@ -138,7 +140,7 @@ pub fn card_frame() -> egui::Frame {
         .fill(VoxPalette::BG_CARD)
         .stroke(Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::symmetric(14, 10))
 }
 
 /// Frame principal para modales flotantes (Settings / Inventario).
@@ -147,7 +149,7 @@ pub fn modal_frame() -> egui::Frame {
         .fill(VoxPalette::BG_PANEL)
         .stroke(Stroke::new(1.0_f32, VoxPalette::BORDER_BRIGHT))
         .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(18))
+        .inner_margin(Margin::symmetric(18, 14))
         .shadow(Shadow {
             offset: [0, 12],
             blur: 32,

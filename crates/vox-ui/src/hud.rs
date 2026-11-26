@@ -219,44 +219,46 @@ fn draw_bottom_hotbar(ctx: &egui::Context, hud: &mut HudState) {
         .order(Order::Foreground)
         .show(ctx, |ui| {
             ui.vertical_centered(|ui| {
-                // Etiqueta flotante del bloque activo sobre la hotbar
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_premultiplied(11, 16, 24, 195))
-                    .stroke(Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(egui::Margin::symmetric(10, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let label = if selected_voxel.is_air() {
-                                "Espacio vacío"
-                            } else {
-                                visual.display_name
-                            };
-                            ui.label(
-                                egui::RichText::new(label)
-                                    .size(12.5)
-                                    .strong()
-                                    .color(VoxPalette::TEXT_PRIMARY),
-                            );
-                            if !selected_voxel.is_air() {
+                // Etiqueta flotante del bloque activo sobre la hotbar (oculta cuando un modal está abierto)
+                if !hud.is_modal_open() {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_premultiplied(11, 16, 24, 195))
+                        .stroke(Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(egui::Margin::symmetric(10, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let label = if selected_voxel.is_air() {
+                                    "Espacio vacío"
+                                } else {
+                                    visual.display_name
+                                };
                                 ui.label(
-                                    egui::RichText::new(visual.category)
-                                        .size(10.5)
-                                        .color(VoxPalette::TEXT_MUTED),
+                                    egui::RichText::new(label)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(VoxPalette::TEXT_PRIMARY),
                                 );
-                            }
-                            if selected_voxel.is_emissive() {
-                                pill_badge(
-                                    ui,
-                                    "EMISIVO",
-                                    VoxPalette::ACCENT_TEAL,
-                                    VoxPalette::ACCENT_TEAL_BG,
-                                );
-                            }
+                                if !selected_voxel.is_air() {
+                                    ui.label(
+                                        egui::RichText::new(visual.category)
+                                            .size(10.5)
+                                            .color(VoxPalette::TEXT_MUTED),
+                                    );
+                                }
+                                if selected_voxel.is_emissive() {
+                                    pill_badge(
+                                        ui,
+                                        "EMISIVO",
+                                        VoxPalette::ACCENT_TEAL,
+                                        VoxPalette::ACCENT_TEAL_BG,
+                                    );
+                                }
+                            });
                         });
-                    });
 
-                ui.add_space(5.0);
+                    ui.add_space(5.0);
+                }
 
                 // Contenedor dark-glass de los 9 espacios
                 egui::Frame::new()

@@ -41,6 +41,7 @@ enum ShotTarget {
         preferred_voxels: &'static [VoxelId],
         look_offset_height: f32,
         standoff_dist: f32,
+        target_y_bias: f32,
         prefer_canyon_relief: bool,
     },
 }
@@ -59,7 +60,7 @@ const QA_SHOTS: &[ShotSpec] = &[
     ShotSpec {
         filename: "01_birch_forest_golden.png",
         label: "Birch Whisper Forest + Monolith (Golden Hour)",
-        time_of_day: 17.2,
+        time_of_day: 16.9,
         camera_mode: CameraMode::FirstPerson,
         open_pause_overlay: false,
         target: ShotTarget::SpawnMonolithVista,
@@ -75,6 +76,7 @@ const QA_SHOTS: &[ShotSpec] = &[
             preferred_voxels: BIOLOUM_VOXELS,
             look_offset_height: 8.0,
             standoff_dist: 17.0,
+            target_y_bias: 0.0,
             prefer_canyon_relief: false,
         },
     },
@@ -87,8 +89,9 @@ const QA_SHOTS: &[ShotSpec] = &[
         target: ShotTarget::BiomeFeature {
             biome: BiomeId::TurquoiseCoralAtoll,
             preferred_voxels: CORAL_VOXELS,
-            look_offset_height: 15.0,
-            standoff_dist: 24.0,
+            look_offset_height: 8.5,
+            standoff_dist: 28.0,
+            target_y_bias: 5.0,
             prefer_canyon_relief: false,
         },
     },
@@ -103,6 +106,7 @@ const QA_SHOTS: &[ShotSpec] = &[
             preferred_voxels: CANYON_VOXELS,
             look_offset_height: 16.0,
             standoff_dist: 30.0,
+            target_y_bias: 0.0,
             prefer_canyon_relief: true,
         },
     },
@@ -117,27 +121,29 @@ const QA_SHOTS: &[ShotSpec] = &[
             preferred_voxels: MAGMA_VOXELS,
             look_offset_height: 12.0,
             standoff_dist: 22.0,
+            target_y_bias: 0.0,
             prefer_canyon_relief: false,
         },
     },
     ShotSpec {
         filename: "06_cherry_sanctuary.png",
         label: "Cherry Blossom Sanctuary (Morning Light)",
-        time_of_day: 9.5,
+        time_of_day: 8.4,
         camera_mode: CameraMode::FirstPerson,
         open_pause_overlay: false,
         target: ShotTarget::BiomeFeature {
             biome: BiomeId::CherryBlossomSanctuary,
             preferred_voxels: CHERRY_VOXELS,
-            look_offset_height: 11.0,
-            standoff_dist: 21.0,
+            look_offset_height: 11.5,
+            standoff_dist: 27.0,
+            target_y_bias: 1.5,
             prefer_canyon_relief: false,
         },
     },
     ShotSpec {
         filename: "07_isometric_overview.png",
-        label: "Isometric Diorama Overview (Birch Valley, Bay & Monolith)",
-        time_of_day: 16.5,
+        label: "Isometric Diorama Overview (Birch Valley, Autumn & Monolith)",
+        time_of_day: 16.6,
         camera_mode: CameraMode::Isometric,
         open_pause_overlay: false,
         target: ShotTarget::IsometricValleyMonolith,
@@ -145,7 +151,7 @@ const QA_SHOTS: &[ShotSpec] = &[
     ShotSpec {
         filename: "08_esc_settings_overlay.png",
         label: "Live Game + Translucent ESC Settings Overlay",
-        time_of_day: 17.2,
+        time_of_day: 16.9,
         camera_mode: CameraMode::FirstPerson,
         open_pause_overlay: true,
         target: ShotTarget::SpawnMonolithVista,
@@ -197,7 +203,7 @@ pub fn run_capture_shots_suite(
         let shot_start = Instant::now();
         let (cam_pos, yaw, pitch, focus_biome) = match &shot.target {
             ShotTarget::SpawnMonolithVista => {
-                let anchor = Vec3::new(-20.0, 48.0, 30.0);
+                let anchor = Vec3::new(0.0, 48.0, 10.0);
                 if !last_loaded_spawn {
                     world.reload_around(anchor, QA_SYNC_RADIUS, renderer);
                     last_loaded_spawn = true;
@@ -206,24 +212,20 @@ pub fn run_capture_shots_suite(
                 (pos, y, p, BiomeId::BirchWhisperForest)
             }
             ShotTarget::IsometricValleyMonolith => {
-                let anchor = Vec3::new(16.0, 46.0, -8.0);
+                let anchor = Vec3::new(0.0, 48.0, 10.0);
                 if !last_loaded_spawn {
                     world.reload_around(anchor, QA_SYNC_RADIUS, renderer);
                     last_loaded_spawn = true;
                 }
-                let ground = world.generator.spawn_height(16, -8) as f32;
-                (
-                    Vec3::new(16.0, ground + 6.0, -8.0),
-                    -0.75,
-                    -0.2,
-                    BiomeId::BirchWhisperForest,
-                )
+                let iso_focus = frame_isometric_birch_monolith(world);
+                (iso_focus, -0.75, -0.2, BiomeId::BirchWhisperForest)
             }
             ShotTarget::BiomeFeature {
                 biome,
                 preferred_voxels,
                 look_offset_height,
                 standoff_dist,
+                target_y_bias,
                 prefer_canyon_relief,
             } => {
                 last_loaded_spawn = false;
@@ -237,6 +239,7 @@ pub fn run_capture_shots_suite(
                     preferred_voxels,
                     *look_offset_height,
                     *standoff_dist,
+                    *target_y_bias,
                     *prefer_canyon_relief,
                 );
                 (pos, y, p, *biome)
@@ -247,7 +250,7 @@ pub fn run_capture_shots_suite(
         camera.position = cam_pos;
         camera.yaw = yaw;
         camera.pitch = pitch;
-        camera.iso_zoom = 64.0;
+        camera.iso_zoom = 68.0;
         camera.iso_yaw = std::f32::consts::FRAC_PI_4;
 
         // Recentrar el brickmap exacto en la cámara de la toma y limpiar probes para convergencia total
@@ -384,18 +387,36 @@ pub fn run_capture_shots_suite(
     Ok(())
 }
 
+/// Centra la cámara isométrica (Shot 07) en la frontera entre el bosque de abedules/otoño
+/// y el Monolito de spawn para lucir abedules blancos, copas doradas/carmesí, coníferas y el Monolito completo.
+fn frame_isometric_birch_monolith(world: &WorldSession) -> Vec3 {
+    let mono_x = SPAWN_MONOLITH_POS[0] as f32 + 0.5;
+    let mono_z = SPAWN_MONOLITH_POS[1] as f32 + 0.5;
+    let birch = find_densest_voxel_cluster(
+        world,
+        SPAWN_MONOLITH_POS[0] - 60,
+        SPAWN_MONOLITH_POS[1] + 50,
+        &[VoxelId::BIRCH_LOG, VoxelId::LEAVES_BIRCH, VoxelId::LEAVES_GOLD],
+    )
+    .unwrap_or_else(|| Vec3::new(-18.0, 44.0, 20.0));
+
+    let fx = birch.x * 0.54 + mono_x * 0.46;
+    let fz = birch.z * 0.54 + mono_z * 0.46;
+    let fy = world.generator.spawn_height(fx.round() as i64, fz.round() as i64) as f32 + 6.0;
+    Vec3::new(fx, fy, fz)
+}
+
 /// Encuadra la vista dorada del bosque de abedules mirando hacia el Monolito de spawn
-/// usando un raycast real sobre los chunks cargados para garantizar:
-/// 1. Despeje absoluto en primer plano (sin copas bloqueando el lente)
-/// 2. Abedules blancos y copas doradas visibles en el valle inferior
-/// 3. Silueta del Monolito claramente visible contra el cielo dorado y las nubes
+/// desde la ladera de abedules/otoño con:
+/// 1. Despeje absoluto en el cono frontal (18 bloques)
+/// 2. Primer plano dominado por abedules blancos y copas doradas (penalizando muros de coníferas)
+/// 3. Silueta clara del Monolito contra cielo dorado y nubes macro
 fn frame_spawn_monolith_shot(world: &WorldSession) -> (Vec3, f32, f32) {
     let mono_x = SPAWN_MONOLITH_POS[0];
     let mono_z = SPAWN_MONOLITH_POS[1];
     let mono_ground = find_surface_solid_y(world, mono_x, mono_z)
         .unwrap_or_else(|| world.generator.spawn_height(mono_x, mono_z));
 
-    // Medir la altura real de la cima del Monolito en los chunks cargados
     let mut mono_top_y = mono_ground + 34;
     for dz in -6..=6 {
         for dx in -6..=6 {
@@ -415,21 +436,19 @@ fn frame_spawn_monolith_shot(world: &WorldSession) -> (Vec3, f32, f32) {
         }
     }
 
-    // Buscar el corazón real del bosque de abedules más cercano al Monolito
     let birch_center = find_densest_voxel_cluster(
         world,
-        mono_x - 75,
-        mono_z + 55,
-        &[VoxelId::BIRCH_LOG, VoxelId::LEAVES_BIRCH],
+        mono_x - 68,
+        mono_z + 52,
+        &[VoxelId::BIRCH_LOG, VoxelId::LEAVES_BIRCH, VoxelId::LEAVES_GOLD],
     )
-    .unwrap_or_else(|| Vec3::new((mono_x - 86) as f32, (mono_ground + 8) as f32, (mono_z + 68) as f32));
+    .unwrap_or_else(|| Vec3::new((mono_x - 82) as f32, (mono_ground + 8) as f32, (mono_z + 64) as f32));
 
     let mono_aim = Vec3::new(
         mono_x as f32 + 0.5,
-        (mono_top_y - 10) as f32,
+        (mono_top_y - 6) as f32,
         mono_z as f32 + 0.5,
     );
-    // Punto de mira equilibrado: muestra el bosque de abedules abajo y el Monolito + cielo arriba
     let dir_birch_to_mono = Vec3::new(
         mono_aim.x - birch_center.x,
         0.0,
@@ -438,75 +457,90 @@ fn frame_spawn_monolith_shot(world: &WorldSession) -> (Vec3, f32, f32) {
     .normalize_or_zero();
     let perp = Vec3::new(-dir_birch_to_mono.z, 0.0, dir_birch_to_mono.x);
 
-    let mut best_cam = Vec3::new(birch_center.x - dir_birch_to_mono.x * 26.0, (mono_top_y + 10) as f32, birch_center.z - dir_birch_to_mono.z * 26.0);
+    let mut best_cam = Vec3::new(
+        birch_center.x - dir_birch_to_mono.x * 24.0,
+        (mono_top_y + 10) as f32,
+        birch_center.z - dir_birch_to_mono.z * 24.0,
+    );
     let mut best_target = mono_aim;
     let mut best_score = f32::NEG_INFINITY;
 
-    for &back_dist in &[18.0_f32, 30.0, 44.0] {
-        for &side in &[-18.0_f32, 0.0, 18.0] {
-            for &y_level in &[(mono_top_y + 4) as f32, (mono_top_y + 12) as f32, (mono_top_y + 20) as f32] {
-                let raw = Vec3::new(
-                    birch_center.x - dir_birch_to_mono.x * back_dist + perp.x * side,
-                    y_level.clamp(78.0, 108.0),
-                    birch_center.z - dir_birch_to_mono.z * back_dist + perp.z * side,
+    for &back_dist in &[-6.0_f32, 6.0, 18.0, 32.0] {
+        for &side in &[12.0_f32, 26.0, 42.0, 58.0, -12.0] {
+            for &y_delta in &[2.0_f32, 10.0, 18.0, 24.0] {
+                let cx = birch_center.x - dir_birch_to_mono.x * back_dist + perp.x * side;
+                let cz = birch_center.z - dir_birch_to_mono.z * back_dist + perp.z * side;
+                let local_ground = find_surface_solid_y(world, cx.round() as i64, cz.round() as i64)
+                    .unwrap_or_else(|| world.generator.spawn_height(cx.round() as i64, cz.round() as i64))
+                    as f32;
+                let raw_y = (mono_top_y as f32 + y_delta).max(local_ground + 24.0).clamp(68.0, 106.0);
+                let candidate = nudge_into_clear_air(world, Vec3::new(cx, raw_y, cz));
+
+                // Composición por regla de tercios: abedules y otoño protagonizan el primer plano
+                // y el valle central, mientras el Monolito se alza despejado contra el cielo dorado.
+                let fg_birch = Vec3::new(
+                    birch_center.x + perp.x * 16.0,
+                    birch_center.y + 8.0,
+                    birch_center.z + perp.z * 16.0,
                 );
-                let candidate = nudge_into_clear_air(world, raw);
-                // Mirar entre el bosque de abedules y el Monolito para llenar el primer plano con abedules
-                let target = mono_aim.lerp(
-                    Vec3::new(birch_center.x, birch_center.y + 6.0, birch_center.z),
-                    0.22,
-                );
-                let dir = (mono_aim - candidate).normalize_or_zero();
+                let target = mono_aim.lerp(fg_birch, 0.34);
+                let dir = (target - candidate).normalize_or_zero();
+                let dir_mono = (mono_aim - candidate).normalize_or_zero();
                 let dist_mono = (mono_aim - candidate).length();
 
-                // 1. Cono frontal libre de obstrucciones (18 bloques)
-                let right = dir.cross(Vec3::Y).normalize_or_zero();
-                let up = right.cross(dir).normalize_or_zero();
-                let mut near_blocked = 0i32;
-                for step in 1..=18 {
-                    let t = step as f32;
-                    let spread = t * 0.28;
-                    for &(rx, ry) in &[(0.0, 0.0), (-1.0, 0.0), (1.0, 0.0), (0.0, -0.7), (0.0, 0.5)] {
-                        let p = candidate + dir * t + right * (rx * spread) + up * (ry * spread);
-                        if world
-                            .get_voxel_world(p.x.floor() as i64, p.y.floor() as i64, p.z.floor() as i64)
-                            .is_opaque()
-                        {
-                            near_blocked += 1;
-                        }
-                    }
-                }
+                // 1. Cono frontal libre de obstrucciones (16 bloques)
+                let near_blocked = count_foreground_cone_hits(world, candidate, dir, 16);
 
-                // 2. Comprobar que el Monolito (parte superior) tiene línea de visión 100% libre
+                // 2. Comprobar que el Monolito (cuerpo superior + cima) tiene línea de visión libre
                 let mut mono_occluded = 0i32;
-                let samples = 24;
+                let samples = 28;
                 for s in 1..(samples - 1) {
-                    let p = candidate + dir * (dist_mono * (s as f32 / samples as f32));
-                    let v = world.get_voxel_world(p.x.floor() as i64, p.y.floor() as i64, p.z.floor() as i64);
-                    if v.is_opaque() {
+                    let frac = s as f32 / samples as f32;
+                    let p_top = candidate + dir_mono * (dist_mono * frac);
+                    let p_mid = candidate
+                        + ((mono_aim - Vec3::new(0.0, 10.0, 0.0)) - candidate) * frac;
+                    if world
+                        .get_voxel_world(p_top.x.floor() as i64, p_top.y.floor() as i64, p_top.z.floor() as i64)
+                        .is_opaque()
+                    {
+                        mono_occluded += 2;
+                    }
+                    if world
+                        .get_voxel_world(p_mid.x.floor() as i64, p_mid.y.floor() as i64, p_mid.z.floor() as i64)
+                        .is_opaque()
+                    {
                         mono_occluded += 1;
                     }
                 }
 
-                // 3. Contar abedules / otoño en la zona visible debajo de la cámara
-                let mut birch_visible = 0i32;
-                for dz in (-24..=24).step_by(6) {
-                    for dx in (-24..=24).step_by(6) {
-                        let b = world.generator.sample_biome(
-                            birch_center.x as i64 + dx,
-                            birch_center.z as i64 + dz,
-                        );
-                        if matches!(b, BiomeId::BirchWhisperForest | BiomeId::GoldenAutumnWoodland) {
-                            birch_visible += 1;
+                // 3. Medir qué biomas dominan realmente el primer y medio plano delante de ESTA cámara
+                let right_xz = Vec3::new(-dir.z, 0.0, dir.x).normalize_or_zero();
+                let fwd_xz = Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
+                let mut birch_fg_score = 0.0_f32;
+                let mut conifer_fg_penalty = 0.0_f32;
+                for &d in &[14.0_f32, 26.0, 40.0, 56.0] {
+                    for &s in &[-24.0_f32, -10.0, 0.0, 10.0, 24.0] {
+                        let sx = (candidate.x + fwd_xz.x * d + right_xz.x * s).round() as i64;
+                        let sz = (candidate.z + fwd_xz.z * d + right_xz.z * s).round() as i64;
+                        let weight = if d <= 28.0 { 2.4 } else { 1.0 };
+                        match world.generator.sample_biome(sx, sz) {
+                            BiomeId::BirchWhisperForest => birch_fg_score += 4.0 * weight,
+                            BiomeId::GoldenAutumnWoodland => birch_fg_score += 3.2 * weight,
+                            BiomeId::AncientRedwoodCanopy | BiomeId::MistyPineTaiga => {
+                                conifer_fg_penalty += 2.8 * weight;
+                            }
+                            _ => {}
                         }
                     }
                 }
 
-                // Preferir altura moderada (no demasiado cenital) con cero obstrucciones
-                let height_penalty = (candidate.y - (mono_top_y as f32 + 6.0)).abs() * 0.35;
-                let score = (birch_visible as f32) * 0.5
-                    - (near_blocked as f32) * 12.0
-                    - (mono_occluded as f32) * 16.0
+                // 4. Premiar elevación panorámica por encima del dosel de coníferas con Monolito libre
+                let ideal_y = (mono_top_y as f32 + 8.0).max(local_ground + 28.0);
+                let height_penalty = (candidate.y - ideal_y).abs() * 0.40;
+                let score = birch_fg_score
+                    - conifer_fg_penalty
+                    - (near_blocked as f32) * 14.0
+                    - (mono_occluded as f32) * 18.0
                     - height_penalty;
                 if score > best_score {
                     best_score = score;
@@ -521,8 +555,43 @@ fn frame_spawn_monolith_shot(world: &WorldSession) -> (Vec3, f32, f32) {
     (best_cam, yaw, pitch)
 }
 
+/// Cuenta voxels opacos/follaje invadiendo el cono frontal cercano de la cámara para evitar obstrucciones de lente.
+fn count_foreground_cone_hits(
+    world: &WorldSession,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: i32,
+) -> i32 {
+    let right = dir.cross(Vec3::Y).normalize_or_zero();
+    let up = right.cross(dir).normalize_or_zero();
+    let mut hits = 0i32;
+    for step in 1..=max_dist {
+        let t = step as f32;
+        let spread = t * 0.30;
+        for &(rx, ry) in &[
+            (0.0, 0.0),
+            (-1.0, 0.0),
+            (1.0, 0.0),
+            (-0.85, -0.75),
+            (0.85, -0.75),
+            (0.0, -0.75),
+            (0.0, 0.55),
+        ] {
+            let p = origin + dir * t + right * (rx * spread) + up * (ry * spread);
+            if world
+                .get_voxel_world(p.x.floor() as i64, p.y.floor() as i64, p.z.floor() as i64)
+                .is_opaque()
+            {
+                hits += 1;
+            }
+        }
+    }
+    hits
+}
+
 /// Busca el mejor punto focal dentro de los chunks cargados de un bioma (hongos, corales, magma, cerezos o cañón)
-/// y coloca la cámara en aire limpio encuadrándolo con ángulo cinematográfico.
+/// y coloca la cámara en aire limpio encuadrándolo con ángulo cinematográfico y cono frontal despejado.
+#[allow(clippy::too_many_arguments)]
 fn frame_biome_feature_shot(
     world: &WorldSession,
     center_x: i64,
@@ -530,9 +599,10 @@ fn frame_biome_feature_shot(
     preferred_voxels: &[VoxelId],
     look_offset_height: f32,
     standoff_dist: f32,
+    target_y_bias: f32,
     prefer_canyon_relief: bool,
 ) -> (Vec3, f32, f32) {
-    let target = if prefer_canyon_relief {
+    let base_target = if prefer_canyon_relief {
         find_highest_relief_target(world, center_x, center_z, BiomeId::StratifiedRedCanyon)
             .or_else(|| find_densest_voxel_cluster(world, center_x, center_z, preferred_voxels))
             .unwrap_or_else(|| fallback_surface_target(world, center_x, center_z))
@@ -542,23 +612,30 @@ fn frame_biome_feature_shot(
     } else {
         fallback_surface_target(world, center_x, center_z)
     };
+    let aim_target = base_target + Vec3::new(0.0, target_y_bias, 0.0);
 
-    // Probar 8 ángulos alrededor del punto focal y elegir el que tenga mejor línea de visión libre
+    // Probar 12 ángulos alrededor del punto focal exigiendo cono frontal libre (>= 8 bloques)
     let mut best_cam = nudge_into_clear_air(
         world,
-        target + Vec3::new(-standoff_dist * 0.72, look_offset_height, standoff_dist * 0.72),
+        base_target + Vec3::new(-standoff_dist * 0.72, look_offset_height, standoff_dist * 0.72),
     );
     let mut best_score = f32::NEG_INFINITY;
 
-    for i in 0..8 {
-        let ang = (i as f32) * std::f32::consts::FRAC_PI_4 + 0.35;
-        let offset = Vec3::new(ang.cos() * standoff_dist, look_offset_height, ang.sin() * standoff_dist);
-        let candidate = nudge_into_clear_air(world, target + offset);
-        let dir = (target - candidate).normalize_or_zero();
-        let dist = (target - candidate).length();
-        // Contar pasos despejados a lo largo de la línea de visión hacia el punto focal
+    for i in 0..12 {
+        let ang = (i as f32) * (std::f32::consts::TAU / 12.0) + 0.25;
+        let offset = Vec3::new(
+            ang.cos() * standoff_dist,
+            look_offset_height,
+            ang.sin() * standoff_dist,
+        );
+        let candidate = nudge_into_clear_air(world, base_target + offset);
+        let dir = (aim_target - candidate).normalize_or_zero();
+        let dist = (base_target - candidate).length();
+
+        let near_hits = count_foreground_cone_hits(world, candidate, dir, 8);
+
         let mut clear_ratio = 0.0f32;
-        let samples = 12;
+        let samples = 14;
         for s in 1..samples {
             let p = candidate + dir * (dist * (s as f32 / samples as f32));
             let v = world.get_voxel_world(p.x.floor() as i64, p.y.floor() as i64, p.z.floor() as i64);
@@ -566,14 +643,16 @@ fn frame_biome_feature_shot(
                 clear_ratio += 1.0;
             }
         }
-        let score = clear_ratio - (candidate.y - (target.y + look_offset_height)).abs() * 0.2;
+        let score = clear_ratio * 1.5
+            - (near_hits as f32) * 4.5
+            - (candidate.y - (base_target.y + look_offset_height)).abs() * 0.25;
         if score > best_score {
             best_score = score;
             best_cam = candidate;
         }
     }
 
-    let (yaw, pitch) = look_angles(best_cam, target);
+    let (yaw, pitch) = look_angles(best_cam, aim_target);
     (best_cam, yaw, pitch)
 }
 

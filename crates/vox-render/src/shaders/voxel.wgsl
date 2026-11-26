@@ -325,48 +325,92 @@ fn sample_rtgi_probes(world_pos: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
 
 fn eval_horizon_fog_hdr(dir: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let sun_elev = clamp(sun.y, -0.35, 1.0);
-    let day = smoothstep(-0.10, 0.28, sun_elev);
-    let golden = exp(-abs(sun_elev - 0.13) * 5.5);
+    let day = smoothstep(-0.10, 0.26, sun_elev);
+    let golden = exp(-abs(sun_elev - 0.15) * 5.2);
     let twilight = exp(-abs(sun_elev + 0.02) * 8.0);
 
-    let horizon_day = vec3<f32>(0.58, 0.78, 0.96);
-    let horizon_golden = vec3<f32>(1.08, 0.54, 0.26);
-    let horizon_twilight = vec3<f32>(0.45, 0.22, 0.34);
-    let horizon_night = vec3<f32>(0.024, 0.040, 0.085);
+    let horizon_day = vec3<f32>(0.36, 0.68, 0.98);
+    let horizon_golden_cool = vec3<f32>(0.36, 0.46, 0.72);
+    let horizon_twilight = vec3<f32>(0.38, 0.18, 0.34);
+    let horizon_night = vec3<f32>(0.020, 0.034, 0.076);
 
     var fog = mix(horizon_night, horizon_day, day);
-    fog = mix(fog, horizon_golden, golden * 0.78);
+    fog = mix(fog, horizon_golden_cool, golden * 0.70);
     fog = mix(fog, horizon_twilight, twilight * 0.45);
 
+    let dir_xz = normalize(vec2<f32>(dir.x, dir.z) + vec2<f32>(1e-5, 0.0));
+    let sun_xz = normalize(vec2<f32>(sun.x, sun.z) + vec2<f32>(1e-5, 0.0));
+    let sun_hemi = smoothstep(-0.25, 0.88, dot(dir_xz, sun_xz));
+    fog = mix(fog, vec3<f32>(1.42, 0.56, 0.16), golden * sun_hemi * 0.82);
+
     let sun_cos = max(dot(dir, sun), 0.0);
-    let sun_tint = mix(vec3<f32>(1.0, 0.95, 0.84), vec3<f32>(1.0, 0.58, 0.28), golden);
-    fog += sun_tint * pow(sun_cos, 8.0) * (0.24 + golden * 0.58) * day;
+    let sun_tint = mix(vec3<f32>(1.0, 0.95, 0.84), vec3<f32>(1.30, 0.58, 0.20), golden);
+    fog += sun_tint * pow(sun_cos, 6.0) * (0.20 + golden * 0.68) * day;
     return fog;
 }
 
-fn eval_emissive_hdr(tex_layer: u32, emissive_mask: f32, albedo: vec3<f32>, world_pos: vec3<f32>, flags: u32) -> vec3<f32> {
+fn hash21_vox(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(127.1, 311.7));
+    let d = dot(q, q + vec2<f32>(34.5));
+    return fract(d * (q.x + q.y));
+}
+
+fn world_noise_2d(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (vec2<f32>(3.0) - 2.0 * f);
+    return mix(
+        mix(hash21_vox(i), hash21_vox(i + vec2<f32>(1.0, 0.0)), u.x),
+        mix(hash21_vox(i + vec2<f32>(0.0, 1.0)), hash21_vox(i + vec2<f32>(1.0, 1.0)), u.x),
+        u.y
+    );
+}
+
+fn eval_emissive_hdr(
+    tex_layer: u32,
+    emissive_mask: f32,
+    albedo: vec3<f32>,
+    world_pos: vec3<f32>,
+    flags: u32,
+    shade_mod: f32,
+) -> vec3<f32> {
     let pulse = 0.92 + 0.08 * sin(frame.camera_pos.w * 2.2 + world_pos.x * 0.4 + world_pos.z * 0.35);
     switch tex_layer {
-        case 10u: { // GLOW_MUSHROOM_CYAN
-            return vec3<f32>(0.18, 2.35, 2.20) * emissive_mask * pulse;
+        case 10u: { // GLOW_MUSHROOM_CYAN — cuerpo escultórico sombreado + manchas bioluminiscentes vibrantes
+            let is_spot = smoothstep(0.68, 0.92, emissive_mask);
+            let form = mix(0.62 + 0.38 * shade_mod, 1.0, is_spot);
+            let tint = mix(vec3<f32>(0.05, 1.65, 1.98), vec3<f32>(0.36, 2.55, 2.65), is_spot);
+            return tint * emissive_mask * form * pulse;
         }
-        case 70u: { // LAVA_MAGMA
-            let lava_pulse = 0.88 + 0.12 * sin(frame.camera_pos.w * 3.0 + world_pos.x * 0.7 - world_pos.z * 0.5);
-            return vec3<f32>(3.40, 1.02, 0.20) * emissive_mask * lava_pulse;
+        case 70u: { // LAVA_MAGMA — placas oscuras de basalto fracturadas por ríos de magma rojo-naranja ígneo
+            let drift = vec2<f32>(frame.camera_pos.w * 0.08, -frame.camera_pos.w * 0.05);
+            let macro1 = world_noise_2d(world_pos.xz * 0.22 + drift);
+            let macro2 = world_noise_2d(world_pos.xz * 0.55 - drift * 1.4);
+            // Quebrado macro orgánico para romper toda repetición de textura en lagos de lava
+            let crust_plate = smoothstep(0.32, 0.68, macro1 * 0.65 + macro2 * 0.35);
+            let river_fissure = smoothstep(0.18, 0.03, abs(macro1 - 0.50));
+            let local_crack = smoothstep(0.28, 0.88, emissive_mask);
+            let molten = clamp(local_crack * (0.28 + 0.72 * (1.0 - crust_plate)) + river_fissure * 0.85, 0.0, 1.0);
+            let lava_pulse = 0.88 + 0.12 * sin(frame.camera_pos.w * 2.8 + macro1 * 9.0);
+            let magma_col = mix(vec3<f32>(2.40, 0.18, 0.015), vec3<f32>(4.10, 0.78, 0.07), molten * molten);
+            return magma_col * molten * lava_pulse;
         }
-        case 71u: { // GLOW_MUSHROOM_MAGENTA
-            return vec3<f32>(2.25, 0.28, 1.95) * emissive_mask * pulse;
+        case 71u: { // GLOW_MUSHROOM_MAGENTA — sombrero púrpura-fucsia texturizado + puntos luminosos
+            let is_spot = smoothstep(0.68, 0.92, emissive_mask);
+            let form = mix(0.62 + 0.38 * shade_mod, 1.0, is_spot);
+            let tint = mix(vec3<f32>(1.95, 0.14, 1.68), vec3<f32>(2.75, 0.52, 2.40), is_spot);
+            return tint * emissive_mask * form * pulse;
         }
         case 73u: { // AMETHYST_CRYSTAL
-            return vec3<f32>(1.45, 0.50, 2.40) * emissive_mask * pulse;
+            return vec3<f32>(1.45, 0.44, 2.45) * emissive_mask * pulse;
         }
         case 77u: { // LANTERN_WARM
             let flicker = 0.95 + 0.05 * sin(frame.camera_pos.w * 5.2 + world_pos.x * 1.9);
-            return vec3<f32>(2.90, 1.88, 0.72) * emissive_mask * flicker;
+            return vec3<f32>(3.05, 1.72, 0.56) * emissive_mask * flicker;
         }
         default: {
             if (flags & 2u) != 0u {
-                return albedo * 2.1 * max(emissive_mask, 0.65);
+                return albedo * 2.0 * max(emissive_mask, 0.60);
             }
             return vec3<f32>(0.0);
         }
@@ -412,8 +456,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let sun_elev = clamp(sun.y, -0.35, 1.0);
     let day = smoothstep(-0.08, 0.25, sun_elev);
-    let golden = exp(-abs(sun_elev - 0.13) * 5.2);
-    let sun_color = mix(vec3<f32>(1.28, 1.20, 1.08), vec3<f32>(1.65, 0.88, 0.46), golden) * day;
+    let golden = exp(-abs(sun_elev - 0.15) * 5.2);
+    // Sol directo potente para 2.5-3 stops de contraste cinematográfico sobre sombras ray-traced DDA
+    let sun_color = mix(vec3<f32>(2.65, 2.45, 2.15), vec3<f32>(3.55, 1.62, 0.60), golden) * day;
 
     // 2. Luz directa solar + sombras ray-traced DDA + sombras de nubes 16×16
     let ndl_geom = dot(geom_n, sun);
@@ -439,33 +484,40 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ndh = max(dot(n, h_vec), 0.0);
     let spec = pow(ndh, spec_pow) * spec_f0 * (1.0 - roughness * 0.78) * shadow * ndl;
 
-    // 3. Iluminación indirecta: World-Space Cached Light Probes RTGI + fallback atmosférico suave
-    let sky_hemi = mix(vec3<f32>(0.025, 0.042, 0.092), vec3<f32>(0.34, 0.48, 0.72), day);
-    let ground_bounce = mix(vec3<f32>(0.014, 0.020, 0.036), vec3<f32>(0.18, 0.16, 0.13), day);
-    let fallback_ambient = mix(ground_bounce, sky_hemi, geom_n.y * 0.5 + 0.5) * 0.78;
+    // 3. Iluminación indirecta: World-Space Cached Light Probes RTGI + ambiente frío balanceado
+    let sky_hemi = mix(vec3<f32>(0.018, 0.032, 0.075), vec3<f32>(0.22, 0.36, 0.64), day);
+    let ground_bounce = mix(vec3<f32>(0.010, 0.016, 0.030), vec3<f32>(0.11, 0.10, 0.09), day);
+    let fallback_ambient = mix(ground_bounce, sky_hemi, geom_n.y * 0.5 + 0.5) * 0.48;
 
     let rtgi = sample_rtgi_probes(in.world_pos, geom_n);
-    // En cuevas cubiertas, las probes devolverán irradiancia casi nula salvo donde haya emisivos -> cuevas auténticas!
-    let indirect = mix(fallback_ambient, rtgi.rgb * 0.92 + vec3<f32>(0.004, 0.006, 0.010), rtgi.a);
+    // En cuevas cubiertas, las probes devuelven irradiancia casi nula salvo donde haya emisivos -> cuevas auténticas!
+    let indirect = mix(fallback_ambient, rtgi.rgb * 0.70 + vec3<f32>(0.004, 0.006, 0.012), rtgi.a);
 
-    // Contraste direccional sutil para legibilidad arquitectónica de caras voxel
-    let dir_shade = 0.90 + 0.10 * abs(geom_n.y) + 0.04 * max(geom_n.x, 0.0);
+    // Contraste direccional para legibilidad arquitectónica de caras voxel
+    let dir_shade = 0.86 + 0.14 * abs(geom_n.y) + 0.05 * max(geom_n.x, 0.0);
     let combined_ao = in.ao * micro_ao;
 
-    let direct_diffuse = albedo * sun_color * ndl * shadow * 1.18;
-    let direct_spec = sun_color * spec * 1.5;
-    // Translucidez solar sutil en follaje retroiluminado (hojas de abedul/cerezo/otoño cobran vida al contraluz!)
+    let direct_diffuse = albedo * sun_color * ndl * shadow * 1.12;
+    let direct_spec = sun_color * spec * 1.15;
+    // Translucidez solar sutil en follaje retroiluminado (hojas de abedul/cerezo/otoño brillan al contraluz!)
     let is_foliage = (in.flags & 1u) != 0u;
     var foliage_sss = vec3<f32>(0.0);
     if is_foliage && day > 0.01 {
-        let back_lit = pow(max(dot(view_dir, sun), 0.0), 3.0) * 0.35 + max(-ndl_geom, 0.0) * 0.18;
-        foliage_sss = albedo * sun_color * back_lit * (0.35 + 0.65 * shadow) * 0.42;
+        let back_lit = pow(max(dot(view_dir, sun), 0.0), 3.0) * 0.28 + max(-ndl_geom, 0.0) * 0.14;
+        foliage_sss = albedo * sun_color * back_lit * (0.20 + 0.80 * shadow) * 0.32;
     }
 
     var lit = (direct_diffuse + albedo * indirect * dir_shade + foliage_sss) * combined_ao + direct_spec;
 
-    // 4. Emisivos HDR multicolor (alimentan el Bloom físico)
-    lit += eval_emissive_hdr(in.tex_layer, emissive_mask, albedo, in.world_pos, in.flags);
+    // 4. Emisivos HDR multicolor (alimentan el Bloom físico conservando volumen voxel)
+    lit += eval_emissive_hdr(
+        in.tex_layer,
+        emissive_mask,
+        albedo,
+        in.world_pos,
+        in.flags,
+        combined_ao * dir_shade,
+    );
 
     // 5. Perspectiva aérea direccional (neblina atmosférica HDR coherente con sky.wgsl)
     let fog_start = frame.fog_params.x;
