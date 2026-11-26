@@ -1,0 +1,16 @@
+# Configuración de Cargo para el proyecto Vox.
+# Mantiene todos los artefactos pesados fuera del repositorio (en C:\VoxRust\target),
+# incluso si se abre una terminal sin cargar manualmente las variables de entorno.
+
+[build]
+target-dir = "C:/VoxRust/target"
+
+[net]
+# Ahorra espacio y memoria al descargar el índice de crates.io
+git-fetch-with-cli = false
+retry = 3
+
+# Nota: Si instalas LLVM (lld-link) en el futuro para enlaces aún más rápidos en MSVC,
+# puedes descomentar las siguientes líneas:
+# [target.x86_64-pc-windows-msvc]
+# linker = "lld-link.exe"

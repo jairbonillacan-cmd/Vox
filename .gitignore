@@ -1,0 +1,20 @@
+# Artefactos de Rust (por seguridad, aunque target-dir vive en C:\VoxRust\target)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Datos locales del juego en modo portable (mundos de prueba, logs, capturas)
+/.vox-data/
+/logs/
+/screenshots/
+
+# Entorno aislado local (en caso de usar modo local en el futuro)
+/.rust-env/
+
+# Editores y OS
+.vscode/*.log
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp

@@ -1,0 +1,11 @@
+[package]
+name = "vox-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+serde.workspace = true
+vox-core.workspace = true
+vox-voxel.workspace = true

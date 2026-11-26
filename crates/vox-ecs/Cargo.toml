@@ -1,0 +1,9 @@
+[package]
+name = "vox-ecs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+hecs.workspace = true
