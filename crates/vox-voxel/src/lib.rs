@@ -6,6 +6,7 @@
 //! - Catálogo congelado de 70 materiales artísticos (71 IDs incluyendo `AIR`) y 83 capas de textura.
 //! - Binary Greedy Meshing multihilo con Smooth Ambient Occlusion por vértice.
 
+pub mod brickmap;
 pub mod mesher;
 
 use serde::{Deserialize, Serialize};

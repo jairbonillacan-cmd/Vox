@@ -5,4 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+glam.workspace = true
 serde.workspace = true
+vox-physics.workspace = true
+vox-voxel.workspace = true
+
+[dev-dependencies]
+vox-core.workspace = true

@@ -1,0 +1,978 @@
+//! Fluid voxel player controller: swept AABB axis-by-axis collision with high-speed
+//! substepping, 1-block auto-step, coyote time, jump buffering, water buoyancy,
+//! grappling hook pendulum + reel-in physics, and free-fly toggle.
+
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+use vox_core::WorldPos;
+
+use crate::Aabb;
+use crate::raycast::{VoxelHit, VoxelQuery, is_solid_voxel, raycast_voxels};
+
+/// Player bounding box width along X and Z (meters / voxels).
+pub const PLAYER_WIDTH: f32 = 0.62;
+/// Half-width of the player bounding box (`0.31`).
+pub const PLAYER_HALF_WIDTH: f32 = PLAYER_WIDTH * 0.5;
+/// Player bounding box total height (`1.78`).
+pub const PLAYER_HEIGHT: f32 = 1.78;
+/// Eye offset above feet position (`1.60`).
+pub const PLAYER_EYE_HEIGHT: f32 = 1.60;
+
+/// Gravity acceleration in Walk mode (`m/s²`).
+pub const GRAVITY: f32 = -26.0;
+/// Terminal falling speed (`m/s`).
+pub const MAX_FALL_SPEED: f32 = -56.0;
+/// Instant vertical jump launch velocity (`m/s`).
+pub const JUMP_VELOCITY: f32 = 9.4;
+/// Grace period after leaving a ledge where jumping is still allowed (`s`).
+pub const COYOTE_TIME_SECS: f32 = 0.12;
+/// Input buffer window before landing where a queued jump triggers immediately (`s`).
+pub const JUMP_BUFFER_SECS: f32 = 0.12;
+/// Maximum step height for automatic 1-voxel ledge climbing (`m`).
+pub const MAX_STEP_HEIGHT: f32 = 1.05;
+/// Speed threshold above which physics subdivides the frame into substeps (`m/s`).
+pub const SUBSTEP_SPEED_THRESHOLD: f32 = 12.0;
+/// Maximum distance per physics substep when substepping (`m`).
+const MAX_SUBSTEP_DISPLACEMENT: f32 = 0.18;
+
+/// Default maximum reach of the grappling hook (`m` / voxels).
+pub const GRAPPLE_MAX_RANGE: f32 = 48.0;
+/// Maximum grappling swing/reel velocity (`m/s`).
+const GRAPPLE_MAX_SPEED: f32 = 42.0;
+
+const WALK_SPEED: f32 = 6.5;
+const SPRINT_SPEED: f32 = 10.2;
+const CROUCH_SPEED: f32 = 3.2;
+const SWIM_SPEED: f32 = 5.0;
+const SWIM_SPRINT_SPEED: f32 = 6.8;
+const FLY_SPEED: f32 = 24.0;
+const FLY_SPRINT_SPEED: f32 = 68.0;
+
+const GROUND_ACCEL: f32 = 58.0;
+const GROUND_FRICTION: f32 = 14.0;
+const AIR_ACCEL: f32 = 22.0;
+const AIR_DRAG: f32 = 0.35;
+
+/// Skin/epsilon inset used during voxel overlap tests to avoid floating-point boundary snagging.
+const COLLISION_EPS: f32 = 1e-4;
+const PITCH_LIMIT: f32 = 1.54;
+
+/// Active locomotion mode of `PlayerController`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MovementMode {
+    #[default]
+    Walk,
+    Fly,
+}
+
+/// Per-frame movement input consumed by `PlayerController::update`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlayerInput {
+    pub forward: bool,
+    pub backward: bool,
+    pub left: bool,
+    pub right: bool,
+    /// Space held: jump in Walk, swim upward in water, ascend in Fly.
+    pub jump: bool,
+    /// Optional explicit rising-edge jump trigger (auto-detected from `jump` if false).
+    pub jump_pressed: bool,
+    /// Shift held: sneak in Walk, dive in water, descend in Fly.
+    pub crouch: bool,
+    /// Ctrl held: sprint in Walk/water or turbo speed in Fly.
+    pub sprint: bool,
+    /// Reel-in input while grappling (e.g. holding grapple key or reeling closer).
+    pub grapple_reel: bool,
+}
+
+/// Grappling hook state exposed for both physics simulation and 3D rope rendering.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct GrappleState {
+    pub active: bool,
+    /// Exact world-space anchor point on the hit voxel face.
+    pub anchor: Vec3,
+    /// Integer voxel coordinate the hook is anchored into.
+    pub anchor_voxel: WorldPos,
+    /// Current taut rope length constraint (decreases smoothly during reel-in).
+    pub rope_length: f32,
+    /// Current world-space hand origin of the rope (updated every physics tick for rendering).
+    pub hand_pos: Vec3,
+}
+
+impl GrappleState {
+    /// Returns `(hand_world_pos, anchor_world_pos)` while active for 3D rope rendering.
+    #[inline]
+    pub fn rope_endpoints(&self) -> Option<(Vec3, Vec3)> {
+        self.active.then_some((self.hand_pos, self.anchor))
+    }
+}
+
+/// Constructs the player's world-space AABB from bottom-center feet coordinates.
+#[inline]
+pub fn player_aabb(feet_pos: Vec3) -> Aabb {
+    Aabb::new(
+        Vec3::new(
+            feet_pos.x - PLAYER_HALF_WIDTH,
+            feet_pos.y,
+            feet_pos.z - PLAYER_HALF_WIDTH,
+        ),
+        Vec3::new(
+            feet_pos.x + PLAYER_HALF_WIDTH,
+            feet_pos.y + PLAYER_HEIGHT,
+            feet_pos.z + PLAYER_HALF_WIDTH,
+        ),
+    )
+}
+
+/// Returns `true` if placing a solid voxel at `target_pos` does NOT overlap the player's AABB.
+#[inline]
+pub fn can_place_block(player_feet_pos: Vec3, target_pos: WorldPos) -> bool {
+    let player_box = player_aabb(player_feet_pos);
+    let block_box = Aabb::block(target_pos);
+    !player_box.intersects(&block_box)
+}
+
+/// Full gameplay physics controller with swept AABB collision, auto-step, water buoyancy,
+/// grappling hook momentum, and walk/fly mode toggling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerController {
+    /// Bottom-center feet position in world space.
+    pub position: Vec3,
+    /// Velocity in meters per second.
+    pub velocity: Vec3,
+    /// Horizontal look angle in radians (matches `DualCamera`: `yaw = 0` looks along `+X`).
+    pub yaw: f32,
+    /// Vertical look angle in radians (clamped to `±1.54`).
+    pub pitch: f32,
+    pub mode: MovementMode,
+    pub on_ground: bool,
+    pub in_water: bool,
+    pub head_submerged: bool,
+    pub coyote_timer: f32,
+    pub jump_buffer_timer: f32,
+    pub grapple: GrappleState,
+    /// Real current speed (`velocity.length()`) in meters per second.
+    pub speed_mps: f32,
+    #[serde(skip)]
+    prev_jump_held: bool,
+}
+
+impl PlayerController {
+    pub fn new(feet_pos: Vec3) -> Self {
+        let mut ctrl = Self {
+            position: feet_pos,
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            mode: MovementMode::Walk,
+            on_ground: false,
+            in_water: false,
+            head_submerged: false,
+            coyote_timer: 0.0,
+            jump_buffer_timer: 0.0,
+            grapple: GrappleState::default(),
+            speed_mps: 0.0,
+            prev_jump_held: false,
+        };
+        ctrl.grapple.hand_pos = ctrl.hand_position();
+        ctrl
+    }
+
+    pub fn with_mode(mut self, mode: MovementMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    pub fn with_look(mut self, yaw: f32, pitch: f32) -> Self {
+        self.yaw = yaw;
+        self.pitch = pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        self.grapple.hand_pos = self.hand_position();
+        self
+    }
+
+    /// World-space eye/camera position (`feet + (0, 1.60, 0)`).
+    #[inline]
+    pub fn eye_position(&self) -> Vec3 {
+        self.position + Vec3::new(0.0, PLAYER_EYE_HEIGHT, 0.0)
+    }
+
+    /// World-space hand position used as the 3D grappling rope attachment origin.
+    #[inline]
+    pub fn hand_position(&self) -> Vec3 {
+        let eye = self.eye_position();
+        let fwd = self.forward();
+        let right = self.flat_right();
+        eye + right * 0.34 - Vec3::Y * 0.26 + fwd * 0.40
+    }
+
+    /// Unit 3D look direction matching `vox_render::camera::DualCamera::forward_fps`.
+    #[inline]
+    pub fn forward(&self) -> Vec3 {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        Vec3::new(cy * cp, sp, sy * cp).normalize()
+    }
+
+    /// Horizontal unit forward vector projected onto XZ.
+    #[inline]
+    pub fn flat_forward(&self) -> Vec3 {
+        let (sy, cy) = self.yaw.sin_cos();
+        Vec3::new(cy, 0.0, sy)
+    }
+
+    /// Horizontal unit right vector (`flat_forward × +Y`).
+    #[inline]
+    pub fn flat_right(&self) -> Vec3 {
+        let (sy, cy) = self.yaw.sin_cos();
+        Vec3::new(-sy, 0.0, cy)
+    }
+
+    /// Current player collision AABB.
+    #[inline]
+    pub fn aabb(&self) -> Aabb {
+        player_aabb(self.position)
+    }
+
+    /// Returns `true` if a solid block at `target_pos` will not intersect the player's body.
+    #[inline]
+    pub fn can_place_block(&self, target_pos: WorldPos) -> bool {
+        can_place_block(self.position, target_pos)
+    }
+
+    /// Applies mouse look delta with sensitivity and optional Y inversion.
+    pub fn add_look_delta(&mut self, dx: f32, dy: f32, sensitivity: f32, invert_y: bool) {
+        let scale = 0.0024 * sensitivity.max(0.05);
+        self.yaw += dx * scale;
+        let y_sign = if invert_y { 1.0 } else { -1.0 };
+        self.pitch = (self.pitch + dy * scale * y_sign).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        self.grapple.hand_pos = self.hand_position();
+    }
+
+    /// Toggles between `MovementMode::Walk` and `MovementMode::Fly`.
+    pub fn toggle_mode(&mut self) -> MovementMode {
+        let next = match self.mode {
+            MovementMode::Walk => MovementMode::Fly,
+            MovementMode::Fly => MovementMode::Walk,
+        };
+        self.set_mode(next);
+        next
+    }
+
+    /// Sets locomotion mode directly (clears active grapple when entering Fly).
+    pub fn set_mode(&mut self, mode: MovementMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        if mode == MovementMode::Fly {
+            self.grapple.active = false;
+            self.on_ground = false;
+            self.coyote_timer = 0.0;
+            self.jump_buffer_timer = 0.0;
+        }
+    }
+
+    /// Instantly teleports the player, clearing momentum and active grapple state.
+    pub fn teleport(&mut self, feet_pos: Vec3) {
+        self.position = feet_pos;
+        self.velocity = Vec3::ZERO;
+        self.speed_mps = 0.0;
+        self.on_ground = false;
+        self.coyote_timer = 0.0;
+        self.jump_buffer_timer = 0.0;
+        self.grapple.active = false;
+        self.grapple.hand_pos = self.hand_position();
+    }
+
+    /// Fires the grappling hook from an explicit `(eye, look_dir)` ray up to `max_range`.
+    /// Anchors via exact DDA raycast; returns `Some(hit)` on latch.
+    pub fn fire_grapple(
+        &mut self,
+        eye: Vec3,
+        look_dir: Vec3,
+        max_range: f32,
+        world: &impl VoxelQuery,
+    ) -> Option<VoxelHit> {
+        let hit = raycast_voxels(eye, look_dir, max_range, world)?;
+        let unit_dir = look_dir.normalize_or_zero();
+        let normal = Vec3::new(
+            f32::from(hit.face_normal[0]),
+            f32::from(hit.face_normal[1]),
+            f32::from(hit.face_normal[2]),
+        );
+        let anchor = eye + unit_dir * hit.distance + normal * 0.02;
+        let attach_origin = self.grapple_attach_point();
+        let rope_length = (anchor - attach_origin).length().max(1.5);
+
+        self.mode = MovementMode::Walk;
+        self.grapple = GrappleState {
+            active: true,
+            anchor,
+            anchor_voxel: hit.voxel_pos,
+            rope_length,
+            hand_pos: self.hand_position(),
+        };
+
+        // Initial tug off the ground when latching above the player for immediate responsiveness.
+        let to_anchor = (anchor - attach_origin).normalize_or_zero();
+        if self.on_ground && to_anchor.y > 0.15 {
+            self.velocity.y = self.velocity.y.max(3.2);
+            self.on_ground = false;
+        }
+        Some(hit)
+    }
+
+    /// Convenience wrapper firing the grapple along the player's current eye & look direction
+    /// using `GRAPPLE_MAX_RANGE` (`48.0`).
+    pub fn fire_grapple_from_view(&mut self, world: &impl VoxelQuery) -> Option<VoxelHit> {
+        self.fire_grapple(
+            self.eye_position(),
+            self.forward(),
+            GRAPPLE_MAX_RANGE,
+            world,
+        )
+    }
+
+    /// Releases an active grapple and applies a smooth momentum boost for expressive swings.
+    pub fn release_grapple(&mut self) {
+        if !self.grapple.active {
+            return;
+        }
+        self.grapple.active = false;
+        let speed = self.velocity.length();
+        if speed > 3.0 {
+            let boosted = (self.velocity * 1.14).clamp_length_max(GRAPPLE_MAX_SPEED);
+            self.velocity = boosted;
+            // Subtle upward arc lift on release when moving fast horizontally or upward.
+            if self.velocity.y > -4.0 {
+                self.velocity.y = (self.velocity.y + 2.4).min(16.0);
+            }
+        }
+        self.speed_mps = self.velocity.length();
+    }
+
+    /// Toggles the grappling hook: releases if active, otherwise fires along current view.
+    pub fn toggle_grapple(&mut self, world: &impl VoxelQuery) -> bool {
+        if self.grapple.active {
+            self.release_grapple();
+            false
+        } else {
+            self.fire_grapple_from_view(world).is_some()
+        }
+    }
+
+    /// Returns `(hand_pos, anchor_pos)` when the grappling hook is attached.
+    #[inline]
+    pub fn grapple_rope_endpoints(&self) -> Option<(Vec3, Vec3)> {
+        self.grapple.rope_endpoints()
+    }
+
+    /// Advances player physics by `dt` seconds against `world`.
+    pub fn update(&mut self, input: &PlayerInput, dt: f32, world: &impl VoxelQuery) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let dt = dt.clamp(0.0001, 0.1);
+
+        let jump_triggered = input.jump_pressed || (input.jump && !self.prev_jump_held);
+        self.prev_jump_held = input.jump;
+
+        match self.mode {
+            MovementMode::Fly => {
+                self.update_fly(input, dt);
+            }
+            MovementMode::Walk => {
+                if jump_triggered {
+                    if self.grapple.active {
+                        // Jumping while grappling detaches with a crisp launch boost.
+                        self.release_grapple();
+                        self.velocity.y = self.velocity.y.max(JUMP_VELOCITY * 0.92);
+                        self.on_ground = false;
+                        self.coyote_timer = 0.0;
+                        self.jump_buffer_timer = 0.0;
+                    } else {
+                        self.jump_buffer_timer = JUMP_BUFFER_SECS;
+                    }
+                }
+                self.update_walk_substepped(input, dt, world);
+            }
+        }
+
+        self.speed_mps = self.velocity.length();
+        self.grapple.hand_pos = self.hand_position();
+    }
+
+    #[inline]
+    fn grapple_attach_point(&self) -> Vec3 {
+        self.position + Vec3::new(0.0, PLAYER_HEIGHT * 0.72, 0.0)
+    }
+
+    fn update_fly(&mut self, input: &PlayerInput, dt: f32) {
+        let fwd = self.forward();
+        let right = self.flat_right();
+        let mut wish = Vec3::ZERO;
+        if input.forward {
+            wish += fwd;
+        }
+        if input.backward {
+            wish -= fwd;
+        }
+        if input.right {
+            wish += right;
+        }
+        if input.left {
+            wish -= right;
+        }
+        if input.jump {
+            wish += Vec3::Y;
+        }
+        if input.crouch {
+            wish -= Vec3::Y;
+        }
+
+        let speed = if input.sprint {
+            FLY_SPRINT_SPEED
+        } else {
+            FLY_SPEED
+        };
+        let target_vel = wish.normalize_or_zero() * speed;
+        let blend = (1.0 - (-12.0 * dt).exp()).clamp(0.0, 1.0);
+        self.velocity = self.velocity.lerp(target_vel, blend);
+        self.position += self.velocity * dt;
+        self.on_ground = false;
+        self.in_water = false;
+        self.head_submerged = false;
+    }
+
+    fn update_walk_substepped(&mut self, input: &PlayerInput, dt: f32, world: &impl VoxelQuery) {
+        // Estimate peak speed including gravity/grapple impulse to guarantee zero tunneling.
+        let estimated_speed = self
+            .velocity
+            .length()
+            .max(if self.grapple.active {
+                GRAPPLE_MAX_SPEED * 0.5
+            } else {
+                0.0
+            })
+            + (GRAVITY.abs() * dt);
+
+        let substeps = if estimated_speed > SUBSTEP_SPEED_THRESHOLD {
+            ((estimated_speed * dt / MAX_SUBSTEP_DISPLACEMENT).ceil() as u32).clamp(2, 32)
+        } else {
+            ((estimated_speed * dt / 0.30).ceil() as u32).clamp(1, 16)
+        };
+
+        let sub_dt = dt / (substeps as f32);
+        for _ in 0..substeps {
+            self.step_walk(input, sub_dt, world);
+        }
+    }
+
+    fn step_walk(&mut self, input: &PlayerInput, dt: f32, world: &impl VoxelQuery) {
+        // 1. Sample water submersion across player height.
+        let submersion = sample_water_submersion(self.position, world);
+        self.in_water = submersion > 0.0;
+        let eye = self.eye_position();
+        self.head_submerged = world.is_water(
+            eye.x.floor() as i64,
+            eye.y.floor() as i64,
+            eye.z.floor() as i64,
+        );
+
+        // 2. Update coyote time and jump buffer timers.
+        if self.on_ground {
+            self.coyote_timer = COYOTE_TIME_SECS;
+        } else {
+            self.coyote_timer = (self.coyote_timer - dt).max(0.0);
+        }
+
+        // 3. Compute desired horizontal input direction.
+        let fwd = self.flat_forward();
+        let right = self.flat_right();
+        let mut wish_dir = Vec3::ZERO;
+        if input.forward {
+            wish_dir += fwd;
+        }
+        if input.backward {
+            wish_dir -= fwd;
+        }
+        if input.right {
+            wish_dir += right;
+        }
+        if input.left {
+            wish_dir -= right;
+        }
+        wish_dir.y = 0.0;
+        let has_wish = wish_dir.length_squared() > 1e-6;
+        if has_wish {
+            wish_dir = wish_dir.normalize();
+        }
+
+        // 4. Horizontal & vertical acceleration depending on water / ground / air.
+        if self.in_water {
+            self.apply_water_forces(input, wish_dir, has_wish, submersion, dt);
+        } else {
+            self.apply_ground_air_forces(input, wish_dir, has_wish, dt);
+        }
+
+        // 5. Execute buffered jump if within coyote window.
+        if self.jump_buffer_timer > 0.0 && self.coyote_timer > 0.0 && !self.in_water {
+            self.velocity.y = JUMP_VELOCITY;
+            self.on_ground = false;
+            self.coyote_timer = 0.0;
+            self.jump_buffer_timer = 0.0;
+        }
+        self.jump_buffer_timer = (self.jump_buffer_timer - dt).max(0.0);
+
+        // 6. Apply grappling hook pendulum constraint and smooth reel-in tension.
+        if self.grapple.active {
+            self.apply_grapple_forces(input, dt, world);
+        }
+
+        // 7. Swept AABB axis-by-axis collision resolution with automatic 1-block step-up.
+        let was_on_ground = self.on_ground;
+        let dx = self.velocity.x * dt;
+        let dz = self.velocity.z * dt;
+        let dy = self.velocity.y * dt;
+
+        // Resolve horizontal movement, attempting 1-block auto-step if obstructed while grounded.
+        let start_pos = self.position;
+        let (normal_pos, hit_x, hit_z) = resolve_horizontal(start_pos, dx, dz, world);
+
+        let mut stepped_up = false;
+        let horiz_blocked = (hit_x && dx.abs() > 1e-6) || (hit_z && dz.abs() > 1e-6);
+        if horiz_blocked
+            && (was_on_ground || self.in_water)
+            && !self.grapple.active
+            && let Some(step_pos) =
+                try_step_up(start_pos, normal_pos, dx, dz, MAX_STEP_HEIGHT, world)
+        {
+            self.position = step_pos;
+            self.on_ground = true;
+            if self.velocity.y < 0.0 {
+                self.velocity.y = 0.0;
+            }
+            stepped_up = true;
+        }
+
+        if !stepped_up {
+            self.position = normal_pos;
+            if hit_x {
+                self.velocity.x = 0.0;
+            }
+            if hit_z {
+                self.velocity.z = 0.0;
+            }
+        }
+
+        // Resolve vertical movement (skip redundant downward settle on the substep we stepped up).
+        if !stepped_up || dy > 0.0 {
+            let (new_y, hit_y) = resolve_y(self.position, dy, world);
+            self.position.y = new_y;
+            if hit_y {
+                if dy < 0.0 {
+                    self.on_ground = true;
+                }
+                self.velocity.y = 0.0;
+            } else if dy > 0.0 {
+                self.on_ground = false;
+            } else {
+                self.on_ground = has_ground_support(self.position, world);
+            }
+        }
+
+        // Re-enforce tight rope constraint after collision resolution so rope never over-stretches.
+        if self.grapple.active {
+            let attach = self.grapple_attach_point();
+            let to_anchor = self.grapple.anchor - attach;
+            let dist = to_anchor.length();
+            if dist > self.grapple.rope_length && dist > 1e-4 {
+                let dir_to_anchor = to_anchor / dist;
+                let radial_vel = self.velocity.dot(dir_to_anchor);
+                if radial_vel < 0.0 {
+                    self.velocity -= dir_to_anchor * radial_vel;
+                }
+            }
+        }
+    }
+
+    fn apply_ground_air_forces(
+        &mut self,
+        input: &PlayerInput,
+        wish_dir: Vec3,
+        has_wish: bool,
+        dt: f32,
+    ) {
+        let max_speed = if input.crouch {
+            CROUCH_SPEED
+        } else if input.sprint {
+            SPRINT_SPEED
+        } else {
+            WALK_SPEED
+        };
+
+        let mut horiz = Vec3::new(self.velocity.x, 0.0, self.velocity.z);
+        if self.on_ground && !self.grapple.active {
+            if has_wish {
+                let target = wish_dir * max_speed;
+                let delta = target - horiz;
+                let max_delta = GROUND_ACCEL * dt;
+                if delta.length_squared() <= max_delta * max_delta {
+                    horiz = target;
+                } else {
+                    horiz += delta.normalize() * max_delta;
+                }
+            } else {
+                let damp = (-GROUND_FRICTION * dt).exp();
+                horiz *= damp;
+                if horiz.length_squared() < 1e-4 {
+                    horiz = Vec3::ZERO;
+                }
+            }
+        } else {
+            // Quake/Source-style momentum-preserving air control so grapple swings stay fast.
+            if has_wish {
+                let current_proj = horiz.dot(wish_dir);
+                let add_speed = (max_speed - current_proj).max(0.0);
+                let accel = (AIR_ACCEL * dt).min(add_speed);
+                horiz += wish_dir * accel;
+            }
+            let drag = (-AIR_DRAG * dt).exp();
+            horiz *= drag;
+        }
+
+        self.velocity.x = horiz.x;
+        self.velocity.z = horiz.z;
+        self.velocity.y = (self.velocity.y + GRAVITY * dt).max(MAX_FALL_SPEED);
+    }
+
+    fn apply_water_forces(
+        &mut self,
+        input: &PlayerInput,
+        wish_dir: Vec3,
+        has_wish: bool,
+        submersion: f32,
+        dt: f32,
+    ) {
+        let max_swim = if input.sprint {
+            SWIM_SPRINT_SPEED
+        } else {
+            SWIM_SPEED
+        };
+
+        let mut horiz = Vec3::new(self.velocity.x, 0.0, self.velocity.z);
+        if has_wish {
+            let target = wish_dir * max_swim;
+            let blend = (1.0 - (-8.0 * dt).exp()).clamp(0.0, 1.0);
+            horiz = horiz.lerp(target, blend);
+        } else {
+            horiz *= (-5.5 * dt).exp();
+        }
+        self.velocity.x = horiz.x;
+        self.velocity.z = horiz.z;
+
+        // Buoyancy balances reduced gravity around waist/chest submersion (~0.40)
+        // and briskly floats a submerged player back to the surface with eyes clear of water.
+        let water_gravity = GRAVITY * 0.24; // -6.24 m/s²
+        let buoyancy = submersion * 15.8; // up to +15.8 m/s² when fully submerged
+        let swim_vert = if input.jump {
+            16.0
+        } else if input.crouch {
+            -16.5
+        } else {
+            0.0
+        };
+
+        self.velocity.y += (water_gravity + buoyancy + swim_vert) * dt;
+        self.velocity.y *= (-3.4 * dt).exp();
+        self.velocity.y = self.velocity.y.clamp(-8.5, 7.5);
+    }
+
+    fn apply_grapple_forces(&mut self, input: &PlayerInput, dt: f32, world: &impl VoxelQuery) {
+        // Release automatically if the anchored voxel was destroyed.
+        let anchor_voxel = world.get_voxel_pos(self.grapple.anchor_voxel);
+        if !is_solid_voxel(anchor_voxel) {
+            self.release_grapple();
+            return;
+        }
+
+        let attach = self.grapple_attach_point();
+        let to_anchor = self.grapple.anchor - attach;
+        let dist = to_anchor.length();
+        if dist < 0.05 {
+            return;
+        }
+        let dir_to_anchor = to_anchor / dist;
+
+        // Smooth reel-in shortens target rope length and applies steady tension toward the anchor.
+        let reel_rate = if input.grapple_reel { 16.0 } else { 5.5 };
+        let pull_accel = if input.grapple_reel { 36.0 } else { 22.0 };
+
+        let min_rope = 1.8;
+        self.grapple.rope_length = (self.grapple.rope_length - reel_rate * dt)
+            .min(dist)
+            .max(min_rope);
+
+        // Apply smooth reel-in tension along the rope.
+        if dist > min_rope {
+            self.velocity += dir_to_anchor * (pull_accel * dt);
+        }
+
+        // Pendulum constraint: prevent moving outward past the taut rope length while
+        // conserving 100% of tangential swinging momentum.
+        if dist >= self.grapple.rope_length {
+            let radial_vel = self.velocity.dot(dir_to_anchor);
+            if radial_vel < 0.0 {
+                self.velocity -= dir_to_anchor * radial_vel;
+            }
+            let stretch = (dist - self.grapple.rope_length).min(6.0);
+            self.velocity += dir_to_anchor * (stretch * 18.0 * dt);
+        }
+
+        self.velocity = self.velocity.clamp_length_max(GRAPPLE_MAX_SPEED);
+    }
+}
+
+/// Samples what fraction `[0.0..=1.0]` of the player's vertical span is immersed in water.
+fn sample_water_submersion(feet_pos: Vec3, world: &impl VoxelQuery) -> f32 {
+    const SAMPLE_HEIGHTS: [f32; 8] = [0.10, 0.30, 0.50, 0.70, 0.90, 1.10, 1.30, 1.50];
+    let wx = feet_pos.x.floor() as i64;
+    let wz = feet_pos.z.floor() as i64;
+    let mut hits = 0u32;
+    for h in SAMPLE_HEIGHTS {
+        let wy = (feet_pos.y + h).floor() as i64;
+        if world.is_water(wx, wy, wz) {
+            hits += 1;
+        }
+    }
+    hits as f32 / SAMPLE_HEIGHTS.len() as f32
+}
+
+/// Returns `true` if any solid voxel intersects the given AABB (inset by `COLLISION_EPS`).
+fn aabb_overlaps_solid(aabb: &Aabb, world: &impl VoxelQuery) -> bool {
+    let min_x = (aabb.min.x + COLLISION_EPS).floor() as i64;
+    let max_x = (aabb.max.x - COLLISION_EPS).floor() as i64;
+    let min_y = (aabb.min.y + COLLISION_EPS).floor() as i64;
+    let max_y = (aabb.max.y - COLLISION_EPS).floor() as i64;
+    let min_z = (aabb.min.z + COLLISION_EPS).floor() as i64;
+    let max_z = (aabb.max.z - COLLISION_EPS).floor() as i64;
+
+    for vy in min_y..=max_y {
+        for vz in min_z..=max_z {
+            for vx in min_x..=max_x {
+                if world.is_solid(vx, vy, vz) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a solid voxel directly supports the player's feet within `0.025` blocks.
+fn has_ground_support(feet_pos: Vec3, world: &impl VoxelQuery) -> bool {
+    let floor_vy = (feet_pos.y - 0.02).floor() as i64;
+    let dist_to_top = feet_pos.y - (floor_vy + 1) as f32;
+    if !(-0.01..=0.025).contains(&dist_to_top) {
+        return false;
+    }
+
+    let aabb = player_aabb(feet_pos);
+    let min_x = (aabb.min.x + COLLISION_EPS).floor() as i64;
+    let max_x = (aabb.max.x - COLLISION_EPS).floor() as i64;
+    let min_z = (aabb.min.z + COLLISION_EPS).floor() as i64;
+    let max_z = (aabb.max.z - COLLISION_EPS).floor() as i64;
+
+    for vz in min_z..=max_z {
+        for vx in min_x..=max_x {
+            if world.is_solid(vx, floor_vy, vz) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Sweeps horizontal motion along X then Z, returning `(new_pos, hit_x, hit_z)`.
+fn resolve_horizontal(pos: Vec3, dx: f32, dz: f32, world: &impl VoxelQuery) -> (Vec3, bool, bool) {
+    let (nx, hit_x) = resolve_x(pos, dx, world);
+    let after_x = Vec3::new(nx, pos.y, pos.z);
+    let (nz, hit_z) = resolve_z(after_x, dz, world);
+    (Vec3::new(nx, pos.y, nz), hit_x, hit_z)
+}
+
+/// Swept single-axis X collision resolver (checks every voxel slice crossed along the travel path).
+fn resolve_x(pos: Vec3, dx: f32, world: &impl VoxelQuery) -> (f32, bool) {
+    if dx.abs() < 1e-8 {
+        return (pos.x, false);
+    }
+    let aabb = player_aabb(pos);
+    let min_y = (aabb.min.y + COLLISION_EPS).floor() as i64;
+    let max_y = (aabb.max.y - COLLISION_EPS).floor() as i64;
+    let min_z = (aabb.min.z + COLLISION_EPS).floor() as i64;
+    let max_z = (aabb.max.z - COLLISION_EPS).floor() as i64;
+
+    if dx > 0.0 {
+        let first_vx = (aabb.max.x - COLLISION_EPS).floor() as i64 + 1;
+        let last_vx = (aabb.max.x + dx - COLLISION_EPS).floor() as i64;
+        for vx in first_vx..=last_vx {
+            for vy in min_y..=max_y {
+                for vz in min_z..=max_z {
+                    if world.is_solid(vx, vy, vz) {
+                        let clamped = (vx as f32 - PLAYER_HALF_WIDTH - COLLISION_EPS).max(pos.x);
+                        return (clamped, true);
+                    }
+                }
+            }
+        }
+    } else {
+        let first_vx = (aabb.min.x + COLLISION_EPS).floor() as i64 - 1;
+        let last_vx = (aabb.min.x + dx + COLLISION_EPS).floor() as i64;
+        for vx in (last_vx..=first_vx).rev() {
+            for vy in min_y..=max_y {
+                for vz in min_z..=max_z {
+                    if world.is_solid(vx, vy, vz) {
+                        let clamped =
+                            ((vx + 1) as f32 + PLAYER_HALF_WIDTH + COLLISION_EPS).min(pos.x);
+                        return (clamped, true);
+                    }
+                }
+            }
+        }
+    }
+
+    (pos.x + dx, false)
+}
+
+/// Swept single-axis Z collision resolver.
+fn resolve_z(pos: Vec3, dz: f32, world: &impl VoxelQuery) -> (f32, bool) {
+    if dz.abs() < 1e-8 {
+        return (pos.z, false);
+    }
+    let aabb = player_aabb(pos);
+    let min_x = (aabb.min.x + COLLISION_EPS).floor() as i64;
+    let max_x = (aabb.max.x - COLLISION_EPS).floor() as i64;
+    let min_y = (aabb.min.y + COLLISION_EPS).floor() as i64;
+    let max_y = (aabb.max.y - COLLISION_EPS).floor() as i64;
+
+    if dz > 0.0 {
+        let first_vz = (aabb.max.z - COLLISION_EPS).floor() as i64 + 1;
+        let last_vz = (aabb.max.z + dz - COLLISION_EPS).floor() as i64;
+        for vz in first_vz..=last_vz {
+            for vy in min_y..=max_y {
+                for vx in min_x..=max_x {
+                    if world.is_solid(vx, vy, vz) {
+                        let clamped = (vz as f32 - PLAYER_HALF_WIDTH - COLLISION_EPS).max(pos.z);
+                        return (clamped, true);
+                    }
+                }
+            }
+        }
+    } else {
+        let first_vz = (aabb.min.z + COLLISION_EPS).floor() as i64 - 1;
+        let last_vz = (aabb.min.z + dz + COLLISION_EPS).floor() as i64;
+        for vz in (last_vz..=first_vz).rev() {
+            for vy in min_y..=max_y {
+                for vx in min_x..=max_x {
+                    if world.is_solid(vx, vy, vz) {
+                        let clamped =
+                            ((vz + 1) as f32 + PLAYER_HALF_WIDTH + COLLISION_EPS).min(pos.z);
+                        return (clamped, true);
+                    }
+                }
+            }
+        }
+    }
+
+    (pos.z + dz, false)
+}
+
+/// Swept single-axis Y collision resolver.
+fn resolve_y(pos: Vec3, dy: f32, world: &impl VoxelQuery) -> (f32, bool) {
+    if dy.abs() < 1e-8 {
+        return (pos.y, false);
+    }
+    let aabb = player_aabb(pos);
+    let min_x = (aabb.min.x + COLLISION_EPS).floor() as i64;
+    let max_x = (aabb.max.x - COLLISION_EPS).floor() as i64;
+    let min_z = (aabb.min.z + COLLISION_EPS).floor() as i64;
+    let max_z = (aabb.max.z - COLLISION_EPS).floor() as i64;
+
+    if dy > 0.0 {
+        let first_vy = (aabb.max.y - COLLISION_EPS).floor() as i64 + 1;
+        let last_vy = (aabb.max.y + dy - COLLISION_EPS).floor() as i64;
+        for vy in first_vy..=last_vy {
+            for vz in min_z..=max_z {
+                for vx in min_x..=max_x {
+                    if world.is_solid(vx, vy, vz) {
+                        let clamped = (vy as f32 - PLAYER_HEIGHT - COLLISION_EPS).max(pos.y);
+                        return (clamped, true);
+                    }
+                }
+            }
+        }
+    } else {
+        let first_vy = (aabb.min.y + COLLISION_EPS).floor() as i64 - 1;
+        let last_vy = (aabb.min.y + dy + COLLISION_EPS).floor() as i64;
+        for vy in (last_vy..=first_vy).rev() {
+            for vz in min_z..=max_z {
+                for vx in min_x..=max_x {
+                    if world.is_solid(vx, vy, vz) {
+                        let clamped = ((vy + 1) as f32).min(pos.y);
+                        return (clamped, true);
+                    }
+                }
+            }
+        }
+    }
+
+    (pos.y + dy, false)
+}
+
+/// Attempts an automatic 1-block ledge step-up when horizontal motion is obstructed.
+fn try_step_up(
+    start_pos: Vec3,
+    normal_pos: Vec3,
+    dx: f32,
+    dz: f32,
+    max_step: f32,
+    world: &impl VoxelQuery,
+) -> Option<Vec3> {
+    // 1. Lift straight up up to `max_step` (respecting any low ceiling).
+    let (lifted_y, _) = resolve_y(start_pos, max_step, world);
+    let actual_lift = lifted_y - start_pos.y;
+    if actual_lift < 0.1 {
+        return None;
+    }
+
+    // 2. Try moving horizontally at the lifted elevation.
+    let lifted_pos = Vec3::new(start_pos.x, lifted_y, start_pos.z);
+    let (moved_pos, _, _) = resolve_horizontal(lifted_pos, dx, dz, world);
+
+    // 3. Settle back down onto the ledge surface.
+    let (settled_y, landed) = resolve_y(moved_pos, -actual_lift, world);
+    let settled_pos = Vec3::new(moved_pos.x, settled_y, moved_pos.z);
+
+    if !landed {
+        return None;
+    }
+
+    // Must actually step UP within 1-block limit and gain strictly more horizontal progress.
+    let rise = settled_pos.y - start_pos.y;
+    if rise <= 0.05 || rise > max_step {
+        return None;
+    }
+
+    let normal_dist_sq =
+        (normal_pos.x - start_pos.x).powi(2) + (normal_pos.z - start_pos.z).powi(2);
+    let stepped_dist_sq =
+        (settled_pos.x - start_pos.x).powi(2) + (settled_pos.z - start_pos.z).powi(2);
+    if stepped_dist_sq <= normal_dist_sq + 1e-6 {
+        return None;
+    }
+
+    if aabb_overlaps_solid(&player_aabb(settled_pos), world) {
+        return None;
+    }
+
+    Some(settled_pos)
+}

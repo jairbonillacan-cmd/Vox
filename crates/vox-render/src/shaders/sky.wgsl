@@ -1,11 +1,14 @@
-// Cielo atmosférico físicamente inspirado (Rayleigh + Mie + disco solar + neblina de horizonte)
+// Cielo atmosférico físico en HDR lineal (Reversed-Z z = 0.0):
+// - Dispersión Rayleigh + Mie + disco solar y corona HDR (alimenta Bloom físico).
+// - Cielo nocturno nítido con estrellas centelleantes ancladas a la esfera celeste y aurora ártica sutil.
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,   // xyz = pos, w = time_sec
+    camera_pos: vec4<f32>,   // xyz = eye, w = time_sec
     sun_dir: vec4<f32>,      // xyz = normalized sun dir, w = is_isometric (0/1)
-    fog_params: vec4<f32>,   // x = fog_start, y = fog_end, z = aspect, w = unused
+    fog_params: vec4<f32>,   // x = fog_start, y = fog_end, z = aspect, w = water_quality
+    render_flags: vec4<f32>, // x = rt_sun_shadows, y = rt_shadow_steps, z = cloud_shadows, w = probe_gi
 }
 
 @group(0) @binding(0)
@@ -18,7 +21,6 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-    // Fullscreen triangle sin vertex buffer
     var pos = array<vec2<f32>, 3>(
         vec2<f32>(-1.0, -3.0),
         vec2<f32>(3.0, 1.0),
@@ -26,50 +28,93 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     );
     var out: VsOut;
     let p = pos[vid];
-    out.clip_pos = vec4<f32>(p, 0.9999, 1.0);
+    // Reversed-Z: el infinito está exactamente en z = 0.0
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
     out.ndc = p;
     return out;
 }
 
-fn eval_atmosphere(dir: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
-    let sun_elev = clamp(sun.y, -0.25, 1.0);
-    let day = smoothstep(-0.08, 0.32, sun_elev);
-    let golden = exp(-abs(sun_elev - 0.14) * 5.2);
-
-    let zenith_day = vec3<f32>(0.13, 0.36, 0.80);
-    let zenith_night = vec3<f32>(0.012, 0.020, 0.055);
-    let zenith = mix(zenith_night, zenith_day, day);
-
-    let horizon_day = vec3<f32>(0.62, 0.78, 0.94);
-    let horizon_golden = vec3<f32>(0.98, 0.56, 0.30);
-    let horizon_night = vec3<f32>(0.04, 0.06, 0.11);
-    let horizon = mix(mix(horizon_night, horizon_day, day), horizon_golden, golden * 0.75);
-
-    let up = clamp(dir.y, 0.0, 1.0);
-    let rayleigh = mix(horizon, zenith, pow(up, 0.52));
-
-    let sun_cos = max(dot(dir, sun), 0.0);
-    // Halo Mie suave alrededor del sol
-    let mie_halo = pow(sun_cos, 10.0) * (0.28 + golden * 0.55) * day;
-    let mie_tight = pow(sun_cos, 160.0) * 0.85 * day;
-    let sun_disc = smoothstep(0.9992, 0.9997, sun_cos) * 4.5 * day;
-    let sun_tint = mix(vec3<f32>(1.0, 0.94, 0.82), vec3<f32>(1.0, 0.62, 0.32), golden);
-
-    let below_h = smoothstep(0.0, -0.25, dir.y);
-    let ground_haze = mix(horizon * 0.65, vec3<f32>(0.06, 0.09, 0.12), 1.0 - day);
-
-    var color = rayleigh + sun_tint * (mie_halo + mie_tight + sun_disc);
-    color = mix(color, ground_haze, below_h);
-    return color;
+fn hash31(p: vec3<f32>) -> f32 {
+    let h = dot(p, vec3<f32>(127.1, 311.7, 74.7));
+    return fract(sin(h) * 43758.5453123);
 }
 
-fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+fn eval_stars_and_aurora(dir: vec3<f32>, night_factor: f32, time_sec: f32) -> vec3<f32> {
+    if night_factor <= 0.01 || dir.y <= 0.02 {
+        return vec3<f32>(0.0);
+    }
+    // Cuadrícula estable en la bóveda celeste (cero deslizamiento al rotar cámara)
+    let grid = floor(dir * 190.0);
+    let cell_center = normalize(grid + vec3<f32>(0.5));
+    let rnd = hash31(grid);
+    var col = vec3<f32>(0.0);
+
+    if rnd > 0.986 {
+        let ang_dist = length(dir - cell_center) * 190.0;
+        let star_core = smoothstep(0.45, 0.06, ang_dist);
+        let twinkle = 0.65 + 0.35 * sin(time_sec * (1.8 + fract(rnd * 71.3) * 3.2) + rnd * 62.8);
+        let tint_sel = fract(rnd * 137.0);
+        let star_tint = mix(vec3<f32>(0.78, 0.88, 1.0), vec3<f32>(1.0, 0.90, 0.72), tint_sel);
+        let brightness = (rnd - 0.986) / 0.014;
+        col += star_tint * star_core * twinkle * (0.45 + brightness * 1.95) * smoothstep(0.03, 0.22, dir.y);
+    }
+
+    // Banda de aurora ártica sutil en cielos nocturnos despejados
+    let az = atan2(dir.x, dir.z);
+    let ribbon_y = 0.26 + 0.08 * sin(az * 2.3 + time_sec * 0.14) + 0.04 * cos(az * 5.1 - time_sec * 0.21);
+    let band = exp(-pow((dir.y - ribbon_y) * 7.5, 2.0));
+    let curtain = 0.5 + 0.5 * sin(az * 14.0 + time_sec * 0.45 + sin(az * 4.0) * 2.0);
+    let north_mask = smoothstep(-0.3, 0.65, -dir.z);
+    let aurora_col = mix(vec3<f32>(0.08, 0.82, 0.62), vec3<f32>(0.42, 0.28, 0.92), clamp((dir.y - 0.20) * 3.0, 0.0, 1.0));
+    col += aurora_col * band * curtain * north_mask * 0.28;
+
+    return col * night_factor;
+}
+
+fn eval_atmosphere_hdr(dir: vec3<f32>, sun: vec3<f32>, time_sec: f32) -> vec3<f32> {
+    let sun_elev = clamp(sun.y, -0.35, 1.0);
+    let day = smoothstep(-0.10, 0.28, sun_elev);
+    let golden = exp(-abs(sun_elev - 0.13) * 5.5);
+    let twilight = exp(-abs(sun_elev + 0.02) * 8.0);
+    let night = 1.0 - smoothstep(-0.14, 0.08, sun_elev);
+
+    let zenith_day = vec3<f32>(0.11, 0.34, 0.82);
+    let zenith_twilight = vec3<f32>(0.06, 0.10, 0.28);
+    let zenith_night = vec3<f32>(0.008, 0.015, 0.042);
+    let zenith = mix(mix(zenith_night, zenith_day, day), zenith_twilight, twilight * 0.55);
+
+    let horizon_day = vec3<f32>(0.58, 0.78, 0.96);
+    let horizon_golden = vec3<f32>(1.08, 0.54, 0.26);
+    let horizon_twilight = vec3<f32>(0.45, 0.22, 0.34);
+    let horizon_night = vec3<f32>(0.024, 0.040, 0.085);
+    var horizon = mix(horizon_night, horizon_day, day);
+    horizon = mix(horizon, horizon_golden, golden * 0.78);
+    horizon = mix(horizon, horizon_twilight, twilight * 0.45);
+
+    let up = clamp(dir.y, 0.0, 1.0);
+    let rayleigh = mix(horizon, zenith, pow(up, 0.50));
+
+    // Dispersión Mie + disco solar y corona HDR
+    let sun_cos = max(dot(dir, sun), 0.0);
+    let mie_wide = pow(sun_cos, 8.0) * (0.24 + golden * 0.62) * day;
+    let mie_tight = pow(sun_cos, 140.0) * (0.95 + golden * 0.85) * day;
+    let sun_disc = smoothstep(0.9991, 0.99965, sun_cos) * 5.5 * day;
+    let sun_tint = mix(vec3<f32>(1.0, 0.95, 0.84), vec3<f32>(1.0, 0.58, 0.28), golden);
+
+    // Luna suave en la dirección opuesta al sol durante la noche
+    let moon_dir = normalize(-sun);
+    let moon_cos = max(dot(dir, moon_dir), 0.0);
+    let moon_glow = pow(moon_cos, 48.0) * 0.16 * night;
+    let moon_disc = smoothstep(0.9993, 0.9997, moon_cos) * 1.45 * night;
+    let moon_col = vec3<f32>(0.76, 0.84, 1.0) * (moon_glow + moon_disc);
+
+    var color = rayleigh + sun_tint * (mie_wide + mie_tight + sun_disc) + moon_col;
+    color += eval_stars_and_aurora(dir, night, time_sec);
+
+    let below_h = smoothstep(0.0, -0.24, dir.y);
+    let ground_haze = mix(horizon * 0.58, vec3<f32>(0.02, 0.03, 0.055), night);
+    color = mix(color, ground_haze, below_h);
+    return color;
 }
 
 @fragment
@@ -78,16 +123,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var ray_dir: vec3<f32>;
 
     if frame.sun_dir.w > 0.5 {
-        // Fondo atmosférico limpio y artístico para el modo Isométrico
-        let y_grad = clamp(in.ndc.y * 0.45 + 0.30, -0.1, 0.95);
-        ray_dir = normalize(vec3<f32>(in.ndc.x * 0.25, y_grad, 0.8));
+        // Fondo limpio atmosférico para el modo Isométrico
+        let y_grad = clamp(in.ndc.y * 0.42 + 0.30, -0.1, 0.95);
+        ray_dir = normalize(vec3<f32>(in.ndc.x * 0.22, y_grad, 0.82));
     } else {
-        let clip_far = vec4<f32>(in.ndc, 1.0, 1.0);
-        let world_far = frame.inv_view_proj * clip_far;
-        let wp = world_far.xyz / world_far.w;
+        // Reversed-Z infinito: desproyectar en z = 0.5 evita división por w = 0 en z = 0.0
+        let clip_mid = vec4<f32>(in.ndc, 0.5, 1.0);
+        let world_mid = frame.inv_view_proj * clip_mid;
+        let wp = world_mid.xyz / world_mid.w;
         ray_dir = normalize(wp - frame.camera_pos.xyz);
     }
 
-    let sky = eval_atmosphere(ray_dir, sun);
-    return vec4<f32>(aces_tonemap(sky), 1.0);
+    let sky_hdr = eval_atmosphere_hdr(ray_dir, sun, frame.camera_pos.w);
+    return vec4<f32>(sky_hdr, 1.0);
 }

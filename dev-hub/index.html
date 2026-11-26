@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Vox Dev Hub — Centro de Desarrollo y Versiones</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="bg-grid" aria-hidden="true"></div>
+    <div class="bg-glow bg-glow-teal" aria-hidden="true"></div>
+    <div class="bg-glow bg-glow-amber" aria-hidden="true"></div>
+
+    <div class="app-shell">
+      <!-- Sidebar -->
+      <aside class="sidebar" id="sidebar">
+        <div class="brand">
+          <div class="brand-logo" aria-hidden="true">
+            <img src="./favicon.svg" alt="" width="34" height="34" />
+          </div>
+          <div class="brand-text">
+            <div class="brand-title">VOX DEV HUB</div>
+            <div class="brand-sub" id="sidebarEngineLabel">Vox Engine v2 • Pure Rust</div>
+          </div>
+          <button
+            type="button"
+            class="icon-btn mobile-only"
+            id="closeSidebarBtn"
+            aria-label="Cerrar menú"
+          >
+            ✕
+          </button>
+        </div>
+
+        <button type="button" class="cmd-trigger" id="openCmdBtn">
+          <span class="cmd-trigger-left">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+            Buscar o saltar...
+          </span>
+          <kbd>Ctrl K</kbd>
+        </button>
+
+        <nav class="nav-list" aria-label="Navegación principal">
+          <div class="nav-section-label">WORKSPACE</div>
+          <button type="button" class="nav-item active" data-view="overview">
+            <span class="nav-icon">◈</span>
+            <span class="nav-label">Resumen</span>
+          </button>
+          <button type="button" class="nav-item" data-view="releases">
+            <span class="nav-icon">🏷</span>
+            <span class="nav-label">Notas de Versión</span>
+            <span class="nav-badge" id="badgeReleases">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="board">
+            <span class="nav-icon">◫</span>
+            <span class="nav-label">Tablero & Bugs</span>
+            <span class="nav-badge" id="badgeTasks">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="roadmap">
+            <span class="nav-icon">⟐</span>
+            <span class="nav-label">Roadmap & Hitos</span>
+            <span class="nav-badge" id="badgeRoadmap">0%</span>
+          </button>
+
+          <div class="nav-section-label">DOCUMENTACIÓN Y MOTOR</div>
+          <button type="button" class="nav-item" data-view="notes">
+            <span class="nav-icon">✎</span>
+            <span class="nav-label">Devlog, Notas & ADRs</span>
+            <span class="nav-badge" id="badgeNotes">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="crates">
+            <span class="nav-icon">⬢</span>
+            <span class="nav-label">Crates, Git & Disco</span>
+            <span class="nav-badge" id="badgeCrates">14</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="dev-profile-card">
+            <div class="dev-profile-row">
+              <span class="dev-label">DEV ACTIVO</span>
+              <button type="button" class="btn-link-xs" id="openSettingsBtn">Config</button>
+            </div>
+            <select id="activeAuthorSelect" class="select-compact" aria-label="Desarrollador activo"></select>
+          </div>
+
+          <div class="sync-card" id="syncCard">
+            <div class="sync-row">
+              <span class="sync-dot" id="syncDot"></span>
+              <span class="sync-title" id="syncModeText">Conectando...</span>
+            </div>
+            <div class="sync-meta" id="syncMetaText">Verificando servidor local</div>
+            <div class="sync-actions">
+              <button type="button" class="btn-ghost-xs" id="btnExportModal">Exportar / Backup</button>
+              <button type="button" class="btn-ghost-xs" id="btnRefreshRepo" title="Re-escanear Git y Crates">
+                ↻ Repo
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main Area -->
+      <div class="main-wrap">
+        <header class="topbar">
+          <div class="topbar-left">
+            <button type="button" class="icon-btn mobile-only" id="openSidebarBtn" aria-label="Abrir menú">
+              ☰
+            </button>
+            <div>
+              <h1 class="page-title" id="pageTitle">Resumen del Proyecto</h1>
+              <div class="page-subtitle" id="pageSubtitle">
+                Centro de coordinación técnica, roadmap y notas de versión de Vox
+              </div>
+            </div>
+          </div>
+
+          <div class="topbar-actions">
+            <span class="version-pill" id="topVersionPill">v0.2.0-dev</span>
+            <button type="button" class="btn btn-secondary" id="topSyncChangelogBtn" title="Escribir CHANGELOG.md en la raíz del repo">
+              <span>📄</span>
+              <span class="hide-sm">Sync CHANGELOG.md</span>
+            </button>
+            <button type="button" class="btn btn-secondary" id="topNewTaskBtn">
+              <span>+</span>
+              <span>Tarea / Bug</span>
+            </button>
+            <button type="button" class="btn btn-primary" id="topNewReleaseBtn">
+              <span>+</span>
+              <span>Nueva Versión</span>
+            </button>
+          </div>
+        </header>
+
+        <main class="main-content" id="mainContent">
+          <!-- Renderizado dinámico por app.js -->
+        </main>
+      </div>
+    </div>
+
+    <!-- Modal Overlay -->
+    <div class="modal-backdrop hidden" id="modalBackdrop" role="dialog" aria-modal="true">
+      <div class="modal-window" id="modalWindow">
+        <div class="modal-header">
+          <div>
+            <h2 class="modal-title" id="modalTitle">Modal</h2>
+            <div class="modal-subtitle" id="modalSubtitle"></div>
+          </div>
+          <button type="button" class="icon-btn" id="modalCloseBtn" aria-label="Cerrar">✕</button>
+        </div>
+        <div class="modal-body" id="modalBody"></div>
+        <div class="modal-footer" id="modalFooter"></div>
+      </div>
+    </div>
+
+    <!-- Command Palette (Ctrl+K) -->
+    <div class="modal-backdrop hidden" id="cmdBackdrop" role="dialog" aria-modal="true">
+      <div class="cmd-window">
+        <div class="cmd-input-wrap">
+          <span class="cmd-search-icon">⌘</span>
+          <input
+            type="text"
+            id="cmdInput"
+            class="cmd-input"
+            placeholder="Buscar versiones, tareas, bugs, notas, crates o acciones..."
+            autocomplete="off"
+          />
+          <kbd>ESC</kbd>
+        </div>
+        <div class="cmd-results" id="cmdResults"></div>
+      </div>
+    </div>
+
+    <!-- Toast Container -->
+    <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

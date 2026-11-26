@@ -1,8 +1,15 @@
-//! Motor gráfico de Vox (Backend Vulkan nativo vía `wgpu`).
-//! Hito 1: Cielo atmosférico Rayleigh/Mie, Binary Greedy Meshing `64³`,
-//! `Texture2DArray` 16×16 pixel-art, agua Fresnel, nubes voxel `16×16` y cámara dual FPS/Isométrica.
+//! Motor gráfico de Vox v2 (Backend Vulkan nativo vía `wgpu 24`).
+//!
+//! Pipeline sin parpadeos de calidad `@jj3maj`:
+//! - Proyección Reversed-Z infinita + Frustum Culling por AABB de chunk.
+//! - Atlas PBR `Texture2DArray` 16×16 de 83 capas con 5 niveles de mipmaps en espacio lineal y muestreo `textureSampleGrad`.
+//! - Sombras solares Ray-Traced DDA sobre GPU Brickmap + sombras de nubes macro `16×16`.
+//! - Iluminación Global en tiempo real mediante World-Space Cached Light Probes RTGI (`rtgi_probes.wgsl`).
+//! - HDR `Rgba16Float` + MSAA configurable (`1x / 2x / 4x`) + Agua refractiva Beer-Lambert consciente de profundidad.
+//! - Bloom físico de 4 niveles + AgX Filmic Tone Mapping + `egui-wgpu 0.31` + captura PNG.
 
 pub mod camera;
+pub mod lighting;
 pub mod renderer;
 pub mod textures;
 
@@ -22,7 +29,7 @@ pub enum CameraMode {
     Isometric,
 }
 
-/// Configuración del sistema de Light Probes RTGI en espacio de mundo (Hito 2).
+/// Configuración del sistema de Light Probes RTGI en espacio de mundo.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeGiConfig {
     /// Número de cascadas espaciales de probes alrededor del jugador.
@@ -41,7 +48,7 @@ impl Default for ProbeGiConfig {
             cascades: 3,
             max_stale_updates_per_frame: 128,
             round_robin_budget_per_frame: 64,
-            rays_per_probe: 64,
+            rays_per_probe: 40,
         }
     }
 }
@@ -76,6 +83,7 @@ pub struct RenderStats {
     pub visible_chunks: u32,
     pub drawn_quads: u64,
     pub probes_updated_this_frame: u32,
+    pub loaded_chunks: u32,
 }
 
 /// Escribe un buffer RGBA8 (`width × height × 4` bytes) a un archivo PNG.

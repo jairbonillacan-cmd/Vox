@@ -6,4 +6,8 @@ license.workspace = true
 
 [dependencies]
 lz4_flex.workspace = true
+serde.workspace = true
 thiserror.workspace = true
+toml.workspace = true
+vox-core.workspace = true
+vox-voxel.workspace = true

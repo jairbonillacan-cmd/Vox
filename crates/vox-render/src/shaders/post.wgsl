@@ -1,0 +1,112 @@
+// Post-proceso final: mezcla HDR + Bloom físico, AgX Filmic Tone Mapping (Troy Sobotka),
+// exposición balanceada, viñeta sutil y dithering IGN anti-banding.
+
+struct PostUniforms {
+    bloom_intensity: f32,
+    exposure: f32,
+    vignette: f32,
+    output_is_srgb: f32, // 1.0 cuando el swapchain ya es *Srgb (convertir AgX sRGB -> lineal)
+}
+
+@group(0) @binding(0) var hdr_scene: texture_2d<f32>;
+@group(0) @binding(1) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(2) var linear_sampler: sampler;
+@group(0) @binding(3) var<uniform> post: PostUniforms;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(3.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+    );
+    let p = pos[vid];
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+// Aproximación polinomial de 6.º orden de la curva sigmoide AgX (produce espacio de pantalla sRGB 0..1)
+fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2
+        - 40.14 * x4 * x
+        + 31.96 * x4
+        - 6.868 * x2 * x
+        + 0.4298 * x2
+        + 0.1191 * x
+        - 0.00232;
+}
+
+fn agx_tonemap_srgb(val_in: vec3<f32>) -> vec3<f32> {
+    // Matriz inset AgX (en columnas en WGSL)
+    let agx_mat = mat3x3<f32>(
+        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104),
+    );
+    let agx_mat_inv = mat3x3<f32>(
+        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116),
+    );
+
+    let min_ev = -12.47393;
+    let max_ev = 4.026069;
+
+    var v = agx_mat * max(val_in, vec3<f32>(1e-6));
+    v = clamp(log2(v), vec3<f32>(min_ev), vec3<f32>(max_ev));
+    v = (v - min_ev) / (max_ev - min_ev);
+    v = agx_default_contrast_approx(v);
+    v = max(agx_mat_inv * v, vec3<f32>(0.0));
+
+    // Look AgX Punchy sutil en espacio de salida (colores ricos sin sesgar matices)
+    let luma = dot(v, vec3<f32>(0.2126, 0.7152, 0.0722));
+    v = pow(v, vec3<f32>(1.06));
+    v = vec3<f32>(luma) + (v - vec3<f32>(luma)) * 1.12;
+    return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let low = c / 12.92;
+    let high = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(high, low, c <= vec3<f32>(0.04045));
+}
+
+// Interleaved Gradient Noise (1/255) para eliminar banding en gradientes de cielo
+fn ign(px: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let scene_hdr = textureSample(hdr_scene, linear_sampler, in.uv).rgb;
+    var hdr = scene_hdr;
+    if post.bloom_intensity > 0.001 {
+        let bloom_hdr = textureSample(bloom_tex, linear_sampler, in.uv).rgb;
+        hdr += bloom_hdr * post.bloom_intensity;
+    }
+
+    hdr *= post.exposure;
+    var col_srgb = agx_tonemap_srgb(hdr);
+
+    // Viñeta cinematográfica muy sutil
+    let centered = in.uv * 2.0 - vec2<f32>(1.0);
+    let r2 = dot(centered, centered);
+    let vig = 1.0 - smoothstep(0.65, 2.25, r2) * post.vignette;
+    col_srgb *= vig;
+
+    // Dithering anti-banding sutil
+    col_srgb = clamp(col_srgb + (ign(in.clip_pos.xy) - 0.5) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // Si el render target del swapchain es `*Srgb`, convertir a lineal para evitar doble gamma
+    let out_col = select(col_srgb, srgb_to_linear(col_srgb), post.output_is_srgb > 0.5);
+    return vec4<f32>(out_col, 1.0);
+}

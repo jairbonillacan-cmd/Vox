@@ -1,0 +1,457 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "projectName": "Vox",
+    "engineLabel": "Vox Engine v2",
+    "tagline": "Motor y juego de voxels en Pure Rust • wgpu Vulkan • RTGI • 24 Biomas",
+    "activeVersion": "0.2.0-dev",
+    "activeMilestoneId": "hito-2",
+    "targetHardware": "RX 9060 XT • Vulkan (wgpu 24)",
+    "authors": ["Jair", "Equipo Vox"],
+    "defaultAuthor": "Jair",
+    "updatedAt": "2026-11-26T14:25:00-06:00"
+  },
+  "releases": [
+    {
+      "id": "rel-0-2-0-dev",
+      "version": "0.2.0-dev",
+      "codename": "RTGI Probes, 24 Biomes & Native Launcher",
+      "status": "dev",
+      "date": "2026-11-26",
+      "milestoneId": "hito-2",
+      "author": "Jair",
+      "summary": "Avance mayor hacia los Hitos 2–4: iluminación indirecta RTGI basada en Light Probes cacheadas en GPU Brickmap, generación procedural con 24 biomas en espacio climático 5D y 5 estructuras monumentales, físicas nativas con gancho de agarre, persistencia delta LZ4, acústica de cuevas 12-ray DDA, interfaz in-game completa y Vox Launcher nativo en Rust.",
+      "highlights": [
+        "GPU Brickmap 48×16×48 + 16,384 Light Probes RTGI (rtgi_probes.wgsl)",
+        "24 biomas art-directed en espacio climático 5D + 5 estructuras monumentales",
+        "Vox Launcher nativo con auditoría de C:\\VoxRust y consola en vivo"
+      ],
+      "entries": [
+        {
+          "id": "e-201",
+          "category": "added",
+          "crate": "vox-render",
+          "text": "Sistema de iluminación RTGI con grilla toroidal de 32×16×32 (16,384 probes) y Compute Shader `rtgi_probes.wgsl` con invalidación local `stale` y planificador round-robin por distancia.",
+          "ref": "WIP"
+        },
+        {
+          "id": "e-202",
+          "category": "added",
+          "crate": "vox-voxel",
+          "text": "Estructura `GpuBrickmap` (48×16×48 bricks de 8³ = 384×128×384 voxels) con layout congelado byte-a-byte compartido con WGSL y skip O(1) de aire/uniformes.",
+          "ref": "WIP"
+        },
+        {
+          "id": "e-203",
+          "category": "added",
+          "crate": "vox-worldgen",
+          "text": "Catálogo completo de 24 biomas en espacio climático 5D (temperatura, humedad, continentalidad, erosión, weirdness), flora dedicada y 5 estructuras monumentales (Monolith Spire, Multi-Arch Aqueduct, Mossy Ruins, Desert Obelisk, Alpine Watchtower).",
+          "ref": "WIP"
+        },
+        {
+          "id": "e-204",
+          "category": "added",
+          "crate": "vox-physics",
+          "text": "Raycast 3D DDA exacto, colisiones swept AABB con substepping, step-up automático de 1 bloque, coyote time, jump buffering, flotabilidad en agua y físicas de gancho de agarre (grappling hook).",
+          "ref": "WIP"
+        },
+        {
+          "id": "e-205",
+          "category": "added",
+          "crate": "vox-storage",
+          "text": "Persistencia binaria delta en formato `VOXR` v1 con compresión `lz4_flex` por chunk (`chunks/c_x_y_z.voxc`) y metadatos `world.toml`.",
+          "ref": "WIP"
+        },
+        {
+          "id": "e-206",
+          "category": "added",
+          "crate": "vox-audio",
+          "text": "Estimador acústico de cuevas y eco dinámico (reverb RT60) mediante 12 rayos DDA distribuidos.",
+          "ref": "WIP"
+        },
+        {
+          "id": "e-207",
+          "category": "added",
+          "crate": "vox-ui",
+          "text": "Tema Obsidian Glass + Teal/Amber (`VoxPalette`), HUD con hotbar de 9 espacios, menú modal `ESC` con teletransporte a los 24 biomas e inventario buscable (`E`/`Tab`) con vista previa 3D de los 70 materiales.",
+          "ref": "WIP"
+        },
+        {
+          "id": "e-208",
+          "category": "added",
+          "crate": "vox-launcher",
+          "text": "Launcher nativo en `eframe 0.31` con 5 pestañas (Jugar, Ajustes Gráficos, Mundos, Almacenamiento Rust y Consola en vivo), flag `--smoke-test` y acceso directo `Vox-Launcher.bat`.",
+          "ref": "WIP"
+        }
+      ]
+    },
+    {
+      "id": "rel-0-1-1",
+      "version": "0.1.1",
+      "codename": "Wave 0 Contracts",
+      "status": "released",
+      "date": "2026-11-26",
+      "milestoneId": "hito-1",
+      "author": "Jair",
+      "summary": "Congelación de contratos compartidos entre todos los crates del workspace: 24 biomas tipados, catálogo expandido a 64+ / 70 materiales voxel, configuración unificada `GameSettings` y actualización a `egui`/`eframe 0.31`.",
+      "highlights": [
+        "Contratos compartidos Wave 0 en vox-core y vox-voxel",
+        "Presets gráficos Low → Extreme (RX 9060 XT) con sanitización segura",
+        "Integración de egui / eframe 0.31 sobre wgpu 24"
+      ],
+      "entries": [
+        {
+          "id": "e-111",
+          "category": "added",
+          "crate": "vox-core",
+          "text": "Enum `BiomeId` con 24 biomas únicos, slugs CLI, categorías, descripciones, `GraphicsPreset` (Low a Extreme), `GameSettings` persistente en TOML y `WorldLaunchArgs`.",
+          "ref": "1d9999d"
+        },
+        {
+          "id": "e-112",
+          "category": "added",
+          "crate": "vox-voxel",
+          "text": "Expansión del catálogo de materiales `VoxelId` a 70 bloques con propiedades PBR, emisión HDR, opacidad y metadata visual.",
+          "ref": "1d9999d"
+        },
+        {
+          "id": "e-113",
+          "category": "changed",
+          "crate": "vox-ui",
+          "text": "Adopción de `egui 0.31`, `egui-wgpu 0.31`, `egui-winit 0.31` y `eframe 0.31` en todo el workspace.",
+          "ref": "1d9999d"
+        },
+        {
+          "id": "e-114",
+          "category": "tech",
+          "crate": "vox-render",
+          "text": "Ampliación del atlas procedural de texturas `16×16` para soportar los nuevos materiales y emisivos.",
+          "ref": "1d9999d"
+        }
+      ]
+    },
+    {
+      "id": "rel-0-1-0",
+      "version": "0.1.0",
+      "codename": "Hito 0–1 Baseline",
+      "status": "released",
+      "date": "2026-11-26",
+      "milestoneId": "hito-1",
+      "author": "Jair",
+      "summary": "Línea base funcional del motor Vox en Pure Rust (Edition 2024): entorno aislado en `C:\\VoxRust\\`, workspace modular de 14 crates, renderizador `wgpu` Vulkan con Binary Greedy Meshing, cielo físico Rayleigh/Mie, nubes macro y agua.",
+      "highlights": [
+        "Workspace Cargo de 14 crates compilando en Rust Edition 2024",
+        "Binary Greedy Meshing multihilo sobre chunks 64×64×64",
+        "Entorno aislado C:\\VoxRust + scripts de auditoría y limpieza de disco"
+      ],
+      "entries": [
+        {
+          "id": "e-101",
+          "category": "added",
+          "crate": "vox-render",
+          "text": "Pipeline inicial `wgpu 24` (Vulkan) con cámara FPS e Isométrica, shaders `voxel.wgsl`, `sky.wgsl` (Rayleigh/Mie), `clouds.wgsl` (16×16) y `water.wgsl`.",
+          "ref": "10c7be5"
+        },
+        {
+          "id": "e-102",
+          "category": "added",
+          "crate": "vox-voxel",
+          "text": "Estructura `Chunk64` (64³ voxels) con bricks 8³ y `Binary Greedy Meshing` multihilo.",
+          "ref": "10c7be5"
+        },
+        {
+          "id": "e-103",
+          "category": "added",
+          "crate": "vox-worldgen",
+          "text": "Generación procedural base con ruido FBM/Simplex y vista inicial con terreno y relieves.",
+          "ref": "10c7be5"
+        },
+        {
+          "id": "e-104",
+          "category": "tech",
+          "crate": "workspace",
+          "text": "Aislamiento total de Rust (`RUSTUP_HOME`, `CARGO_HOME`, `CARGO_TARGET_DIR`, `llvm-mingw`) en `C:\\VoxRust\\`, scripts PowerShell (`setup-env.ps1`, `disk-report.ps1`, `clean-rust.ps1`) y documentación arquitectónica.",
+          "ref": "10c7be5"
+        }
+      ]
+    }
+  ],
+  "tasks": [
+    {
+      "id": "VOX-101",
+      "title": "Integrar ciclo completo de Light Probes RTGI + invalidación stale en vox-client",
+      "description": "Conectar el compute pass de `rtgi_probes.wgsl` y `GpuBrickmap` en el loop principal de `vox-client` para que al romper/colocar bloques emisivos o sólidos se invaliden únicamente las probes cercanas.",
+      "status": "in_progress",
+      "type": "shader",
+      "priority": "critical",
+      "crate": "vox-render",
+      "milestoneId": "hito-2",
+      "releaseVersion": "0.2.0-dev",
+      "assignee": "Jair",
+      "createdAt": "2026-11-26"
+    },
+    {
+      "id": "VOX-102",
+      "title": "Conectar físicas swept AABB, modo caminar y gancho de agarre en vox-client",
+      "description": "Reemplazar movimiento libre por `PlayerController` de `vox-physics` (con toggle de vuelo y walk mode desde `GameplaySettings`), edición de bloques vía DDA raycast y respuesta de agua.",
+      "status": "in_progress",
+      "type": "feature",
+      "priority": "high",
+      "crate": "vox-client",
+      "milestoneId": "hito-4",
+      "releaseVersion": "0.2.0-dev",
+      "assignee": "Jair",
+      "createdAt": "2026-11-26"
+    },
+    {
+      "id": "VOX-103",
+      "title": "Benchmark de frame time en RX 9060 XT (presets High / Ultra / Extreme 14 chunks)",
+      "description": "Medir 1% low, tiempo de compute RTGI (128 vs 256 probes/frame) y pasos DDA de sombras solares (128 vs 256) para calibrar los valores por defecto de `GraphicsPreset`.",
+      "status": "review",
+      "type": "perf",
+      "priority": "high",
+      "crate": "vox-render",
+      "milestoneId": "hito-2",
+      "releaseVersion": "0.2.0-dev",
+      "assignee": "Jair",
+      "createdAt": "2026-11-26"
+    },
+    {
+      "id": "VOX-104",
+      "title": "Validar commit Wave 1 y pasar `cargo test --workspace` + `--smoke-test`",
+      "description": "Revisar todos los archivos modificados/nuevos en git, correr pruebas unitarias de los 14 crates y el smoke test de `vox-launcher` antes de etiquetar `v0.2.0`.",
+      "status": "review",
+      "type": "docs",
+      "priority": "high",
+      "crate": "workspace",
+      "milestoneId": "hito-2",
+      "releaseVersion": "0.2.0-dev",
+      "assignee": "Jair",
+      "createdAt": "2026-11-26"
+    },
+    {
+      "id": "VOX-105",
+      "title": "Diseñar Clipmap LOD multi-kilómetro (2–4 km) con fusión suave al horizonte",
+      "description": "Implementar niveles de detalle jerárquicos para extender el horizonte más allá de los 14 chunks detallados manteniendo bajo uso de VRAM.",
+      "status": "backlog",
+      "type": "feature",
+      "priority": "high",
+      "crate": "vox-voxel",
+      "milestoneId": "hito-3",
+      "releaseVersion": "0.3.0",
+      "assignee": "Equipo Vox",
+      "createdAt": "2026-11-26"
+    },
+    {
+      "id": "VOX-106",
+      "title": "Viento en GPU para hojas, pasto y sub-follaje en voxel.wgsl",
+      "description": "Desplazamiento sinusoidal por vértice en shader condicionado a materiales de categoría Foliage/Flora para dar vida a los bosques monumentales.",
+      "status": "backlog",
+      "type": "shader",
+      "priority": "medium",
+      "crate": "vox-render",
+      "milestoneId": "hito-3",
+      "releaseVersion": "0.3.0",
+      "assignee": "Jair",
+      "createdAt": "2026-11-26"
+    },
+    {
+      "id": "VOX-107",
+      "title": "Prevenir fugas de luz (light leaking) en muros de 1 voxel con Light Probes",
+      "description": "Evaluar normal bias / visibilidad direccional al muestrear la grilla de probes 32×16×32 cerca de paredes delgadas en cuevas.",
+      "status": "backlog",
+      "type": "bug",
+      "priority": "medium",
+      "crate": "vox-render",
+      "milestoneId": "hito-2",
+      "releaseVersion": "0.2.0-dev",
+      "assignee": "Jair",
+      "createdAt": "2026-11-26"
+    },
+    {
+      "id": "VOX-108",
+      "title": "Protocolo multijugador QUIC y servidor headless en vox-net / vox-server",
+      "description": "Implementar transporte QUIC reutilizando los mensajes compartidos del canal local zero-copy para sincronización de chunks y entidades.",
+      "status": "backlog",
+      "type": "feature",
+      "priority": "medium",
+      "crate": "vox-net",
+      "milestoneId": "hito-5",
+      "releaseVersion": "0.5.0",
+      "assignee": "Equipo Vox",
+      "createdAt": "2026-11-26"
+    },
+    {
+      "id": "VOX-109",
+      "title": "Cargador data-driven de bloques y biomas desde packs RON/TOML",
+      "description": "Extender `vox-scripting` para cargar definiciones custom desde `.vox-data/packs/` sin recompilar el motor.",
+      "status": "backlog",
+      "type": "feature",
+      "priority": "low",
+      "crate": "vox-scripting",
+      "milestoneId": "hito-5",
+      "releaseVersion": "0.5.0",
+      "assignee": "Equipo Vox",
+      "createdAt": "2026-11-26"
+    },
+    {
+      "id": "VOX-110",
+      "title": "Launcher nativo en eframe 0.31 con auditoría de disco y consola en vivo",
+      "description": "Implementación completa de `apps/vox-launcher` con pestañas Jugar, Gráficos, Mundos, Almacenamiento Rust y Consola/Logs + `Vox-Launcher.bat`.",
+      "status": "done",
+      "type": "feature",
+      "priority": "high",
+      "crate": "vox-launcher",
+      "milestoneId": "hito-5",
+      "releaseVersion": "0.2.0-dev",
+      "assignee": "Jair",
+      "createdAt": "2026-11-26"
+    }
+  ],
+  "milestones": [
+    {
+      "id": "hito-0",
+      "code": "Hito 0",
+      "title": "Entorno Aislado & Workspace Base",
+      "status": "done",
+      "targetVersion": "0.1.0",
+      "description": "Entorno Rust aislado en `C:\\VoxRust\\`, scripts de control de disco y Cargo Workspace modular de 14 crates compilando limpiamente.",
+      "deliverables": [
+        { "id": "d-01", "text": "Toolchain Rust 2024 + llvm-mingw aislado en C:\\VoxRust\\", "done": true },
+        { "id": "d-02", "text": "Cargo Workspace modular con 11 crates + 3 apps", "done": true },
+        { "id": "d-03", "text": "Scripts de auditoría y limpieza (disk-report.ps1, clean-rust.ps1)", "done": true },
+        { "id": "d-04", "text": "Documentación ARCHITECTURE.md y RUST_STORAGE_MAP.md", "done": true }
+      ]
+    },
+    {
+      "id": "hito-1",
+      "code": "Hito 1",
+      "title": "Renderer wgpu, Chunks 64³ & Atmósfera",
+      "status": "done",
+      "targetVersion": "0.1.1",
+      "description": "Ventana `wgpu` (Vulkan), cámara FPS + Isométrica, chunks `64³`, Binary Greedy Meshing multihilo, texturas `16×16`, cielo Rayleigh/Mie y nubes voxel `16×16`.",
+      "deliverables": [
+        { "id": "d-11", "text": "Ventana winit 0.30 + wgpu 24 Vulkan con cámara FPS e Isométrica", "done": true },
+        { "id": "d-12", "text": "Chunks 64×64×64 con bricks 8³ y Binary Greedy Meshing", "done": true },
+        { "id": "d-13", "text": "Atlas procedural 16×16 y 70 materiales PBR/emisivos", "done": true },
+        { "id": "d-14", "text": "Cielo Rayleigh/Mie (sky.wgsl) y nubes macro 16×16 (clouds.wgsl)", "done": true }
+      ]
+    },
+    {
+      "id": "hito-2",
+      "code": "Hito 2",
+      "title": "GPU Brickmap, Sombras DDA & Probe RTGI",
+      "status": "in_progress",
+      "targetVersion": "0.2.0",
+      "description": "GPU Brickmap + Sombras solares DDA + Iluminación indirecta (GI) con Light Probes cacheadas, invalidación `stale` y voxels bioluminiscentes.",
+      "deliverables": [
+        { "id": "d-21", "text": "GpuBrickmap 48×16×48 con contrato byte-a-byte CPU/GPU", "done": true },
+        { "id": "d-22", "text": "Compute Shader rtgi_probes.wgsl (32×16×32 probes cacheadas)", "done": true },
+        { "id": "d-23", "text": "Integración end-to-end en vox-client con invalidación local al editar", "done": false },
+        { "id": "d-24", "text": "Mitigación de light-leaking y benchmark RX 9060 XT (Ultra/Extreme)", "done": false }
+      ]
+    },
+    {
+      "id": "hito-3",
+      "code": "Hito 3",
+      "title": "Worldgen Monumental, Agua & Clipmap LOD",
+      "status": "in_progress",
+      "targetVersion": "0.3.0",
+      "description": "Worldgen monumental (24 biomas, bosques con viento en GPU, costas con arcos, cuevas angulosas, ruinas), agua refractiva/reflectiva y Clipmap LOD multi-kilómetro.",
+      "deliverables": [
+        { "id": "d-31", "text": "24 biomas en espacio climático 5D + locate_biome <5 ms", "done": true },
+        { "id": "d-32", "text": "5 estructuras monumentales (Monolith, Aqueduct, Ruins, Obelisk, Watchtower)", "done": true },
+        { "id": "d-33", "text": "Shader de agua con absorción Beer-Lambert y espuma", "done": true },
+        { "id": "d-34", "text": "Viento procedural en GPU para follaje", "done": false },
+        { "id": "d-35", "text": "Clipmap LOD multi-kilómetro (2–4 km)", "done": false }
+      ]
+    },
+    {
+      "id": "hito-4",
+      "code": "Hito 4",
+      "title": "Físicas Fluidas, UI 3D, Audio & Guardado",
+      "status": "in_progress",
+      "targetVersion": "0.4.0",
+      "description": "Físicas fluidas + gancho de agarre, edición en vivo, inventario pixel-art 3D, eco acústico en cuevas y guardado comprimido.",
+      "deliverables": [
+        { "id": "d-41", "text": "Swept AABB + raycast DDA + gancho de agarre (vox-physics)", "done": true },
+        { "id": "d-42", "text": "HUD + Menú ESC + Inventario buscable 70 materiales (vox-ui)", "done": true },
+        { "id": "d-43", "text": "Acústica de cuevas 12-ray DDA (vox-audio)", "done": true },
+        { "id": "d-44", "text": "Persistencia binaria delta VOXR + LZ4 (vox-storage)", "done": true },
+        { "id": "d-45", "text": "Integración jugable completa en vox-client + autosave", "done": false }
+      ]
+    },
+    {
+      "id": "hito-5",
+      "code": "Hito 5",
+      "title": "Launcher Completo, Multijugador QUIC & Mods",
+      "status": "planned",
+      "targetVersion": "0.5.0",
+      "description": "Launcher completo (`vox-launcher`), multijugador QUIC y sistema de mods data-driven.",
+      "deliverables": [
+        { "id": "d-51", "text": "Vox Launcher nativo en eframe 0.31 (Jugar, Gráficos, Mundos, Disco, Logs)", "done": true },
+        { "id": "d-52", "text": "Entidades y partículas en vox-ecs (hecs)", "done": false },
+        { "id": "d-53", "text": "Servidor headless + transporte QUIC en vox-net / vox-server", "done": false },
+        { "id": "d-54", "text": "Packs de mods y bloques/biomas externos en RON/TOML", "done": false }
+      ]
+    }
+  ],
+  "notes": [
+    {
+      "id": "note-1",
+      "title": "ADR-001: Stack Pure Rust + wgpu Vulkan + Cero node_modules",
+      "category": "adr",
+      "pinned": true,
+      "author": "Jair",
+      "updatedAt": "2026-11-26",
+      "tags": ["arquitectura", "rust", "wgpu", "disco"],
+      "content": "## Decisión\nConstruir el motor, cliente, servidor y launcher 100% en **Pure Rust (Edition 2024)** usando **`wgpu 24` (Vulkan)** para render/compute y **`eframe`/`egui 0.31`** para UI y Launcher.\n\n## Motivos\n- Máximo rendimiento nativo sin pausas de Garbage Collector.\n- 100% Safe Rust con soporte directo para Compute Shaders WGSL (`rtgi_probes.wgsl`) y `multi_draw_indirect`.\n- El Launcher nativo pesa ~8 MB sin `node_modules` y comparte tipos (`GameSettings`, `BiomeId`, `VoxPalette`) directo con el motor.\n- Todo el toolchain vive aislado en `C:\\VoxRust\\` (incluyendo `llvm-mingw` portable, ahorrando ~5 GB frente a VS Build Tools)."
+    },
+    {
+      "id": "note-2",
+      "title": "ADR-002: Iluminación Probe-Based Cached RTGI + GPU Brickmap",
+      "category": "adr",
+      "pinned": true,
+      "author": "Jair",
+      "updatedAt": "2026-11-26",
+      "tags": ["rtgi", "lighting", "wgsl", "brickmap"],
+      "content": "## Arquitectura (inspirada en @jj3maj)\nEn lugar de lanzar múltiples rayos por píxel cada frame (costoso y ruidoso), usamos:\n\n1. **GPU Brickmap (`48×16×48` bricks de `8³`)**: volumen deslizante de `384×128×384` voxels (`36,864` celdas) con skip O(1) para aire y bricks uniformes.\n2. **Sombras solares DDA**: trazado exacto contra el Brickmap.\n3. **World-Space Cached Light Probes (`32×16×32` = 16,384 probes)**: espaciado de `6.0` bloques (`192×96×192 m`).\n   - **0 rayos/frame** en probes limpias.\n   - Invalidación local `stale` cuando el jugador edita bloques.\n   - Rotación round-robin priorizada por distancia (`probe_updates_per_frame`: 32 a 256).\n\n> Revisar VOX-107 para pulir visibilidad direccional en paredes de 1 bloque."
+    },
+    {
+      "id": "note-3",
+      "title": "Runbook: Comandos diarios de desarrollo y control de disco",
+      "category": "runbook",
+      "pinned": true,
+      "author": "Jair",
+      "updatedAt": "2026-11-26",
+      "tags": ["comandos", "cargo", "disco", "launcher"],
+      "content": "## Compilar y probar rápido\n```powershell\n# Verificar todo el workspace y tests unitarios\ncargo test --workspace\n\n# Compilar launcher y cliente en release (va a C:\\VoxRust\\target)\ncargo build --release -p vox-launcher -p vox-client\n\n# Smoke test automatizado del launcher (sin abrir ventana)\nC:\\VoxRust\\target\\release\\vox-launcher.exe --smoke-test\n```\n\n## Control de espacio en C:\\VoxRust\\\n```powershell\n# Ver reporte exacto de MB/GB y verificar fugas\n.\\scripts\\disk-report.ps1\n\n# Limpiar solo target/ (conserva compilador y caché)\n.\\scripts\\clean-rust.ps1 -TargetOnly\n\n# Limpiar target/ + caché de crates\n.\\scripts\\clean-rust.ps1 -Caches\n\n# Limpiar mundos y logs de prueba (.vox-data)\n.\\scripts\\clean-rust.ps1 -GameData\n```"
+    },
+    {
+      "id": "note-4",
+      "title": "Devlog #01 — Cierre de Wave 0 y empuje de Wave 1",
+      "category": "devlog",
+      "pinned": false,
+      "author": "Jair",
+      "updatedAt": "2026-11-26",
+      "tags": ["devlog", "wave1", "progreso"],
+      "content": "## Resumen de la sesión\nHoy quedó aterrizada toda la base de contratos de **Wave 0** (`1d9999d`) y se construyeron en paralelo los módulos fuertes de **Wave 1**:\n\n- **Worldgen** superó las 4,100 líneas con los 24 biomas en 5D, flora y 5 estructuras monumentales.\n- **Render & Voxel** ya comparten el layout congelado del GPU Brickmap y el compute shader `rtgi_probes.wgsl`.\n- **Launcher nativo** (`vox-launcher`) quedó operativo con 5 pestañas, perfilador de hardware RX 9060 XT y auditoría visual de `C:\\VoxRust`.\n\n### Siguiente foco\n- Unir todas las piezas nuevas dentro del loop de `vox-client`.\n- Validar FPS en presets `High`, `Ultra` y `Extreme`.\n- Hacer commit limpio y publicar la nota oficial de **`v0.2.0`**."
+    }
+  ],
+  "crateMeta": {
+    "vox-core": { "status": "stable", "owner": "Jair", "role": "Tipos base i64, 24 BiomeId, GameSettings, presets y PortablePaths" },
+    "vox-voxel": { "status": "active", "owner": "Jair", "role": "Chunks 64³, Bricks 8³, Binary Greedy Meshing, 70 materiales y GpuBrickmap" },
+    "vox-worldgen": { "status": "active", "owner": "Jair", "role": "Clima 5D, 24 biomas, flora procedural y 5 estructuras monumentales" },
+    "vox-render": { "status": "active", "owner": "Jair", "role": "Motor wgpu Vulkan, Probe RTGI, DDA shadows, cielo Rayleigh/Mie, nubes y agua" },
+    "vox-physics": { "status": "active", "owner": "Jair", "role": "Raycast 3D DDA, swept AABB, step-up, flotabilidad y grappling hook" },
+    "vox-ui": { "status": "active", "owner": "Jair", "role": "Tema Obsidian Glass, HUD, hotbar, menú ESC y buscador de 70 materiales" },
+    "vox-storage": { "status": "active", "owner": "Jair", "role": "Persistencia binaria delta VOXR v1 + compresión LZ4 por chunk" },
+    "vox-audio": { "status": "active", "owner": "Jair", "role": "Audio espacial 3D y estimador de eco en cuevas 12-ray DDA" },
+    "vox-ecs": { "status": "stub", "owner": "Equipo Vox", "role": "Contenedor ECS ligero (hecs) para entidades, fauna y partículas" },
+    "vox-net": { "status": "stub", "owner": "Equipo Vox", "role": "Protocolo compartido cliente-servidor (canal local zero-copy + QUIC futuro)" },
+    "vox-scripting": { "status": "stub", "owner": "Equipo Vox", "role": "Definiciones data-driven RON/TOML y soporte para packs de mods" },
+    "vox-client": { "status": "active", "owner": "Jair", "role": "Aplicación cliente de escritorio (winit + wgpu + integración in-game)" },
+    "vox-server": { "status": "stub", "owner": "Equipo Vox", "role": "Servidor headless dedicado/integrado sin dependencia de GPU" },
+    "vox-launcher": { "status": "stable", "owner": "Jair", "role": "Launcher nativo eframe con perfiles, mundos, auditoría de disco y consola" }
+  }
+}

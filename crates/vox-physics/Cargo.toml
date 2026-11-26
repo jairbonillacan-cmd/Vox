@@ -8,3 +8,4 @@ license.workspace = true
 glam.workspace = true
 serde.workspace = true
 vox-core.workspace = true
+vox-voxel.workspace = true
