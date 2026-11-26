@@ -1,25 +1,34 @@
-//! 5 monumental procedural structures with deterministic regional placement,
+//! Cathedral-scale monumental procedural structures with mathematical pointed Gothic arches,
 //! deep terrain foundation blending, and natural weathering:
-//! 1. Monolith Spire ("The Lift" — prominent near spawn + regional in Birch / Aqueduct valleys)
-//! 2. Multi-Arch Coastal Aqueduct (`AncientAqueductValley` & `CoastalSeaArches`)
-//! 3. Overgrown Mossy Ruins (forests & jungles)
-//! 4. Desert Sandstone Obelisk (`GoldenSandDunes` & `StratifiedRedCanyon`)
-//! 5. Alpine Watchtower (`AlpineSnowPeaks`, `MistyPineTaiga`, `FrozenIceSpires`)
+//! 1. Grand Gothic Citadel Spire ("The Lift" — Images 1 & 3): 32×32 tapered 4-tier cathedral spire
+//!    rising ~144 blocks high at `[72, -56]` (and regionally), with pointed lancet windows, sloping
+//!    buttress wing, shattered ruined crown, protruding lift platform with hanging chains, and fallen
+//!    ruined stone tower segments trailing out across the valley floor!
+//! 2. Monumental Fallen Gothic Arcade Ruins (Image 2): colossal leaning triple-pointed-arch sandstone
+//!    palace facade (`28×24`) + flanking leaning ruined pier in `StratifiedRedCanyon`, `GoldenSandDunes`,
+//!    and `AncientAqueductValley`.
+//! 3. Grand Multi-Arch Stone Aqueduct spanning canyons & coastal coves with flowing water channel.
+//! 4. Badlands Weathered Stone Monolith Pillars (Image 8) standing sentinel across crimson terraces.
+//! 5. Overgrown Mossy Courtyard Ruins, Desert Obelisk Complex, and Alpine Signal Watchtower.
 
 use vox_core::BiomeId;
 use vox_voxel::{CHUNK_SIZE, Chunk64, VoxelId};
 
 use crate::SEA_LEVEL;
 use crate::biomes::{evaluate_surface_height, sample_biome};
-use crate::noise::{hash_f32_2, hash_f32_3};
+use crate::noise::{fbm_2d, hash_f32_2, hash_f32_3};
 
-/// Fixed spawn-area Monolith Spire coordinates (iconic Hito 1 vista!).
-pub const SPAWN_MONOLITH_POS: [i64; 2] = [56, -44];
+/// Fixed spawn-area Grand Gothic Citadel Spire ("The Lift") coordinates beside the valley river.
+pub const SPAWN_MONOLITH_POS: [i64; 2] = [72, -56];
+/// Alias for [`SPAWN_MONOLITH_POS`].
+pub const SPAWN_CITADEL_POS: [i64; 2] = SPAWN_MONOLITH_POS;
 
-const MONOLITH_CELL: i64 = 384;
-const AQUEDUCT_CELL: i64 = 288;
-const RUINS_CELL: i64 = 224;
-const OBELISK_CELL: i64 = 256;
+const MONOLITH_CELL: i64 = 512;
+const ARCADE_CELL: i64 = 256;
+const AQUEDUCT_CELL: i64 = 320;
+const BADLANDS_PILLAR_CELL: i64 = 44;
+const RUINS_CELL: i64 = 240;
+const OBELISK_CELL: i64 = 288;
 const WATCHTOWER_CELL: i64 = 256;
 
 #[inline]
@@ -45,7 +54,31 @@ fn set_inside(
     }
 }
 
-/// Deterministic center inside a regional grid cell `(rx, rz)`.
+/// Exact mathematical Gothic pointed-arch SDF test!
+/// Returns `true` when local arch coordinates `(u, v)` (`u` horizontal from arch centerline,
+/// `v` height above arch sill) lie strictly inside a crisp pointed lancet arch of width `2 * half_span`,
+/// vertical jamb height `spring_h`, and pointed apex height `apex_h`.
+#[inline]
+pub fn inside_pointed_arch(u: f32, v: f32, half_span: f32, spring_h: f32, apex_h: f32) -> bool {
+    if v < 0.0 || v > apex_h {
+        return false;
+    }
+    let au = u.abs();
+    if au > half_span {
+        return false;
+    }
+    if v <= spring_h {
+        return true;
+    }
+    let rise = (apex_h - spring_h).max(0.5);
+    let r = (half_span * half_span + rise * rise) / (2.0 * half_span.max(0.25));
+    let arc_cx = half_span - r;
+    let dv = v - spring_h;
+    let du = au - arc_cx;
+    du * du + dv * dv < r * r
+}
+
+/// Deterministic anchor inside a regional grid cell `(rx, rz)`.
 #[inline]
 fn region_anchor(seed: u64, rx: i64, rz: i64, cell: i64, pad: i64, salt: u64) -> (i64, i64) {
     let span = (cell - pad * 2).max(1) as f32;
@@ -54,41 +87,151 @@ fn region_anchor(seed: u64, rx: i64, rz: i64, cell: i64, pad: i64, salt: u64) ->
     (rx * cell + jx, rz * cell + jz)
 }
 
-/// Fast O(1) check whether `(wx, wz)` lies inside any structure clearing so trees don't clip through walls.
+/// Fast O(1) bounding-box query for empty-sky chunk culling (`cy = 2..=3`):
+/// returns `true` if ANY monumental structure overlapping `(base_x..base_x+64, base_z..base_z+64)`
+/// could place voxels at or above `min_y`.
+pub fn chunk_has_structure_reaching_y(seed: u64, base_x: i64, base_z: i64, min_y: i64) -> bool {
+    if min_y >= 312 {
+        return false;
+    }
+
+    // 1a. Spawn Grand Gothic Citadel Spire (reaches y ~ 202, footprint includes -X buttress wing & fallen ruins)
+    let cx = SPAWN_MONOLITH_POS[0];
+    let cz = SPAWN_MONOLITH_POS[1];
+    if base_x + CHUNK_SIZE as i64 > cx - 72
+        && base_x <= cx + 22
+        && base_z + CHUNK_SIZE as i64 > cz - 22
+        && base_z <= cz + 38
+    {
+        return true;
+    }
+
+    // 1b. Regional Grand Gothic Citadel Spires
+    let min_rx = (base_x - 72).div_euclid(MONOLITH_CELL);
+    let max_rx = (base_x + CHUNK_SIZE as i64 + 22).div_euclid(MONOLITH_CELL);
+    let min_rz = (base_z - 22).div_euclid(MONOLITH_CELL);
+    let max_rz = (base_z + CHUNK_SIZE as i64 + 38).div_euclid(MONOLITH_CELL);
+    for rz in min_rz..=max_rz {
+        for rx in min_rx..=max_rx {
+            if hash_f32_2(rx, rz, seed ^ 0x1010_F001) <= 0.45 {
+                let (mx, mz) = region_anchor(seed, rx, rz, MONOLITH_CELL, 80, 0x1010_AAA1);
+                if base_x + CHUNK_SIZE as i64 > mx - 72
+                    && base_x <= mx + 22
+                    && base_z + CHUNK_SIZE as i64 > mz - 22
+                    && base_z <= mz + 38
+                    && matches!(
+                        sample_biome(seed, mx, mz),
+                        BiomeId::BirchWhisperForest | BiomeId::AncientAqueductValley
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. Alpine Watchtowers & Desert Obelisks/Arcades on elevated terrain (> 128)
+    if min_y < 292 {
+        let min_wx = (base_x - 20).div_euclid(WATCHTOWER_CELL);
+        let max_wx = (base_x + CHUNK_SIZE as i64 + 20).div_euclid(WATCHTOWER_CELL);
+        let min_wz = (base_z - 20).div_euclid(WATCHTOWER_CELL);
+        let max_wz = (base_z + CHUNK_SIZE as i64 + 20).div_euclid(WATCHTOWER_CELL);
+        for rz in min_wz..=max_wz {
+            for rx in min_wx..=max_wx {
+                let (tx, tz) = region_anchor(seed, rx, rz, WATCHTOWER_CELL, 36, 0x5050_EEE5);
+                if base_x + CHUNK_SIZE as i64 > tx - 10
+                    && base_x <= tx + 10
+                    && base_z + CHUNK_SIZE as i64 > tz - 10
+                    && base_z <= tz + 10
+                    && matches!(
+                        sample_biome(seed, tx, tz),
+                        BiomeId::AlpineSnowPeaks | BiomeId::MistyPineTaiga | BiomeId::FrozenIceSpires
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if min_y < 192 {
+        // Fallen Gothic Arcades & Desert Obelisks & Badlands Pillars on high red mesas (y up to ~175)
+        let min_ax = (base_x - 28).div_euclid(ARCADE_CELL);
+        let max_ax = (base_x + CHUNK_SIZE as i64 + 28).div_euclid(ARCADE_CELL);
+        let min_az = (base_z - 28).div_euclid(ARCADE_CELL);
+        let max_az = (base_z + CHUNK_SIZE as i64 + 28).div_euclid(ARCADE_CELL);
+        for rz in min_az..=max_az {
+            for rx in min_ax..=max_ax {
+                let (ax, az) = region_anchor(seed, rx, rz, ARCADE_CELL, 44, 0x6060_FAF6);
+                if base_x + CHUNK_SIZE as i64 > ax - 26
+                    && base_x <= ax + 26
+                    && base_z + CHUNK_SIZE as i64 > az - 20
+                    && base_z <= az + 20
+                    && matches!(
+                        sample_biome(seed, ax, az),
+                        BiomeId::StratifiedRedCanyon
+                            | BiomeId::GoldenSandDunes
+                            | BiomeId::AncientAqueductValley
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Fast O(1) check whether `(wx, wz)` lies inside any structure clearing so trees never clip through walls.
 pub fn is_in_structure_clearing(seed: u64, wx: i64, wz: i64) -> bool {
-    // 1. Spawn monolith clearing
-    if (wx - SPAWN_MONOLITH_POS[0]).abs() < 13 && (wz - SPAWN_MONOLITH_POS[1]).abs() < 13 {
+    // 1. Spawn Grand Gothic Citadel Spire clearing (32×32 tower + -X buttress wing + fallen ruins corridor!)
+    let dx0 = wx - SPAWN_MONOLITH_POS[0];
+    let dz0 = wz - SPAWN_MONOLITH_POS[1];
+    if (-38..=21).contains(&dx0) && (-21..=21).contains(&dz0) {
+        return true;
+    }
+    if (-68..=-18).contains(&dx0) && (6..=34).contains(&dz0) {
         return true;
     }
 
-    // 2. Regional monoliths
+    // 2. Regional Citadel Spires
     let (mrx, mrz) = (wx.div_euclid(MONOLITH_CELL), wz.div_euclid(MONOLITH_CELL));
-    let (mx, mz) = region_anchor(seed, mrx, mrz, MONOLITH_CELL, 48, 0x1010_AAA1);
-    if (wx - mx).abs() < 12 && (wz - mz).abs() < 12 {
+    let (mx, mz) = region_anchor(seed, mrx, mrz, MONOLITH_CELL, 80, 0x1010_AAA1);
+    let mdx = wx - mx;
+    let mdz = wz - mz;
+    if (-36..=20).contains(&mdx) && (-20..=20).contains(&mdz) {
         return true;
     }
 
-    // 3. Regional ruins
+    // 3. Fallen Gothic Arcade Ruins
+    let (arx, arz) = (wx.div_euclid(ARCADE_CELL), wz.div_euclid(ARCADE_CELL));
+    let (ax, az) = region_anchor(seed, arx, arz, ARCADE_CELL, 44, 0x6060_FAF6);
+    if (wx - ax).abs() < 24 && (wz - az).abs() < 16 {
+        return true;
+    }
+
+    // 4. Regional mossy ruins
     let (rrx, rrz) = (wx.div_euclid(RUINS_CELL), wz.div_euclid(RUINS_CELL));
     let (rx, rz) = region_anchor(seed, rrx, rrz, RUINS_CELL, 36, 0x3030_CCC3);
     if (wx - rx).abs() < 13 && (wz - rz).abs() < 13 {
         return true;
     }
 
-    // 4. Regional obelisk
+    // 5. Regional obelisk
     let (orx, orz) = (wx.div_euclid(OBELISK_CELL), wz.div_euclid(OBELISK_CELL));
     let (ox, oz) = region_anchor(seed, orx, orz, OBELISK_CELL, 36, 0x4040_DDD4);
     if (wx - ox).abs() < 12 && (wz - oz).abs() < 12 {
         return true;
     }
 
-    // 5. Regional watchtower
+    // 6. Regional watchtower
     let (wrx, wrz) = (wx.div_euclid(WATCHTOWER_CELL), wz.div_euclid(WATCHTOWER_CELL));
     let (tx, tz) = region_anchor(seed, wrx, wrz, WATCHTOWER_CELL, 36, 0x5050_EEE5);
     (wx - tx).abs() < 10 && (wz - tz).abs() < 10
 }
 
-/// Stamps all 5 monumental procedural structure types overlapping `chunk`.
+/// Stamps all monumental procedural structures overlapping `chunk`.
 pub fn stamp_structures_in_chunk(
     seed: u64,
     chunk: &mut Chunk64,
@@ -96,8 +239,8 @@ pub fn stamp_structures_in_chunk(
     base_y: i64,
     base_z: i64,
 ) {
-    // 1a. Iconic spawn-area Monolith Spire ("The Lift")
-    stamp_monolith_spire(
+    // 1a. Iconic spawn-area Grand Gothic Citadel Spire ("The Lift" — Images 1 & 3!)
+    stamp_gothic_citadel_spire(
         seed,
         chunk,
         base_x,
@@ -107,10 +250,10 @@ pub fn stamp_structures_in_chunk(
         SPAWN_MONOLITH_POS[1],
     );
 
-    // 1b. Regional Monolith Spires in BirchWhisperForest & AncientAqueductValley
-    stamp_regional(seed, base_x, base_z, MONOLITH_CELL, 14, |rx, rz| {
-        let (cx, cz) = region_anchor(seed, rx, rz, MONOLITH_CELL, 48, 0x1010_AAA1);
-        if (cx - SPAWN_MONOLITH_POS[0]).abs() < 96 && (cz - SPAWN_MONOLITH_POS[1]).abs() < 96 {
+    // 1b. Regional Grand Gothic Citadel Spires in BirchWhisperForest & AncientAqueductValley
+    stamp_regional(base_x, base_z, MONOLITH_CELL, 72, |rx, rz| {
+        let (cx, cz) = region_anchor(seed, rx, rz, MONOLITH_CELL, 80, 0x1010_AAA1);
+        if (cx - SPAWN_MONOLITH_POS[0]).abs() < 160 && (cz - SPAWN_MONOLITH_POS[1]).abs() < 160 {
             return;
         }
         if hash_f32_2(rx, rz, seed ^ 0x1010_F001) > 0.45 {
@@ -120,13 +263,26 @@ pub fn stamp_structures_in_chunk(
             sample_biome(seed, cx, cz),
             BiomeId::BirchWhisperForest | BiomeId::AncientAqueductValley
         ) {
-            stamp_monolith_spire(seed, chunk, base_x, base_y, base_z, cx, cz);
+            stamp_gothic_citadel_spire(seed, chunk, base_x, base_y, base_z, cx, cz);
         }
     });
 
-    // 2. Multi-Arch Coastal & Valley Aqueducts
-    stamp_regional(seed, base_x, base_z, AQUEDUCT_CELL, 52, |rx, rz| {
-        let (cx, cz) = region_anchor(seed, rx, rz, AQUEDUCT_CELL, 64, 0x2020_BBB2);
+    // 2. Monumental Fallen Gothic Arcade Ruins (Image 2!)
+    stamp_regional(base_x, base_z, ARCADE_CELL, 28, |rx, rz| {
+        let (cx, cz) = region_anchor(seed, rx, rz, ARCADE_CELL, 44, 0x6060_FAF6);
+        if matches!(
+            sample_biome(seed, cx, cz),
+            BiomeId::StratifiedRedCanyon
+                | BiomeId::GoldenSandDunes
+                | BiomeId::AncientAqueductValley
+        ) {
+            stamp_fallen_gothic_arcade(seed, chunk, base_x, base_y, base_z, cx, cz);
+        }
+    });
+
+    // 3. Grand Multi-Arch Stone Aqueducts
+    stamp_regional(base_x, base_z, AQUEDUCT_CELL, 60, |rx, rz| {
+        let (cx, cz) = region_anchor(seed, rx, rz, AQUEDUCT_CELL, 68, 0x2020_BBB2);
         if matches!(
             sample_biome(seed, cx, cz),
             BiomeId::AncientAqueductValley | BiomeId::CoastalSeaArches
@@ -136,8 +292,22 @@ pub fn stamp_structures_in_chunk(
         }
     });
 
-    // 3. Overgrown Mossy Ruins
-    stamp_regional(seed, base_x, base_z, RUINS_CELL, 16, |rx, rz| {
+    // 4. Weathered Badlands Stone Monolith Pillars (Image 8!)
+    stamp_regional(base_x, base_z, BADLANDS_PILLAR_CELL, 6, |rx, rz| {
+        if hash_f32_2(rx, rz, seed ^ 0xBAD1_7708) > 0.68 {
+            return;
+        }
+        let (cx, cz) = region_anchor(seed, rx, rz, BADLANDS_PILLAR_CELL, 8, 0xBAD1_5508);
+        if matches!(
+            sample_biome(seed, cx, cz),
+            BiomeId::StratifiedRedCanyon | BiomeId::GoldenSandDunes
+        ) {
+            stamp_badlands_monolith_pillar(seed, chunk, base_x, base_y, base_z, cx, cz, rx, rz);
+        }
+    });
+
+    // 5. Overgrown Mossy Ruins
+    stamp_regional(base_x, base_z, RUINS_CELL, 16, |rx, rz| {
         let (cx, cz) = region_anchor(seed, rx, rz, RUINS_CELL, 36, 0x3030_CCC3);
         if hash_f32_2(rx, rz, seed ^ 0x3030_F003) > 0.58 {
             return;
@@ -154,8 +324,8 @@ pub fn stamp_structures_in_chunk(
         }
     });
 
-    // 4. Desert Sandstone Obelisk
-    stamp_regional(seed, base_x, base_z, OBELISK_CELL, 14, |rx, rz| {
+    // 6. Desert Sandstone Obelisk Complex
+    stamp_regional(base_x, base_z, OBELISK_CELL, 14, |rx, rz| {
         let (cx, cz) = region_anchor(seed, rx, rz, OBELISK_CELL, 36, 0x4040_DDD4);
         if matches!(
             sample_biome(seed, cx, cz),
@@ -165,8 +335,8 @@ pub fn stamp_structures_in_chunk(
         }
     });
 
-    // 5. Alpine Watchtower
-    stamp_regional(seed, base_x, base_z, WATCHTOWER_CELL, 12, |rx, rz| {
+    // 7. Alpine Signal Watchtower
+    stamp_regional(base_x, base_z, WATCHTOWER_CELL, 12, |rx, rz| {
         let (cx, cz) = region_anchor(seed, rx, rz, WATCHTOWER_CELL, 36, 0x5050_EEE5);
         if matches!(
             sample_biome(seed, cx, cz),
@@ -179,7 +349,6 @@ pub fn stamp_structures_in_chunk(
 
 #[inline]
 fn stamp_regional(
-    _seed: u64,
     base_x: i64,
     base_z: i64,
     cell: i64,
@@ -198,9 +367,11 @@ fn stamp_regional(
 }
 
 // ---------------------------------------------------------------------------
-// Structure 1: Monolith Spire ("The Lift")
+// Structure 1: Grand Gothic Citadel Spire ("The Lift" — Images 1 & 3!)
+// 32×32 base, 4 stepped Gothic tiers rising ~144m high, pointed lancet arches,
+// sloping buttress wing, shattered crown + lift crane/chains & fallen trail ruins!
 // ---------------------------------------------------------------------------
-fn stamp_monolith_spire(
+fn stamp_gothic_citadel_spire(
     seed: u64,
     chunk: &mut Chunk64,
     base_x: i64,
@@ -209,92 +380,676 @@ fn stamp_monolith_spire(
     cx: i64,
     cz: i64,
 ) {
-    let half_w = 8i64;
-    if base_x + CHUNK_SIZE as i64 <= cx - half_w
-        || base_x > cx + half_w
-        || base_z + CHUNK_SIZE as i64 <= cz - half_w
-        || base_z > cz + half_w
+    // Quick outer XZ bounding check covering tower + -X buttress wing + fallen ruin trail
+    if base_x + CHUNK_SIZE as i64 <= cx - 72
+        || base_x > cx + 20
+        || base_z + CHUNK_SIZE as i64 <= cz - 20
+        || base_z > cz + 36
     {
         return;
     }
 
-    let ground = evaluate_surface_height(seed, cx, cz).max(SEA_LEVEL + 4);
-    let top = (ground + 46).min(123);
-    if base_y > top || base_y + CHUNK_SIZE as i64 <= ground - 10 {
+    let ground = evaluate_surface_height(seed, cx, cz).clamp(SEA_LEVEL + 4, 120);
+    let total_h = 166i64;
+    let top_y = (ground + total_h).min(308);
+
+    if base_y > top_y + 2 || base_y + CHUNK_SIZE as i64 <= ground - 16 {
         return;
     }
 
-    for wy in (ground - 10)..=top {
+    // --- Part A: Main 4-Tier Tapered Gothic Spire (`cx ± 17`, `cz ± 17`) ---
+    if base_x + CHUNK_SIZE as i64 > cx - 18
+        && base_x <= cx + 18
+        && base_z + CHUNK_SIZE as i64 > cz - 18
+        && base_z <= cz + 18
+    {
+        let y_start = (ground - 16).max(base_y);
+        let y_end = top_y.min(base_y + CHUNK_SIZE as i64 - 1);
+
+        for wy in y_start..=y_end {
+            let rel_y = wy - ground;
+
+            // Buried solid stepped foundation plinth anchored deeply into valley ground
+            if rel_y < 0 {
+                let foot_r = 16 + ((-rel_y) / 6).min(2);
+                for dz in -foot_r..=foot_r {
+                    let wz = cz + dz;
+                    if wz < base_z || wz >= base_z + CHUNK_SIZE as i64 {
+                        continue;
+                    }
+                    for dx in -foot_r..=foot_r {
+                        let wx = cx + dx;
+                        if wx < base_x || wx >= base_x + CHUNK_SIZE as i64 {
+                            continue;
+                        }
+                        let outer = dx.abs() == foot_r || dz.abs() == foot_r;
+                        let mat = if outer && hash_f32_3(wx, wy, wz, seed ^ 0xC17A_0001) > 0.45 {
+                            VoxelId::MOSS_STONE
+                        } else if outer {
+                            VoxelId::DARK_RUIN_BRICK
+                        } else {
+                            VoxelId::SLATE
+                        };
+                        set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                    }
+                }
+                continue;
+            }
+
+            // Tier geometry profile (4 monumental stepped Gothic setbacks, rising 166m above valley!):
+            // Tier 1: rel_y 0..42   -> half_w = 15 (31×31 core + buttresses to ±16)
+            // Tier 2: rel_y 42..88  -> half_w = 12 (25×25 core + pilasters to ±13)
+            // Tier 3: rel_y 88..132 -> half_w = 10 (21×21 core + cornice to ±11)
+            // Tier 4: rel_y 132..166 -> shattered ruined crown + NW needle pinnacle + crane lift!
+            let (half_w, tier) = if rel_y < 42 {
+                (15i64, 1u8)
+            } else if rel_y < 88 {
+                (12i64, 2u8)
+            } else if rel_y < 132 {
+                (10i64, 3u8)
+            } else {
+                (10i64, 4u8)
+            };
+
+            let is_cornice = matches!(rel_y, 41 | 42 | 87 | 88 | 131 | 132);
+            let scan_r = half_w + 2;
+
+            for dz in -scan_r..=scan_r {
+                let wz = cz + dz;
+                if wz < base_z || wz >= base_z + CHUNK_SIZE as i64 {
+                    continue;
+                }
+                for dx in -scan_r..=scan_r {
+                    let wx = cx + dx;
+                    if wx < base_x || wx >= base_x + CHUNK_SIZE as i64 {
+                        continue;
+                    }
+
+                    let adx = dx.abs();
+                    let adz = dz.abs();
+                    let cheb = adx.max(adz);
+                    let minor = adx.min(adz);
+
+                    // --- Tier 4: Shattered Ruined Crown + NW Jagged Pinnacle + Hanging Crane Lift (Image 3!) ---
+                    if tier == 4 {
+                        let crown_y = rel_y - 132; // 0..=34
+
+                        // Protruding cantilevered stone lift platform at rel_y = 149..150!
+                        if (149..=150).contains(&rel_y) && (-5..=3).contains(&dx) && (-5..=2).contains(&dz) {
+                            let edge = dx == -5 || dx == 3 || dz == -5 || dz == 2;
+                            let mat = if edge { VoxelId::LIMESTONE } else { VoxelId::RUIN_BRICK };
+                            set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                            continue;
+                        }
+
+                        // Twin vertical hanging chains descending from the lift platform!
+                        if rel_y < 149 && ((dx == 1 && dz == -1) || (dx == -1 && dz == 1)) {
+                            let link = if rel_y % 2 == 0 {
+                                VoxelId::DARK_RUIN_BRICK
+                            } else {
+                                VoxelId::SLATE
+                            };
+                            set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, link);
+                            continue;
+                        }
+
+                        // Wall shell of shattered crown (`half_w - 1 ..= half_w`)
+                        if cheb < half_w - 1 || cheb > half_w {
+                            continue;
+                        }
+
+                        // Compute asymmetric jagged ruin height around the perimeter:
+                        // NW corner (dx < 0, dz < 0) surges up into a sharp jagged pinnacle (up to +34)!
+                        // Opposite sides shatter into a rugged ruined bowl (+4..+13)!
+                        let nw_bias = ((-dx - dz) as f32 / (2.0 * half_w as f32)).clamp(-1.0, 1.0);
+                        let jagged_noise = fbm_2d(wx as f32 * 0.24, wz as f32 * 0.24, seed ^ 0xC17A_4404, 2);
+                        let micro_tooth = hash_f32_2(wx, wz, seed ^ 0xC17A_4405);
+
+                        let local_crown_limit = if nw_bias > 0.35 {
+                            let needle = ((nw_bias - 0.35) / 0.65).powf(1.35);
+                            10.0 + needle * 24.0 + jagged_noise * 4.5 + micro_tooth * 2.0
+                        } else {
+                            6.0 + (nw_bias + 1.0) * 3.8 + jagged_noise * 4.2 + micro_tooth * 2.8
+                        };
+
+                        if (crown_y as f32) <= local_crown_limit {
+                            let u = if adx >= adz { dz } else { dx };
+                            let upper_slit = nw_bias > 0.45
+                                && (3..=12).contains(&crown_y)
+                                && ((u.abs() - 4).abs() <= 1)
+                                && inside_pointed_arch((u.abs() - 4) as f32, (crown_y - 3) as f32, 1.3, 4.5, 8.5);
+                            if upper_slit && cheb == half_w {
+                                continue;
+                            }
+                            let mat = select_citadel_masonry(seed, wx, wy, wz, rel_y, cheb == half_w, false);
+                            set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                        }
+                        continue;
+                    }
+
+                    // --- Hanging twin chains & suspended lift cage inside hollow central shaft ---
+                    if cheb < half_w - 2 {
+                        // Chains hang all the way from lift deck (149) down to lift cage (36)
+                        if (36..149).contains(&rel_y) && ((dx == 1 && dz == -1) || (dx == -1 && dz == 1)) {
+                            let mat = if rel_y % 2 == 0 {
+                                VoxelId::DARK_RUIN_BRICK
+                            } else {
+                                VoxelId::SLATE
+                            };
+                            set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                            continue;
+                        }
+                        // Suspended wooden lift cage inside atrium at rel_y = 34..36
+                        if (34..=36).contains(&rel_y) && adx <= 2 && adz <= 2 {
+                            if rel_y == 34 {
+                                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::OAK_LOG);
+                            } else if rel_y == 35 && (adx == 2 || adz == 2) {
+                                let mat = if adx == 2 && adz == 2 {
+                                    VoxelId::LANTERN_WARM
+                                } else {
+                                    VoxelId::DARK_RUIN_BRICK
+                                };
+                                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                            }
+                            continue;
+                        }
+                        // Interior vaulted gallery walk ledges every 22 blocks
+                        if rel_y > 0 && rel_y % 22 == 0 && cheb >= half_w - 4 {
+                            set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::RUIN_BRICK);
+                        }
+                        // Ground cathedral paved floor
+                        if rel_y == 0 {
+                            let floor_mat = if (dx + dz) & 1 == 0 {
+                                VoxelId::LIMESTONE
+                            } else {
+                                VoxelId::RUIN_BRICK
+                            };
+                            set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, floor_mat);
+                        }
+                        continue;
+                    }
+
+                    // --- Projecting Horizontal Cornice Ledges & Dentils between Tiers ---
+                    if is_cornice {
+                        let cornice_r = half_w + 1;
+                        if cheb == cornice_r {
+                            let dentil_row = matches!(rel_y, 41 | 87 | 131);
+                            if !dentil_row || ((dx + dz) & 1 == 0) {
+                                let mat = if dentil_row {
+                                    VoxelId::ANCIENT_PILLAR
+                                } else {
+                                    VoxelId::LIMESTONE
+                                };
+                                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                            }
+                            continue;
+                        }
+                    }
+
+                    // --- Tier Transition Corner Pinnacles (on top of Tier 1 & Tier 2 setbacks) ---
+                    if (43..=52).contains(&rel_y) && adx >= 13 && adz >= 13 && adx <= 15 && adz <= 15 {
+                        let pin_h = rel_y - 43;
+                        let need = if pin_h < 4 { 13 } else if pin_h < 7 { 14 } else { 15 };
+                        if adx >= need && adz >= need {
+                            set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::ANCIENT_PILLAR);
+                        }
+                        continue;
+                    }
+                    if (89..=97).contains(&rel_y) && adx >= 11 && adz >= 11 && adx <= 12 && adz <= 12 {
+                        let pin_h = rel_y - 89;
+                        if pin_h < 5 || (adx == 12 && adz == 12) {
+                            set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::ANCIENT_PILLAR);
+                        }
+                        continue;
+                    }
+
+                    // --- Heavy Projecting Stepped Corner Buttresses & Vertical Wall Pilasters ---
+                    let is_corner_buttress = adx >= half_w - 1 && adz >= half_w - 1 && cheb <= half_w + 1;
+                    let is_pilaster = cheb == half_w + 1 && match tier {
+                        1 => minor == 7 || minor == 12,
+                        2 => minor == 4 || minor == 10,
+                        _ => minor == 5 || minor == 9,
+                    };
+
+                    if is_corner_buttress {
+                        let skip_outer_tip = cheb == half_w + 1 && match tier {
+                            1 => rel_y > 36,
+                            2 => rel_y > 82,
+                            _ => rel_y > 126,
+                        };
+                        if !skip_outer_tip {
+                            let mat = if rel_y % 8 == 0 {
+                                VoxelId::ANCIENT_PILLAR
+                            } else {
+                                select_citadel_masonry(seed, wx, wy, wz, rel_y, true, true)
+                            };
+                            set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                        }
+                        continue;
+                    }
+                    if is_pilaster {
+                        let mat = if rel_y % 6 == 0 {
+                            VoxelId::LIMESTONE
+                        } else {
+                            VoxelId::ANCIENT_PILLAR
+                        };
+                        set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                        continue;
+                    }
+
+                    // --- Main Wall Shell (`half_w - 2 ..= half_w`, 3 blocks thick for deep Gothic reveals!) ---
+                    if cheb < half_w - 2 || cheb > half_w {
+                        continue;
+                    }
+
+                    let wall_depth = half_w - cheb;
+                    let face_u = if adx >= adz { dz } else { dx };
+
+                    // Evaluate architectural Gothic pointed-arch cutouts for each tier!
+                    let carved_open = match tier {
+                        1 => {
+                            let portal_span = 5.4 - wall_depth as f32 * 0.55;
+                            let portal = inside_pointed_arch(
+                                face_u as f32,
+                                rel_y as f32,
+                                portal_span,
+                                11.5,
+                                22.5 - wall_depth as f32 * 0.6,
+                            );
+                            let side_u = (face_u.abs() - 10) as f32;
+                            let side_lancet = wall_depth <= 1
+                                && inside_pointed_arch(side_u, (rel_y - 7) as f32, 1.7, 6.5, 12.5);
+                            let trif_u = ((face_u + 15).rem_euclid(6) - 3) as f32;
+                            let trif_ok = face_u.abs() <= 12
+                                && wall_depth <= 1
+                                && inside_pointed_arch(trif_u, (rel_y - 27) as f32, 1.8, 5.5, 10.5);
+                            portal || side_lancet || trif_ok
+                        }
+                        2 => {
+                            let story_v = if rel_y < 65 { rel_y - 45 } else { rel_y - 67 };
+                            let bay_center = if face_u < -3 {
+                                -7
+                            } else if face_u > 3 {
+                                7
+                            } else {
+                                0
+                            };
+                            let u_loc = (face_u - bay_center) as f32;
+                            let span = 2.6 - wall_depth as f32 * 0.35;
+                            face_u.abs() <= 10
+                                && inside_pointed_arch(u_loc, story_v as f32, span, 9.5, 17.0 - wall_depth as f32 * 0.5)
+                        }
+                        _ => {
+                            // Tier 3 (Image 3 iconic upper gallery!):
+                            // Two stacked rows (`rel_y = 92..109` & `112..128`) of 4 rhythmic tall pointed lancet arches!
+                            let story_v = if rel_y < 111 { rel_y - 92 } else { rel_y - 112 };
+                            let bay_centers = [-6i64, -2, 2, 6];
+                            let mut min_u = 99.0f32;
+                            for &bc in &bay_centers {
+                                let d = (face_u - bc).abs() as f32;
+                                if d < min_u {
+                                    min_u = d;
+                                }
+                            }
+                            let span = 1.65 - wall_depth as f32 * 0.25;
+                            face_u.abs() <= 8
+                                && inside_pointed_arch(min_u, story_v as f32, span, 8.5, 15.0 - wall_depth as f32 * 0.4)
+                        }
+                    };
+
+                    if carved_open {
+                        continue;
+                    }
+
+                    if tier == 1 && wall_depth == 2 && rel_y == 10 && face_u.abs() == 6 {
+                        set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::LANTERN_WARM);
+                        continue;
+                    }
+
+                    let is_stringcourse = matches!(rel_y, 25 | 65 | 110);
+                    let mat = if is_stringcourse && wall_depth == 0 {
+                        VoxelId::LIMESTONE
+                    } else {
+                        select_citadel_masonry(seed, wx, wy, wz, rel_y, wall_depth == 0, wall_depth == 2)
+                    };
+                    set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                }
+            }
+        }
+    }
+
+    // --- Part B: Iconic Sloping Stepped Gothic Buttress Wing (`-X` flank, Image 1!) ---
+    if base_x + CHUNK_SIZE as i64 > cx - 36
+        && base_x <= cx - 14
+        && base_z + CHUNK_SIZE as i64 > cz - 10
+        && base_z <= cz + 10
+    {
+        for dx in -35i64..=-15 {
+            let wx = cx + dx;
+            if wx < base_x || wx >= base_x + CHUNK_SIZE as i64 {
+                continue;
+            }
+            // Progress from outer foot (0.0) up to tower flank (1.0)
+            let t = ((dx + 35) as f32 / 20.0).clamp(0.0, 1.0);
+            // Stepped cathedral flying-buttress slope rising from +4 up to +50!
+            let wing_top_rel = (4.0 + (t * 6.0).floor() * 7.5 + (t * 46.0 - (t * 6.0).floor() * 7.5).max(0.0) * 0.45) as i64;
+            let half_z = (8.0 - (1.0 - t) * 2.5).round() as i64;
+
+            for dz in -half_z..=half_z {
+                let wz = cz + dz;
+                if wz < base_z || wz >= base_z + CHUNK_SIZE as i64 {
+                    continue;
+                }
+                let col_h = evaluate_surface_height(seed, wx, wz);
+                let y0 = (col_h - 4).min(ground - 6).max(base_y);
+                let y1 = (ground + wing_top_rel).min(base_y + CHUNK_SIZE as i64 - 1);
+                let is_side = dz.abs() == half_z;
+
+                for wy in y0..=y1 {
+                    let rel_y = wy - ground;
+                    // Pointed Gothic arcade tunnels carved underneath the sloping buttress wing!
+                    let bay_u = ((dx + 35).rem_euclid(6) - 3) as f32;
+                    let arch_void = !is_side
+                        && dz.abs() <= half_z - 2
+                        && rel_y >= 1
+                        && rel_y < wing_top_rel - 4
+                        && inside_pointed_arch(bay_u, (rel_y - 1) as f32, 1.9, 5.0, (wing_top_rel - 6).min(12) as f32);
+                    if arch_void {
+                        continue;
+                    }
+                    let mat = select_citadel_masonry(seed, wx, wy, wz, rel_y.max(0), is_side, false);
+                    set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                }
+            }
+        }
+    }
+
+    // --- Part C: Fallen / Collapsed Ruined Stone Tower Segments Trailing Along Valley Floor (Image 1!) ---
+    const FALLEN_SEGMENTS: [(i64, i64, i64, i64, i64); 6] = [
+        (-24, 10, 5, 4, 7),
+        (-33, 14, 6, 4, 8),
+        (-42, 17, 5, 5, 6),
+        (-50, 21, 6, 4, 7),
+        (-58, 25, 5, 4, 6),
+        (-65, 28, 4, 3, 5),
+    ];
+
+    for (idx, &(ox, oz, hx, hz, seg_h)) in FALLEN_SEGMENTS.iter().enumerate() {
+        let sx = cx + ox;
+        let sz = cz + oz;
+        if base_x + CHUNK_SIZE as i64 <= sx - hx - 2
+            || base_x > sx + hx + 2
+            || base_z + CHUNK_SIZE as i64 <= sz - hz - 2
+            || base_z > sz + hz + 2
+        {
+            continue;
+        }
+        let seg_ground = evaluate_surface_height(seed, sx, sz).max(SEA_LEVEL);
+        if base_y > seg_ground + seg_h + 3 || base_y + CHUNK_SIZE as i64 <= seg_ground - 4 {
+            continue;
+        }
+
+        for dz in -hz..=hz {
+            let wz = sz + dz;
+            if wz < base_z || wz >= base_z + CHUNK_SIZE as i64 {
+                continue;
+            }
+            for dx in -hx..=hx {
+                let wx = sx + dx;
+                if wx < base_x || wx >= base_x + CHUNK_SIZE as i64 {
+                    continue;
+                }
+                // Slight diagonal tilt like toppled masonry chunks!
+                let tilt_y = ((dx + dz) / 3) * if idx & 1 == 0 { 1 } else { -1 };
+                let top_seg = seg_ground + seg_h + tilt_y;
+                let wear = hash_f32_2(wx, wz, seed ^ 0xFA11_0001);
+                let wall = dx.abs() == hx || dz.abs() == hz;
+
+                let y0 = (seg_ground - 3).max(base_y);
+                let y1 = top_seg.min(base_y + CHUNK_SIZE as i64 - 1);
+                for wy in y0..=y1 {
+                    let dy = wy - seg_ground;
+                    // Hollow broken arch core inside each tumbled segment
+                    if !wall && dy > 1 && dy < seg_h - 1 && dx.abs() < hx - 1 && dz.abs() < hz - 1 {
+                        continue;
+                    }
+                    if wy == top_seg && wear > 0.62 {
+                        continue;
+                    }
+                    let mat = if dy <= 1 && wear > 0.38 {
+                        VoxelId::MOSS_STONE
+                    } else if wall && (wy % 3 == 0) {
+                        VoxelId::LIMESTONE
+                    } else if wear < 0.22 {
+                        VoxelId::DARK_RUIN_BRICK
+                    } else {
+                        VoxelId::RUIN_BRICK
+                    };
+                    set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                }
+            }
+        }
+    }
+}
+
+/// Art-directed weathered Gothic masonry material selector for the Grand Citadel Spire.
+#[inline]
+fn select_citadel_masonry(
+    seed: u64,
+    wx: i64,
+    wy: i64,
+    wz: i64,
+    rel_y: i64,
+    is_outer: bool,
+    is_inner: bool,
+) -> VoxelId {
+    let wear = hash_f32_3(wx, wy, wz, seed ^ 0xC17A_D00D);
+    if rel_y <= 10 && wear > (0.42 + rel_y as f32 * 0.045) {
+        return VoxelId::MOSS_STONE;
+    }
+    if is_inner {
+        return if wear < 0.45 {
+            VoxelId::DARK_RUIN_BRICK
+        } else {
+            VoxelId::SLATE
+        };
+    }
+    if is_outer {
+        if (wy % 9 == 0 && wear > 0.25) || wear > 0.78 {
+            VoxelId::LIMESTONE
+        } else if wear < 0.14 {
+            VoxelId::DARK_RUIN_BRICK
+        } else if wear < 0.24 {
+            VoxelId::STONE
+        } else {
+            VoxelId::RUIN_BRICK
+        }
+    } else if wear < 0.30 {
+        VoxelId::DARK_RUIN_BRICK
+    } else {
+        VoxelId::RUIN_BRICK
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structure 2: Monumental Fallen Gothic Arcade Ruins (Image 2!)
+// Colossal carved sandstone triple-pointed-arch facade + leaning massive pier!
+// ---------------------------------------------------------------------------
+fn stamp_fallen_gothic_arcade(
+    seed: u64,
+    chunk: &mut Chunk64,
+    base_x: i64,
+    base_y: i64,
+    base_z: i64,
+    cx: i64,
+    cz: i64,
+) {
+    if base_x + CHUNK_SIZE as i64 <= cx - 26
+        || base_x > cx + 26
+        || base_z + CHUNK_SIZE as i64 <= cz - 14
+        || base_z > cz + 14
+    {
+        return;
+    }
+
+    let ground = evaluate_surface_height(seed, cx, cz);
+    if ground <= SEA_LEVEL + 2 || ground > 165 {
+        return;
+    }
+    let facade_h = 25i64;
+    if base_y > ground + facade_h + 6 || base_y + CHUNK_SIZE as i64 <= ground - 8 {
+        return;
+    }
+
+    let biome = sample_biome(seed, cx, cz);
+    let (body_mat, trim_mat, dark_mat) = match biome {
+        BiomeId::StratifiedRedCanyon => (
+            VoxelId::RED_SANDSTONE,
+            VoxelId::TERRACOTTA_OCHRE,
+            VoxelId::TERRACOTTA_BROWN,
+        ),
+        BiomeId::GoldenSandDunes => (
+            VoxelId::SANDSTONE,
+            VoxelId::TERRACOTTA_OCHRE,
+            VoxelId::TERRACOTTA_BROWN,
+        ),
+        _ => (
+            VoxelId::LIMESTONE,
+            VoxelId::ANCIENT_PILLAR,
+            VoxelId::DARK_RUIN_BRICK,
+        ),
+    };
+
+    // --- 2a. Grand Leaning Triple-Pointed-Arch Wall Facade (`u in -14..=14`, `v in 0..=24`, thick 5) ---
+    for dy in -6..=facade_h {
+        let wy = ground + dy;
         if wy < base_y || wy >= base_y + CHUNK_SIZE as i64 {
             continue;
         }
-        let rel_y = wy - ground;
-        let progress = (rel_y.max(0) as f32 / 46.0).clamp(0.0, 1.0);
-        let r = (7.0 - progress * 2.5).round() as i64;
+        // Subtle monumental fallen tilt (leaning 1 block every 6 vertical blocks!)
+        let lean_x = dy.max(0) / 6;
 
-        for dz in -r..=r {
-            for dx in -r..=r {
-                // Solid buried foundation below ground level
-                if rel_y < 0 {
-                    if dx.abs() <= r && dz.abs() <= r {
-                        let mat = if (dx.abs() == r || dz.abs() == r) && (wy & 1 == 0) {
-                            VoxelId::MOSS_STONE
-                        } else {
-                            VoxelId::DARK_RUIN_BRICK
-                        };
-                        set_inside(chunk, base_x, base_y, base_z, cx + dx, wy, cz + dz, mat);
+        for u in -14i64..=14 {
+            let wx = cx + u + lean_x;
+            if wx < base_x || wx >= base_x + CHUNK_SIZE as i64 {
+                continue;
+            }
+            for thick in -2i64..=2 {
+                let wz = cz + thick;
+                if wz < base_z || wz >= base_z + CHUNK_SIZE as i64 {
+                    continue;
+                }
+                let is_face = thick.abs() == 2;
+                let is_mid = thick.abs() == 1;
+
+                // Buried foundation
+                if dy < 0 {
+                    set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, body_mat);
+                    continue;
+                }
+
+                // Upper story (`dy = 11..23`): 3 monumental Gothic pointed arches with nested sub-arch tracery!
+                if (11..=23).contains(&dy) {
+                    let arch_centers = [-9i64, 0, 9];
+                    let mut min_au = 99.0f32;
+                    for &ac in &arch_centers {
+                        let d = (u - ac).abs() as f32;
+                        if d < min_au {
+                            min_au = d;
+                        }
                     }
-                    continue;
-                }
+                    let v = (dy - 11) as f32;
+                    let in_outer_arch = inside_pointed_arch(min_au, v, 3.6, 4.5, 11.2);
+                    let in_inner_void = inside_pointed_arch(min_au, v, 2.7, 4.0, 9.6);
+                    // Nested double sub-arches inside the grand pointed arch (Image 2!)
+                    let sub_u = (min_au - 1.35).abs();
+                    let in_sub_arch = inside_pointed_arch(sub_u, v, 1.05, 2.2, 4.8);
 
-                let edge_x = dx.abs() == r;
-                let edge_z = dz.abs() == r;
-                let is_pillar = dx.abs() >= r - 1 && dz.abs() >= r - 1;
-                let floor_mod = rel_y % 12;
-                let is_floor = floor_mod == 0 && dx.abs() < r && dz.abs() < r;
-
-                // Vaulted monumental arches open on all 4 facades each story
-                let arch_open = !is_pillar
-                    && (3..=9).contains(&floor_mod)
-                    && (dx.abs() <= 2 || dz.abs() <= 2);
-
-                let solid_wall = (edge_x || edge_z) && !arch_open;
-                if !solid_wall && !is_floor && !is_pillar {
-                    continue;
-                }
-
-                // Natural upper-crown weathering & erosion
-                let wear = hash_f32_3(cx + dx, wy, cz + dz, seed ^ 0xD00D_0001);
-                if progress > 0.72 && wear > (1.16 - progress * 0.68) {
-                    continue;
-                }
-
-                let mat = if wy <= ground + 5 && wear > 0.44 {
-                    VoxelId::MOSS_STONE
-                } else if is_pillar && floor_mod % 4 == 0 {
-                    VoxelId::ANCIENT_PILLAR
-                } else if is_pillar {
-                    VoxelId::SLATE
-                } else if is_floor && dx == 0 && dz == 0 {
-                    if (rel_y / 12) % 2 == 0 {
-                        VoxelId::LANTERN_WARM
-                    } else {
-                        VoxelId::GLOW_MUSHROOM_CYAN
+                    if is_face && in_outer_arch {
+                        continue; // Deeply recessed outer archivolt reveal
                     }
-                } else if wear < 0.18 {
-                    VoxelId::DARK_RUIN_BRICK
+                    if is_mid && in_inner_void && !in_sub_arch {
+                        // Keep tympanum spandrel solid above sub-arches, carve sub-arch openings!
+                        if v < 5.0 {
+                            continue;
+                        }
+                    }
+                    if thick == 0 && in_sub_arch {
+                        continue; // Daylight right through the nested pointed sub-arches!
+                    }
+                }
+
+                // Lower story (`dy = 1..9`): deeply recessed ornamental architectural wall panels!
+                if (1..=9).contains(&dy) && is_face {
+                    let panel_u = (u + 14).rem_euclid(7);
+                    let in_panel = (1..=5).contains(&panel_u) && (2..=8).contains(&dy);
+                    if in_panel {
+                        continue; // Carves recessed shadow panels into the outer facade face!
+                    }
+                }
+
+                // Projecting mid-wall 3D dentil frieze (`dy = 10`) & top crenellated parapet (`dy = 24..25`)
+                if (dy == facade_h && ((u & 1) != 0 || !is_face))
+                    || (dy == 10 && is_face && (u & 1) != 0)
+                {
+                    continue;
+                }
+                let mat = if dy == 10 || dy == 23 {
+                    trim_mat
+                } else if (dy % 4 == 0) || (is_mid && (1..=9).contains(&dy)) {
+                    dark_mat
                 } else {
-                    VoxelId::RUIN_BRICK
+                    body_mat
                 };
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+            }
+        }
+    }
 
-                set_inside(chunk, base_x, base_y, base_z, cx + dx, wy, cz + dz, mat);
+    // --- 2b. Flanking Leaning Massive Ruined Tower Pier (`cx - 21`, leaning right against the arcade!) ---
+    let pier_x = cx - 20;
+    let pier_h = 26i64;
+    for dy in -5..=pier_h {
+        let wy = ground + dy;
+        if wy < base_y || wy >= base_y + CHUNK_SIZE as i64 {
+            continue;
+        }
+        // Pronounced dramatic lean toward the arcade (`+X`) just like Image 2!
+        let lean_x = (dy.max(0) * 2) / 7;
+        for dz in -4i64..=4 {
+            let wz = cz + dz;
+            if wz < base_z || wz >= base_z + CHUNK_SIZE as i64 {
+                continue;
+            }
+            for dx in -3i64..=3 {
+                let wx = pier_x + dx + lean_x;
+                if wx < base_x || wx >= base_x + CHUNK_SIZE as i64 {
+                    continue;
+                }
+                let edge = dx.abs() == 3 || dz.abs() == 4;
+                let wear = hash_f32_3(wx, wy, wz, seed ^ 0xFA12_0002);
+                if dy > pier_h - 4 && wear > 0.62 {
+                    continue;
+                }
+                // Carved recessed decorative wall bands on pier face
+                if edge && dy > 2 && dy % 6 == 3 && dx.abs() <= 1 && dz.abs() <= 2 {
+                    continue;
+                }
+                let mat = if dy % 6 == 0 {
+                    trim_mat
+                } else if wear < 0.22 {
+                    dark_mat
+                } else {
+                    body_mat
+                };
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
             }
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Structure 2: Multi-Arch Coastal / Valley Aqueduct
+// Structure 3: Grand Multi-Arch Stone Aqueduct (108m span, soaring arches + water channel)
 // ---------------------------------------------------------------------------
 #[allow(clippy::too_many_arguments)]
 fn stamp_multi_arch_aqueduct(
@@ -307,7 +1062,7 @@ fn stamp_multi_arch_aqueduct(
     cz: i64,
     along_x: bool,
 ) {
-    let half_len = 42i64; // 85 blocks long (7 sweeping stone arches!)
+    let half_len = 54i64; // 109 blocks long (9 sweeping arches!)
     let half_w = 3i64;
 
     let (min_x, max_x, min_z, max_z) = if along_x {
@@ -325,23 +1080,20 @@ fn stamp_multi_arch_aqueduct(
     }
 
     let center_h = evaluate_surface_height(seed, cx, cz);
-    let deck_y = (center_h.max(SEA_LEVEL) + 18).min(94);
-    if base_y > deck_y + 4 || base_y + CHUNK_SIZE as i64 <= SEA_LEVEL - 14 {
+    let deck_y = (center_h.max(SEA_LEVEL) + 26).min(156);
+    if base_y > deck_y + 4 || base_y + CHUNK_SIZE as i64 <= SEA_LEVEL - 16 {
         return;
     }
 
-    const BAY: i64 = 12; // 12-block arch spacing
-    const ARCH_R: f32 = 4.2;
+    const BAY: i64 = 12;
 
     for s in -half_len..=half_len {
         let local_bay = (s + half_len) % BAY;
         let is_pier = local_bay <= 1 || local_bay >= BAY - 1;
-        let arch_dx = (local_bay as f32) - (BAY as f32 * 0.5);
+        let arch_u = (local_bay as f32) - (BAY as f32 * 0.5);
 
-        // Natural weathered collapse near one random outer section
         let span_wear = hash_f32_2(cx + s / 4, cz, seed ^ 0xA00E_0002);
-        let ruined_gap = s.abs() > half_len - 7 && span_wear > 0.62;
-        if ruined_gap {
+        if s.abs() > half_len - 8 && span_wear > 0.64 {
             continue;
         }
 
@@ -366,15 +1118,14 @@ fn stamp_multi_arch_aqueduct(
             let is_channel_wall = w.abs() == 2;
             let is_water_lane = w.abs() <= 1;
 
-            // Piers extend seamlessly all the way down into valley floor or seabed!
             if is_pier && w.abs() <= 2 {
                 let start_y = min_y.max(base_y);
                 let end_y = (deck_y - 1).min(base_y + CHUNK_SIZE as i64 - 1);
                 for wy in start_y..=end_y {
                     let wear = hash_f32_3(wx, wy, wz, seed ^ 0xA00E_0102);
-                    let mat = if wy <= SEA_LEVEL + 3 && wear > 0.35 {
+                    let mat = if wy <= SEA_LEVEL + 4 && wear > 0.35 {
                         VoxelId::MOSS_STONE
-                    } else if w.abs() == 2 && (wy % 5 == 0) {
+                    } else if w.abs() == 2 && (wy % 6 == 0) {
                         VoxelId::ANCIENT_PILLAR
                     } else if wear < 0.20 {
                         VoxelId::DARK_RUIN_BRICK
@@ -384,15 +1135,15 @@ fn stamp_multi_arch_aqueduct(
                     set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
                 }
             } else if !is_pier && w.abs() <= 2 {
-                // Semicircular vaulted arch spandrel right under the aqueduct deck
-                let arch_center_y = deck_y - 6;
-                let start_y = (arch_center_y).max(base_y);
+                // Pointed Gothic/Roman arch spandrel right under the aqueduct deck
+                let arch_base_y = deck_y - 11;
+                let start_y = arch_base_y.max(base_y);
                 let end_y = (deck_y - 1).min(base_y + CHUNK_SIZE as i64 - 1);
                 for wy in start_y..=end_y {
-                    let dy = (wy - arch_center_y) as f32;
-                    let dist = (arch_dx * arch_dx + dy * dy).sqrt();
-                    if dist >= ARCH_R {
-                        let mat = if dist < ARCH_R + 1.1 {
+                    let v = (wy - arch_base_y) as f32;
+                    if !inside_pointed_arch(arch_u, v, 4.3, 3.0, 9.2) {
+                        let rim = inside_pointed_arch(arch_u, v, 5.2, 3.0, 10.2);
+                        let mat = if rim {
                             VoxelId::ANCIENT_PILLAR
                         } else {
                             VoxelId::RUIN_BRICK
@@ -402,15 +1153,14 @@ fn stamp_multi_arch_aqueduct(
                 }
             }
 
-            // Aqueduct upper deck, parapets, flowing water trough, and pier lanterns
             if !is_outer {
                 set_inside(chunk, base_x, base_y, base_z, wx, deck_y, wz, VoxelId::RUIN_BRICK);
                 if is_channel_wall {
                     let p_wear = hash_f32_3(wx, deck_y + 1, wz, seed ^ 0xA00E_0202);
-                    if p_wear > 0.14 {
+                    if p_wear > 0.12 {
                         set_inside(chunk, base_x, base_y, base_z, wx, deck_y + 1, wz, VoxelId::RUIN_BRICK);
                     }
-                    if p_wear > 0.38 {
+                    if p_wear > 0.36 {
                         let top_mat = if p_wear > 0.80 {
                             VoxelId::MOSS_STONE
                         } else {
@@ -425,15 +1175,99 @@ fn stamp_multi_arch_aqueduct(
                     set_inside(chunk, base_x, base_y, base_z, wx, deck_y + 1, wz, VoxelId::WATER);
                 }
             } else if is_pier && local_bay == 0 {
-                // Decorative cornice buttress on pier outer edges
                 set_inside(chunk, base_x, base_y, base_z, wx, deck_y, wz, VoxelId::ANCIENT_PILLAR);
+                set_inside(chunk, base_x, base_y, base_z, wx, deck_y - 1, wz, VoxelId::ANCIENT_PILLAR);
             }
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Structure 3: Overgrown Mossy Ruins (Forest / Jungle Courtyard Temple)
+// Structure 4: Badlands Weathered Dark Stone Monolith Pillars (Image 8!)
+// Slender dark basalt/slate sentinel columns on stepped plinths across red terraces!
+// ---------------------------------------------------------------------------
+#[allow(clippy::too_many_arguments)]
+fn stamp_badlands_monolith_pillar(
+    seed: u64,
+    chunk: &mut Chunk64,
+    base_x: i64,
+    base_y: i64,
+    base_z: i64,
+    cx: i64,
+    cz: i64,
+    rx: i64,
+    rz: i64,
+) {
+    if base_x + CHUNK_SIZE as i64 <= cx - 3
+        || base_x > cx + 3
+        || base_z + CHUNK_SIZE as i64 <= cz - 3
+        || base_z > cz + 3
+    {
+        return;
+    }
+
+    let ground = evaluate_surface_height(seed, cx, cz);
+    if ground <= SEA_LEVEL + 2 || ground > 165 {
+        return;
+    }
+
+    // Prefer flat terrace shelves (not vertical step cliffs)
+    let hx = evaluate_surface_height(seed, cx + 2, cz);
+    let hz = evaluate_surface_height(seed, cx, cz + 2);
+    if (hx - ground).abs().max((hz - ground).abs()) > 2 {
+        return;
+    }
+
+    let pillar_h = 10 + (hash_f32_2(rx, rz, seed ^ 0xBAD1_9908) * 10.0) as i64;
+    if base_y > ground + pillar_h + 2 || base_y + CHUNK_SIZE as i64 <= ground - 4 {
+        return;
+    }
+
+    let thick_shaft = hash_f32_2(rx, rz, seed ^ 0xBAD1_AA08) > 0.65;
+
+    // Stepped dark stone 3×3 plinth base gripping terrace surface
+    for dz in -1i64..=1 {
+        for dx in -1i64..=1 {
+            let corner = dx.abs() == 1 && dz.abs() == 1;
+            let top_plinth = if corner { ground + 1 } else { ground + 2 };
+            for wy in (ground - 2)..=top_plinth {
+                let mat = if wy == top_plinth {
+                    VoxelId::DARK_RUIN_BRICK
+                } else {
+                    VoxelId::BASALT
+                };
+                set_inside(chunk, base_x, base_y, base_z, cx + dx, wy, cz + dz, mat);
+            }
+        }
+    }
+
+    // Slender weathered monolith column (`2×2` or `1×1`) rising cleanly above the crimson shelf!
+    for dy in 3..=pillar_h {
+        let wy = ground + dy;
+        if wy < base_y || wy >= base_y + CHUNK_SIZE as i64 {
+            continue;
+        }
+        let mat = if dy == pillar_h || dy % 5 == 0 {
+            VoxelId::DARK_RUIN_BRICK
+        } else if (dy & 1) == 0 {
+            VoxelId::BASALT
+        } else {
+            VoxelId::SLATE
+        };
+        if thick_shaft && dy <= pillar_h - 3 {
+            for dz in 0..=1 {
+                for dx in 0..=1 {
+                    set_inside(chunk, base_x, base_y, base_z, cx + dx, wy, cz + dz, mat);
+                }
+            }
+        } else {
+            set_inside(chunk, base_x, base_y, base_z, cx, wy, cz, mat);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structure 5: Overgrown Mossy Courtyard Temple Ruins
 // ---------------------------------------------------------------------------
 fn stamp_mossy_ruins(
     seed: u64,
@@ -454,14 +1288,13 @@ fn stamp_mossy_ruins(
     }
 
     let ground = evaluate_surface_height(seed, cx, cz);
-    if ground <= SEA_LEVEL + 2 || ground > 86 {
+    if ground <= SEA_LEVEL + 2 || ground > 145 {
         return;
     }
-    if base_y > ground + 16 || base_y + CHUNK_SIZE as i64 <= ground - 6 {
+    if base_y > ground + 18 || base_y + CHUNK_SIZE as i64 <= ground - 6 {
         return;
     }
 
-    // Stepped mossy temple plinth blended deeply into terrain
     for dz in -9..=9 {
         for dx in -9..=9 {
             let wx = cx + dx;
@@ -488,7 +1321,6 @@ fn stamp_mossy_ruins(
         }
     }
 
-    // Fluted ruined colonnade pillars & weathered arch lintels
     let pillar_coords: [(i64, i64); 12] = [
         (-7, -7),
         (-2, -7),
@@ -507,7 +1339,7 @@ fn stamp_mossy_ruins(
     for &(px, pz) in &pillar_coords {
         let wx = cx + px;
         let wz = cz + pz;
-        let ph = 5 + (hash_f32_2(wx, wz, seed ^ 0x3010_0103) * 8.0) as i64;
+        let ph = 6 + (hash_f32_2(wx, wz, seed ^ 0x3010_0103) * 9.0) as i64;
         for dy in 1..=ph {
             let mat = if dy == 1 || dy == ph {
                 VoxelId::MOSS_STONE
@@ -516,13 +1348,11 @@ fn stamp_mossy_ruins(
             };
             set_inside(chunk, base_x, base_y, base_z, wx, ground + 1 + dy, wz, mat);
         }
-        // Creeping vine leaf tuft on broken pillar top
         if hash_f32_2(wx, wz, seed ^ 0x3010_0203) > 0.45 {
             set_inside(chunk, base_x, base_y, base_z, wx, ground + 2 + ph, wz, VoxelId::LEAVES_JUNGLE);
         }
     }
 
-    // Surviving north lintel archway
     for dx in -7..=7 {
         let wear = hash_f32_2(cx + dx, cz - 7, seed ^ 0x3010_0303);
         if wear > 0.25 {
@@ -531,11 +1361,10 @@ fn stamp_mossy_ruins(
             } else {
                 VoxelId::RUIN_BRICK
             };
-            set_inside(chunk, base_x, base_y, base_z, cx + dx, ground + 10, cz - 7, mat);
+            set_inside(chunk, base_x, base_y, base_z, cx + dx, ground + 11, cz - 7, mat);
         }
     }
 
-    // Central glowing mossy shrine altar
     for dz in -1..=1 {
         for dx in -1..=1 {
             set_inside(chunk, base_x, base_y, base_z, cx + dx, ground + 2, cz + dz, VoxelId::DARK_RUIN_BRICK);
@@ -546,7 +1375,7 @@ fn stamp_mossy_ruins(
 }
 
 // ---------------------------------------------------------------------------
-// Structure 4: Desert Sandstone Obelisk (`GoldenSandDunes` / `StratifiedRedCanyon`)
+// Structure 6: Desert Sandstone Obelisk Complex
 // ---------------------------------------------------------------------------
 fn stamp_desert_obelisk(
     seed: u64,
@@ -567,10 +1396,10 @@ fn stamp_desert_obelisk(
     }
 
     let ground = evaluate_surface_height(seed, cx, cz);
-    if ground <= SEA_LEVEL + 1 || ground > 84 {
+    if ground <= SEA_LEVEL + 1 || ground > 165 {
         return;
     }
-    let obelisk_h = 30i64;
+    let obelisk_h = 38i64;
     if base_y > ground + obelisk_h + 4 || base_y + CHUNK_SIZE as i64 <= ground - 8 {
         return;
     }
@@ -587,7 +1416,6 @@ fn stamp_desert_obelisk(
         VoxelId::TERRACOTTA_OCHRE
     };
 
-    // Stepped terraced desert plaza with deep foundation
     for dz in -8i64..=8 {
         for dx in -8i64..=8 {
             let cheb = dx.abs().max(dz.abs());
@@ -613,35 +1441,32 @@ fn stamp_desert_obelisk(
         }
     }
 
-    // 4 flanking desert braziers
     for &(bx, bz) in &[(-6, -6), (6, -6), (-6, 6), (6, 6)] {
         set_inside(chunk, base_x, base_y, base_z, cx + bx, ground + 2, cz + bz, VoxelId::ANCIENT_PILLAR);
         set_inside(chunk, base_x, base_y, base_z, cx + bx, ground + 3, cz + bz, VoxelId::ANCIENT_PILLAR);
         set_inside(chunk, base_x, base_y, base_z, cx + bx, ground + 4, cz + bz, VoxelId::LANTERN_WARM);
     }
 
-    // Sleek tapered 30-block sandstone obelisk shaft + pyramidion tip
     for dy in 1..=obelisk_h {
         let wy = ground + 2 + dy;
-        let r: i64 = if dy <= 7 {
+        let r: i64 = if dy <= 9 {
             2
-        } else if dy <= 24 {
+        } else if dy <= 31 {
             1
         } else {
             0
         };
         for dz in -r..=r {
             for dx in -r..=r {
-                // Slight wind erosion on upper edges
                 let wear = hash_f32_3(cx + dx, wy, cz + dz, seed ^ 0x0BE1_0004);
-                if dy > 16 && r >= 1 && dx.abs() == r && dz.abs() == r && wear > 0.86 {
+                if dy > 20 && r >= 1 && dx.abs() == r && dz.abs() == r && wear > 0.86 {
                     continue;
                 }
                 let mat = if dy >= obelisk_h - 2 {
                     VoxelId::LANTERN_WARM
-                } else if dy % 6 == 0 {
+                } else if dy % 7 == 0 {
                     trim_mat
-                } else if dy == 1 || dy == 8 {
+                } else if dy == 1 || dy == 10 {
                     VoxelId::ANCIENT_PILLAR
                 } else {
                     body_mat
@@ -653,7 +1478,7 @@ fn stamp_desert_obelisk(
 }
 
 // ---------------------------------------------------------------------------
-// Structure 5: Alpine Watchtower (`AlpineSnowPeaks` / `MistyPineTaiga` / `FrozenIceSpires`)
+// Structure 7: Alpine Signal Watchtower (up to 195m peaks!)
 // ---------------------------------------------------------------------------
 fn stamp_alpine_watchtower(
     seed: u64,
@@ -674,21 +1499,20 @@ fn stamp_alpine_watchtower(
     }
 
     let ground = evaluate_surface_height(seed, cx, cz);
-    if ground <= SEA_LEVEL + 4 || ground > 92 {
+    if ground <= SEA_LEVEL + 6 || ground > 258 {
         return;
     }
-    let tower_h = 24i64;
-    if base_y > ground + tower_h + 6 || base_y + CHUNK_SIZE as i64 <= ground - 12 {
+    let tower_h = 28i64;
+    if base_y > ground + tower_h + 6 || base_y + CHUNK_SIZE as i64 <= ground - 14 {
         return;
     }
 
-    // Deep fortified foundation anchored into steep mountain slopes
     for dz in -5..=5 {
         for dx in -5..=5 {
             let wx = cx + dx;
             let wz = cz + dz;
             let col_h = evaluate_surface_height(seed, wx, wz);
-            let min_y = (col_h - 4).min(ground - 6);
+            let min_y = (col_h - 4).min(ground - 8);
             for wy in min_y..=ground {
                 let mat = if (wx + wz + wy) & 3 == 0 {
                     VoxelId::DARK_RUIN_BRICK
@@ -700,7 +1524,6 @@ fn stamp_alpine_watchtower(
         }
     }
 
-    // Main stone keep walls (radius 4) with arrow slits & interior floors
     for dy in 1..=(tower_h - 4) {
         let wy = ground + dy;
         let r = 4i64;
@@ -708,11 +1531,9 @@ fn stamp_alpine_watchtower(
             for dx in -r..=r {
                 let is_wall = dx.abs() == r || dz.abs() == r;
                 let is_corner = dx.abs() == r && dz.abs() == r;
-                let is_floor = dy % 6 == 0 && dx.abs() < r && dz.abs() < r;
-
-                // Narrow arrow slits & doorway at ground floor
-                let doorway = dy <= 3 && dz == r && dx.abs() <= 1;
-                let slit = !is_corner && (dy % 6 == 3 || dy % 6 == 4) && (dx == 0 || dz == 0);
+                let is_floor = dy % 7 == 0 && dx.abs() < r && dz.abs() < r;
+                let doorway = dy <= 4 && dz == r && inside_pointed_arch(dx as f32, dy as f32, 1.4, 2.0, 4.2);
+                let slit = !is_corner && (dy % 7 == 3 || dy % 7 == 4) && (dx == 0 || dz == 0);
                 if (is_wall && !doorway && !slit) || is_floor {
                     let mat = if is_floor {
                         VoxelId::PINE_LOG
@@ -729,17 +1550,13 @@ fn stamp_alpine_watchtower(
         }
     }
 
-    // Cantilevered timber observation gallery & snow-capped crenellations
     let deck_y = ground + tower_h - 3;
     for dz in -5i64..=5 {
         for dx in -5i64..=5 {
             let cheb = dx.abs().max(dz.abs());
-            // Floor of lookout deck
             set_inside(chunk, base_x, base_y, base_z, cx + dx, deck_y, cz + dz, VoxelId::PINE_LOG);
             if cheb == 5 {
-                // Battlement wall
                 set_inside(chunk, base_x, base_y, base_z, cx + dx, deck_y + 1, cz + dz, VoxelId::DARK_RUIN_BRICK);
-                // Alternating merlons dusted with alpine snow
                 if (dx + dz) & 1 == 0 {
                     set_inside(chunk, base_x, base_y, base_z, cx + dx, deck_y + 2, cz + dz, VoxelId::SLATE);
                     set_inside(chunk, base_x, base_y, base_z, cx + dx, deck_y + 3, cz + dz, VoxelId::SNOW);
@@ -748,7 +1565,6 @@ fn stamp_alpine_watchtower(
         }
     }
 
-    // Blazing alpine signal fire beacon visible across snowy mountain ridges!
     for dz in -1..=1 {
         for dx in -1..=1 {
             set_inside(chunk, base_x, base_y, base_z, cx + dx, deck_y + 1, cz + dz, VoxelId::BASALT);

@@ -1,11 +1,14 @@
 //! Fast infinite asynchronous `ChunkStreamer` powered by `rayon` worker threads
 //! and `crossbeam_channel`:
-//! - Instant startup via parallel sync core (`sync_core_radius = 2`, <150 ms).
-//! - Continuous background streaming up to `render_distance_chunks` sorted by
-//!   `(distance - frustum_bonus)` so chunks in front of the camera always load first.
-//! - Automatic unloading of distant chunks outside `render_distance + unload_margin`.
-//! - Early worker-side out-of-range pruning during fast flight and O(1) epoch cancellation
-//!   on world reset / biome teleport so stale tasks never waste CPU.
+//! - Full 576-block vertical world range `Y = -256 .. +320` (`cy = -4..=4`, 9 vertical `64³` layers).
+//! - **Dynamic 3D Vertical Streaming Window** for ZERO surface FPS loss:
+//!   - Surface (`camera_y >= 16`): streams `cy = 0..=4` (plus `cy = -1` only within `dist <= 2`);
+//!     NEVER wastes CPU/RAM/GPU on deep `-256..-64` (`cy = -4..-2`) layers while exploring the surface!
+//!   - Underground (`camera_y < 16`): smoothly tracks `(camera_cy - 2).max(min_chunk_y)..=(camera_cy + 2).min(max_chunk_y)`
+//!     so descending into `-112` abyssal caverns & `-224` magma chambers streams seamlessly while unloading distant surface sky.
+//! - Supports an outer LOD4 mega-horizon ring (`lod4_extra_chunks`) beyond `render_distance_chunks`,
+//!   always prioritizing inner high-detail chunks ahead of distant horizon mountains.
+//! - Instant startup via parallel sync core (`sync_core_radius = 2`, <150 ms thanks to `<0.05 ms` empty-sky culling).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -17,24 +20,30 @@ use rayon::prelude::*;
 use vox_core::ChunkPos;
 use vox_voxel::{CHUNK_SIZE, Chunk64};
 
-use crate::{BaselineGenerator, WorldGenerator};
+use crate::{BaselineGenerator, WORLD_MAX_CHUNK_Y, WORLD_MIN_CHUNK_Y, WorldGenerator};
+
+/// Surface vs underground vertical streaming threshold in world meters.
+pub const SURFACE_CAMERA_Y_THRESHOLD: f32 = 16.0;
 
 /// Configuration for `ChunkStreamer`.
 #[derive(Debug, Clone)]
 pub struct StreamerConfig {
-    /// Horizontal chunk radius synchronously generated on boot/teleport (`2` = 5×5×2 = 50 chunks).
+    /// Horizontal chunk radius synchronously generated on boot/teleport (`2` = 5×5 columns).
     pub sync_core_radius: i32,
-    /// Horizontal streaming render distance in chunks (`4..=14`).
+    /// Horizontal inner streaming render distance in chunks (`2..=20`, Full + LOD2 rings).
     pub render_distance_chunks: i32,
-    /// Minimum vertical chunk coordinate (inclusive, default `0` -> y = 0).
+    /// Extra outer horizontal ring radius beyond `render_distance_chunks` streamed for LOD4 mega-horizons
+    /// (`0` disables outer ring for universal Low preset; default `4` reaches 1.2–1.8+ km vistas!).
+    pub lod4_extra_chunks: i32,
+    /// Minimum vertical chunk coordinate (inclusive, default `-4` -> `y = -256`).
     pub min_chunk_y: i32,
-    /// Maximum vertical chunk coordinate (inclusive, default `1` -> y = 128).
+    /// Maximum vertical chunk coordinate (inclusive, default `4` -> `y = +320`).
     pub max_chunk_y: i32,
     /// Maximum concurrent background chunk generation tasks in flight.
     pub max_in_flight: usize,
     /// Priority bonus (in chunk units) applied to chunks directly ahead of camera look direction.
     pub frustum_bonus: f32,
-    /// Extra ring margin beyond `render_distance_chunks` before unloading a chunk (default `2`).
+    /// Extra ring margin beyond `render_distance_chunks + lod4_extra_chunks` before unloading a chunk (default `2`).
     pub unload_margin: i32,
     /// Number of background worker threads (`0` = auto based on CPU cores).
     pub worker_threads: usize,
@@ -45,9 +54,10 @@ impl Default for StreamerConfig {
         Self {
             sync_core_radius: 2,
             render_distance_chunks: 8,
-            min_chunk_y: 0,
-            max_chunk_y: 1,
-            max_in_flight: 24,
+            lod4_extra_chunks: 4,
+            min_chunk_y: WORLD_MIN_CHUNK_Y,
+            max_chunk_y: WORLD_MAX_CHUNK_Y,
+            max_in_flight: 32,
             frustum_bonus: 3.5,
             unload_margin: 2,
             worker_threads: 0,
@@ -60,36 +70,47 @@ impl Default for StreamerConfig {
 pub struct StreamUpdate {
     /// Newly generated chunks ready to insert into the world map & mesh.
     pub loaded: Vec<Chunk64>,
-    /// Chunk coordinates outside `render_distance + unload_margin` that should be unloaded from CPU & GPU.
+    /// Chunk coordinates outside the active 3D horizontal+vertical window that should be unloaded from CPU & GPU.
     pub unloaded: Vec<ChunkPos>,
 }
 
-/// Shared live camera bounds so worker threads can drop queued chunks left far behind during fast flight.
+/// Shared live 3D camera bounds so worker threads drop queued chunks left far behind during fast flight/descent.
 struct StreamBounds {
     center_cx: AtomicI32,
     center_cz: AtomicI32,
     unload_radius_sq: AtomicI32,
+    min_unload_cy: AtomicI32,
+    max_unload_cy: AtomicI32,
 }
 
 impl StreamBounds {
-    fn new(unload_radius: i32) -> Self {
+    fn new(unload_radius: i32, min_cy: i32, max_cy: i32) -> Self {
         Self {
             center_cx: AtomicI32::new(0),
             center_cz: AtomicI32::new(0),
             unload_radius_sq: AtomicI32::new(unload_radius * unload_radius),
+            min_unload_cy: AtomicI32::new(min_cy),
+            max_unload_cy: AtomicI32::new(max_cy),
         }
     }
 
     #[inline]
-    fn update(&self, cx: i32, cz: i32, unload_radius: i32) {
+    fn update(&self, cx: i32, cz: i32, unload_radius: i32, min_cy: i32, max_cy: i32) {
         self.center_cx.store(cx, Ordering::Relaxed);
         self.center_cz.store(cz, Ordering::Relaxed);
         self.unload_radius_sq
             .store(unload_radius * unload_radius, Ordering::Relaxed);
+        self.min_unload_cy.store(min_cy, Ordering::Relaxed);
+        self.max_unload_cy.store(max_cy, Ordering::Relaxed);
     }
 
     #[inline]
     fn is_within_unload_range(&self, pos: ChunkPos) -> bool {
+        let min_cy = self.min_unload_cy.load(Ordering::Relaxed);
+        let max_cy = self.max_unload_cy.load(Ordering::Relaxed);
+        if pos.0.y < min_cy || pos.0.y > max_cy {
+            return false;
+        }
         let dx = pos.0.x - self.center_cx.load(Ordering::Relaxed);
         let dz = pos.0.z - self.center_cz.load(Ordering::Relaxed);
         let r_sq = self.unload_radius_sq.load(Ordering::Relaxed);
@@ -110,10 +131,10 @@ pub struct ChunkStreamer {
     in_flight: HashSet<ChunkPos>,
     /// Reusable scratch buffer to avoid per-frame allocations during candidate discovery.
     candidates_buf: Vec<(f32, ChunkPos)>,
-    /// Cached `(center_cx, center_cz, render_distance)` of the last unload pass.
-    last_unload_key: Option<(i32, i32, i32)>,
-    /// Cached `(center_cx, center_cz, render_distance)` once every chunk in range is loaded/in-flight.
-    settled_key: Option<(i32, i32, i32)>,
+    /// Cached `(center_cx, center_cz, vertical_band_key, render_distance, lod4_extra)` of the last unload pass.
+    last_unload_key: Option<(i32, i32, i32, i32, i32)>,
+    /// Cached key once every chunk in the active 3D window is loaded/in-flight.
+    settled_key: Option<(i32, i32, i32, i32, i32)>,
 }
 
 impl ChunkStreamer {
@@ -125,7 +146,6 @@ impl ChunkStreamer {
             let avail = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4);
-            // Friendly scaling from dual-core laptops (1 worker) up to high-core desktops (max 8).
             match avail {
                 0..=2 => 1,
                 3..=4 => 2,
@@ -141,7 +161,10 @@ impl ChunkStreamer {
             .expect("build rayon chunk streamer thread pool");
 
         let (tx, rx) = unbounded();
-        let unload_r = config.render_distance_chunks + config.unload_margin;
+        let unload_r =
+            config.render_distance_chunks + config.lod4_extra_chunks.max(0) + config.unload_margin;
+        let min_cy = config.min_chunk_y;
+        let max_cy = config.max_chunk_y;
 
         Self {
             generator,
@@ -150,10 +173,10 @@ impl ChunkStreamer {
             tx,
             rx,
             epoch: Arc::new(AtomicU64::new(1)),
-            bounds: Arc::new(StreamBounds::new(unload_r)),
+            bounds: Arc::new(StreamBounds::new(unload_r, min_cy, max_cy)),
             loaded: HashSet::new(),
             in_flight: HashSet::new(),
-            candidates_buf: Vec::with_capacity(512),
+            candidates_buf: Vec::with_capacity(1024),
             last_unload_key: None,
             settled_key: None,
         }
@@ -184,9 +207,62 @@ impl ChunkStreamer {
         self.loaded.contains(&pos)
     }
 
+    /// Total horizontal chunk radius streamed (inner render distance + outer LOD4 horizon ring).
+    #[inline]
+    pub fn total_stream_radius(&self) -> i32 {
+        self.config.render_distance_chunks + self.config.lod4_extra_chunks.max(0)
+    }
+
+    /// Computes the dynamic vertical chunk window `(min_cy, max_cy)` for a column at offset `(dx, dz)`
+    /// relative to the camera at world height `camera_y`:
+    /// - Surface (`camera_y >= 16.0`): streams `cy = 0..=4`, plus `cy = -1` ONLY within `dist <= 2` (`dx² + dz² <= 4`).
+    /// - Underground (`camera_y < 16.0`): smoothly shifts window to `(camera_cy - 2).max(min_chunk_y)..=(camera_cy + 2).min(max_chunk_y)`.
+    #[inline]
+    pub fn active_chunk_y_range(&self, camera_y: f32, dx: i32, dz: i32) -> (i32, i32) {
+        let cfg_min = self.config.min_chunk_y;
+        let cfg_max = self.config.max_chunk_y;
+        if camera_y >= SURFACE_CAMERA_Y_THRESHOLD {
+            let near_underground = dx * dx + dz * dz <= 4;
+            let lo = if near_underground { -1 } else { 0 };
+            (lo.max(cfg_min).min(cfg_max), cfg_max)
+        } else {
+            let camera_cy = (camera_y.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
+            let lo = (camera_cy - 2).max(cfg_min);
+            let hi = (camera_cy + 2).min(cfg_max);
+            (lo.min(hi), hi)
+        }
+    }
+
+    /// Computes the vertical unload bounds `(min_unload_cy, max_unload_cy)` (including subtle hysteresis
+    /// so hovering near `y = 16` never thrashes chunks).
+    #[inline]
+    fn active_unload_y_bounds(&self, camera_y: f32) -> (i32, i32) {
+        let cfg_min = self.config.min_chunk_y;
+        let cfg_max = self.config.max_chunk_y;
+        if camera_y >= SURFACE_CAMERA_Y_THRESHOLD {
+            ((-1).max(cfg_min), cfg_max)
+        } else {
+            let camera_cy = (camera_y.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
+            let lo = (camera_cy - 3).max(cfg_min);
+            let hi = (camera_cy + 3).min(cfg_max);
+            (lo.min(hi), hi)
+        }
+    }
+
+    /// Discrete key representing the active vertical streaming band (changes only when entering/leaving
+    /// underground or changing underground `cy`).
+    #[inline]
+    fn vertical_band_key(camera_y: f32) -> i32 {
+        if camera_y >= SURFACE_CAMERA_Y_THRESHOLD {
+            100
+        } else {
+            (camera_y.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32
+        }
+    }
+
     /// Updates horizontal render distance dynamically (e.g., from in-game ESC Settings).
     pub fn set_render_distance(&mut self, render_distance_chunks: i32) {
-        let clamped = render_distance_chunks.clamp(2, 16);
+        let clamped = render_distance_chunks.clamp(2, 20);
         if self.config.render_distance_chunks != clamped {
             self.config.render_distance_chunks = clamped;
             self.last_unload_key = None;
@@ -194,8 +270,17 @@ impl ChunkStreamer {
         }
     }
 
-    /// Cancels all in-flight work, clears loaded tracking, and switches to a new world generator
-    /// (e.g., on seed regeneration).
+    /// Updates the outer LOD4 mega-horizon ring width (`0` disables outer ring for Low preset).
+    pub fn set_lod4_extra_chunks(&mut self, lod4_extra_chunks: i32) {
+        let clamped = lod4_extra_chunks.clamp(0, 12);
+        if self.config.lod4_extra_chunks != clamped {
+            self.config.lod4_extra_chunks = clamped;
+            self.last_unload_key = None;
+            self.settled_key = None;
+        }
+    }
+
+    /// Cancels all in-flight work, clears loaded tracking, and switches to a new world generator.
     pub fn reset(&mut self, generator: Arc<dyn WorldGenerator>) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.generator = generator;
@@ -206,19 +291,22 @@ impl ChunkStreamer {
         while self.rx.try_recv().is_ok() {}
     }
 
-    /// Synchronously generates the immediate core around `center_world` (`sync_core_radius`, default 2)
-    /// in parallel on the worker pool so the client can render the first playable frame in `<150 ms`.
+    /// Synchronously generates the immediate 3D core around `center_world` (`sync_core_radius`, default 2)
+    /// using the dynamic vertical window so boot & biome teleports complete in `<150 ms`!
     pub fn generate_sync_core(&mut self, center_world: Vec3) -> Vec<Chunk64> {
         let center_cx = (center_world.x.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
         let center_cz = (center_world.z.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
         let r = self.config.sync_core_radius.max(0);
-        let unload_r = self.config.render_distance_chunks + self.config.unload_margin;
-        self.bounds.update(center_cx, center_cz, unload_r);
+        let unload_r = self.total_stream_radius() + self.config.unload_margin;
+        let (min_unload_cy, max_unload_cy) = self.active_unload_y_bounds(center_world.y);
+        self.bounds
+            .update(center_cx, center_cz, unload_r, min_unload_cy, max_unload_cy);
 
         let mut coords = Vec::new();
         for dz in -r..=r {
             for dx in -r..=r {
-                for cy in self.config.min_chunk_y..=self.config.max_chunk_y {
+                let (min_cy, max_cy) = self.active_chunk_y_range(center_world.y, dx, dz);
+                for cy in min_cy..=max_cy {
                     let pos = ChunkPos::new(center_cx + dx, cy, center_cz + dz);
                     if !self.loaded.contains(&pos) {
                         coords.push(pos);
@@ -228,10 +316,12 @@ impl ChunkStreamer {
         }
 
         // Order nearest-first before returning so caller meshes center chunks immediately.
+        let center_cy = (center_world.y.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
         coords.sort_by_key(|p| {
             let dx = p.0.x - center_cx;
             let dz = p.0.z - center_cz;
-            (dx * dx + dz * dz, p.0.y)
+            let dy = (p.0.y - center_cy).abs();
+            (dx * dx + dz * dz, dy, p.0.y)
         });
 
         let generator = Arc::clone(&self.generator);
@@ -252,10 +342,11 @@ impl ChunkStreamer {
         chunks
     }
 
-    /// Advances async streaming for the current frame:
+    /// Advances async 3D streaming for the current frame:
     /// 1. Collects up to `max_completed_per_frame` finished chunks from worker threads (0 = unlimited).
-    /// 2. Unloads all chunks outside `render_distance_chunks + unload_margin` when the camera cell changes.
-    /// 3. Dispatches the highest-priority missing chunks sorted by `(distance - frustum_bonus)`.
+    /// 2. Unloads chunks outside the active horizontal+vertical 3D window when the camera cell/band changes.
+    /// 3. Dispatches highest-priority missing chunks (inner rings first, then outer LOD4 horizon ring),
+    ///    strictly respecting the dynamic 3D vertical window for zero surface FPS overhead!
     pub fn update(
         &mut self,
         camera_pos: Vec3,
@@ -266,12 +357,18 @@ impl ChunkStreamer {
 
         let center_cx = (camera_pos.x.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
         let center_cz = (camera_pos.z.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
+        let center_cy = (camera_pos.y.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
+        let v_band = Self::vertical_band_key(camera_pos.y);
         let rd = self.config.render_distance_chunks;
-        let key = (center_cx, center_cz, rd);
+        let lod4_extra = self.config.lod4_extra_chunks.max(0);
+        let total_r = rd + lod4_extra;
+        let key = (center_cx, center_cz, v_band, rd, lod4_extra);
         let current_epoch = self.epoch.load(Ordering::Acquire);
-        let unload_radius = rd + self.config.unload_margin;
+        let unload_radius = total_r + self.config.unload_margin;
         let unload_radius_sq = unload_radius * unload_radius;
-        self.bounds.update(center_cx, center_cz, unload_radius);
+        let (min_unload_cy, max_unload_cy) = self.active_unload_y_bounds(camera_pos.y);
+        self.bounds
+            .update(center_cx, center_cz, unload_radius, min_unload_cy, max_unload_cy);
 
         // 1. Drain completed chunks from background workers (bounded per frame for zero stutter).
         let limit = if max_completed_per_frame == 0 {
@@ -289,14 +386,18 @@ impl ChunkStreamer {
                     }
                     self.in_flight.remove(&pos);
                     let Some(chunk) = maybe_chunk else {
-                        // Dropped early by worker because camera flew past unload range.
                         pruned_any_in_flight = true;
                         continue;
                     };
-                    // Skip if camera moved past unload range while this chunk was generating.
                     let dx = pos.0.x - center_cx;
                     let dz = pos.0.z - center_cz;
-                    if dx * dx + dz * dz > unload_radius_sq {
+                    let out_of_horiz = dx * dx + dz * dz > unload_radius_sq;
+                    let out_of_vert = pos.0.y < min_unload_cy
+                        || pos.0.y > max_unload_cy
+                        || (camera_pos.y >= SURFACE_CAMERA_Y_THRESHOLD
+                            && pos.0.y < 0
+                            && dx * dx + dz * dz > 9);
+                    if out_of_horiz || out_of_vert {
                         pruned_any_in_flight = true;
                         continue;
                     }
@@ -311,18 +412,23 @@ impl ChunkStreamer {
             self.settled_key = None;
         }
 
-        // 2. Unload distant chunks beyond `render_distance_chunks + unload_margin`
-        //    (only scans `self.loaded` when the camera chunk or render distance changed).
+        // 2. Unload chunks outside the active horizontal+vertical 3D window.
         if self.last_unload_key != Some(key) {
             self.last_unload_key = Some(key);
             self.loaded.retain(|&pos| {
                 let dx = pos.0.x - center_cx;
                 let dz = pos.0.z - center_cz;
-                if dx * dx + dz * dz > unload_radius_sq {
+                let horiz_ok = dx * dx + dz * dz <= unload_radius_sq;
+                let vert_ok = pos.0.y >= min_unload_cy
+                    && pos.0.y <= max_unload_cy
+                    && !(camera_pos.y >= SURFACE_CAMERA_Y_THRESHOLD
+                        && pos.0.y < 0
+                        && dx * dx + dz * dz > 9);
+                if horiz_ok && vert_ok {
+                    true
+                } else {
                     update.unloaded.push(pos);
                     false
-                } else {
-                    true
                 }
             });
             if !update.unloaded.is_empty() {
@@ -330,12 +436,11 @@ impl ChunkStreamer {
             }
         }
 
-        // Fast path: all chunks within render distance at this cell are already loaded/in-flight.
         if self.settled_key == Some(key) {
             return update;
         }
 
-        // 3. Schedule highest-priority missing chunks up to `max_in_flight`.
+        // 3. Schedule highest-priority missing chunks inside the dynamic 3D window.
         let available_slots = self.config.max_in_flight.saturating_sub(self.in_flight.len());
         if available_slots == 0 {
             return update;
@@ -348,8 +453,9 @@ impl ChunkStreamer {
             Vec3::new(0.0, 0.0, -1.0)
         };
 
-        let r = rd.max(1);
+        let r = total_r.max(1);
         let r_sq = (r as f32 + 0.5) * (r as f32 + 0.5);
+        let inner_r_f = rd as f32 + 0.5;
         let frustum_bonus = self.config.frustum_bonus;
 
         self.candidates_buf.clear();
@@ -365,16 +471,21 @@ impl ChunkStreamer {
                 } else {
                     1.0
                 };
-                // Prioritize chunks directly ahead of camera frustum (`distance - frustum_bonus`).
-                let base_priority = dist - frustum_bonus * align;
+                let outer_ring_penalty = if dist > inner_r_f { 6.0 } else { 0.0 };
+                let base_priority = dist + outer_ring_penalty - frustum_bonus * align;
 
-                for cy in self.config.min_chunk_y..=self.config.max_chunk_y {
+                let (min_cy, max_cy) = self.active_chunk_y_range(camera_pos.y, dx, dz);
+                for cy in min_cy..=max_cy {
                     let pos = ChunkPos::new(center_cx + dx, cy, center_cz + dz);
                     if self.loaded.contains(&pos) || self.in_flight.contains(&pos) {
                         continue;
                     }
-                    // Slight preference for lower terrain layer (cy == 0) so ground appears first.
-                    let y_bias = (cy - self.config.min_chunk_y) as f32 * 0.15;
+                    // Prioritize chunks closest to player's vertical layer first (ground `cy=0,1` on surface, `camera_cy` underground).
+                    let y_bias = if camera_pos.y >= SURFACE_CAMERA_Y_THRESHOLD {
+                        if cy < 0 { 1.2 } else { cy as f32 * 0.22 }
+                    } else {
+                        (cy - center_cy).abs() as f32 * 0.35
+                    };
                     self.candidates_buf.push((base_priority + y_bias, pos));
                 }
             }

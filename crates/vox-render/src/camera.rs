@@ -12,8 +12,9 @@ use crate::CameraMode;
 /// Plano cercano estándar para proyección perspectiva infinita Reversed-Z.
 pub const PERSPECTIVE_NEAR: f32 = 0.15;
 /// Rango ortográfico Reversed-Z para modo Isométrico (`near -> 1.0`, `far -> 0.0`).
-pub const ISO_NEAR: f32 = -300.0;
-pub const ISO_FAR: f32 = 1400.0;
+/// Ampliado para enmarcar torres monumentales de 150-200 m sin recorte cercano/lejano.
+pub const ISO_NEAR: f32 = -420.0;
+pub const ISO_FAR: f32 = 1800.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct CameraInput {
@@ -280,7 +281,7 @@ impl DualCamera {
             }
             CameraMode::Isometric => {
                 let pitch = 35.264_f32.to_radians();
-                let dist = 260.0;
+                let dist = 340.0;
                 let (sy, cy) = self.iso_yaw.sin_cos();
                 let (sp, cp) = pitch.sin_cos();
                 let offset = Vec3::new(cy * cp, sp, sy * cp) * dist;

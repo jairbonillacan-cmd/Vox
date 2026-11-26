@@ -1,17 +1,18 @@
-//! Renderer principal de Vox v2.1 sobre `wgpu 24` (Backend Vulkan nativo + fallback universal DX12/GL).
+//! Renderer principal de Vox v3 sobre `wgpu 24` (Backend Vulkan nativo + fallback universal DX12/GL).
 //!
 //! Orden de pasadas por frame (con bypass real de coste cero para opciones desactivadas):
-//! 0. **Compute RTGI Probes Multi-Rebote (`rtgi_probes.wgsl`)**: omitido completamente si `probe_gi_enabled == false`.
+//! 0. **Compute RTGI Probes Multi-Rebote (`rtgi_probes.wgsl`, 192 m verticales)**: omitido si `probe_gi_enabled == false`.
 //! 1. **Depth-Only Pre-Pass (`depth_prepass.wgsl`, cero fragment shader)** ordenado **front-to-back**
-//!    sobre el buffer Reversed-Z MSAA (`Depth32Float`) para opacos + follaje -> 0% overdraw en DDA/RTGI!
+//!    sobre el buffer Reversed-Z MSAA (`Depth32Float`) para opacos + follaje interior -> 0% overdraw en DDA/RTGI!
 //! 2. **Main HDR MSAA Pass (`Rgba16Float`, `1x / 2x / 4x`, `LoadOp::Load` sobre Reversed-Z)**:
-//!    - Terreno opaco + follaje PBR (`voxel.wgsl`, `depth_write: false, depth_compare: Equal`).
-//!    - Cielo físico Rayleigh/Mie + estrellas + aurora (`sky.wgsl`, `z = 0.0`, `depth_compare: Equal`).
-//!    - Agua ligera directa (`water.wgsl::fs_low`) cuando `water_quality == Low` (0 copias, 0 depth resolve!).
+//!    - Terreno opaco + follaje interior PBR (`voxel.wgsl::fs_main`, `depth_write: false, depth_compare: Equal`).
+//!    - Flora 3D cruzada alpha-cutout y penachos plumosos exteriores (`voxel.wgsl::fs_flora`, `cull_mode: None`, `depth_write: true`).
+//!    - Cielo físico Rayleigh/Mie + atardeceres magenta + estrellas + aurora (`sky.wgsl`, `z = 0.0`, `depth_compare: Equal`).
+//!    - Agua ligera directa (`water.wgsl::fs_low`) cuando `water_quality == Low` (0 copias, 0 depth resolve, 0 DDA!).
 //!    - Nubes macro voxelizadas `16×16` (`clouds.wgsl`) y líneas 3D (`lines.wgsl`).
-//! 3. **Depth Resolve + Snapshot + Agua Refractiva Beer-Lambert (`water.wgsl::fs_main`)** solo si hay agua visible y calidad `Medium/High`.
+//! 3. **Depth Resolve compartido (si MSAA > 1 y agua High/Med o volumétricos activos)** + **Agua Refractiva Beer-Lambert con sombras DDA y estelas de viento (`water.wgsl::fs_main`)** + **Rayos Volumétricos Crepusculares a media resolución (`volumetric.wgsl`, SOLO High/Ultra/Extreme!)**.
 //! 4. **Bloom Físico de 4 niveles (`bloom.wgsl`)**: omitido completamente si `bloom_intensity <= 0.001`.
-//! 5. **Post-Proceso AgX Filmic (`post.wgsl`)** al swapchain (o captura PNG).
+//! 5. **Post-Proceso AgX Filmic + Composición Volumétrica 5-tap (`post.wgsl`)** al swapchain (o captura PNG).
 //! 6. **Overlay nativo `egui-wgpu 0.31`**.
 
 use std::collections::HashMap;
@@ -29,7 +30,7 @@ use vox_voxel::{
     },
     mesher::{ChunkMesh, PackedVoxelVertex},
 };
-use vox_worldgen::CloudVoxel;
+use vox_worldgen::{CloudVoxel, SEA_LEVEL};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
@@ -44,16 +45,18 @@ use crate::{
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const BLOOM_LEVELS: usize = 4;
+const CLOUD_LAYER_HEIGHT: f32 = 276.0;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct FrameUniforms {
     view_proj: [[f32; 4]; 4],
     inv_view_proj: [[f32; 4]; 4],
-    camera_pos: [f32; 4],   // xyz = eye, w = time_sec
-    sun_dir: [f32; 4],      // xyz = normalized sun dir, w = is_isometric (0/1)
-    fog_params: [f32; 4],   // x = fog_start, y = fog_end, z = aspect, w = water_quality
-    render_flags: [f32; 4], // x = rt_sun_shadows, y = rt_shadow_steps, z = cloud_shadows, w = probe_gi
+    camera_pos: [f32; 4],        // xyz = eye, w = time_sec
+    sun_dir: [f32; 4],           // xyz = normalized sun dir, w = is_isometric (0/1)
+    fog_params: [f32; 4],        // x = fog_start, y = fog_end, z = aspect, w = water_quality
+    render_flags: [f32; 4],      // x = rt_sun_shadows, y = rt_shadow_steps, z = cloud_shadows, w = probe_gi
+    volumetric_params: [f32; 4], // x = vol_strength, y = vol_steps, z = sea_level, w = cloud_height
 }
 
 #[repr(C)]
@@ -85,6 +88,10 @@ struct PostUniforms {
     exposure: f32,
     vignette: f32,
     output_is_srgb: f32,
+    volumetric_intensity: f32,
+    vol_texel_x: f32,
+    vol_texel_y: f32,
+    _pad: f32,
 }
 
 /// Vértice de línea 3D para contorno de bloque apuntado y cable del Grappling Hook.
@@ -165,6 +172,7 @@ struct GpuChunk {
     origin_bg: wgpu::BindGroup,
     opaque: Option<GpuMesh>,
     foliage: Option<GpuMesh>,
+    flora: Option<GpuMesh>,
     water: Option<GpuMesh>,
 }
 
@@ -191,6 +199,11 @@ struct RenderTargets {
     scene_depth_copy_tex: wgpu::Texture,
     depth_resolve_bg: Option<wgpu::BindGroup>,
     water_scene_bg: wgpu::BindGroup,
+    _volumetric_tex: wgpu::Texture,
+    volumetric_view: wgpu::TextureView,
+    volumetric_width: u32,
+    volumetric_height: u32,
+    volumetric_depth_bg: wgpu::BindGroup,
     bloom_levels: Vec<BloomLevel>,
     bloom_prefilter_bg: wgpu::BindGroup,
     bloom_down_bgs: Vec<wgpu::BindGroup>,
@@ -202,6 +215,7 @@ struct MsaaPipelines {
     depth_prepass: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
     voxel: wgpu::RenderPipeline,
+    flora: wgpu::RenderPipeline,
     water_low: wgpu::RenderPipeline,
     cloud: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
@@ -236,6 +250,8 @@ pub struct VoxRenderer {
     depth_resolve_pipeline: wgpu::RenderPipeline,
     water_scene_layout: wgpu::BindGroupLayout,
     water_pipeline: wgpu::RenderPipeline,
+    volumetric_depth_layout: wgpu::BindGroupLayout,
+    volumetric_pipeline: wgpu::RenderPipeline,
 
     bloom_layout: wgpu::BindGroupLayout,
     bloom_prefilter_pipeline: wgpu::RenderPipeline,
@@ -255,6 +271,7 @@ pub struct VoxRenderer {
     debug_line_count: u32,
     total_opaque_quads: u64,
     total_foliage_quads: u64,
+    total_flora_quads: u64,
     total_water_quads: u64,
 
     egui_renderer: egui_wgpu::Renderer,
@@ -547,6 +564,28 @@ impl VoxRenderer {
             &frame_layout,
             &chunk_origin_layout,
             &water_scene_layout,
+            &lighting.fragment_layout,
+        );
+
+        let volumetric_depth_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("vox_volumetric_depth_layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+        let volumetric_pipeline = create_volumetric_pipeline(
+            &device,
+            &frame_layout,
+            &lighting.fragment_layout,
+            &volumetric_depth_layout,
         );
 
         let bloom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -622,6 +661,16 @@ impl VoxRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let post_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -631,6 +680,10 @@ impl VoxRenderer {
                 exposure: 0.98,
                 vignette: 0.12,
                 output_is_srgb: if surface_format.is_srgb() { 1.0 } else { 0.0 },
+                volumetric_intensity: 0.0,
+                vol_texel_x: 1.0 / (width / 2).max(1) as f32,
+                vol_texel_y: 1.0 / (height / 2).max(1) as f32,
+                _pad: 0.0,
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -654,6 +707,7 @@ impl VoxRenderer {
             &linear_clamp_sampler,
             &depth_resolve_layout,
             &water_scene_layout,
+            &volumetric_depth_layout,
             &bloom_layout,
             &post_layout,
             &post_uniform_buf,
@@ -684,6 +738,8 @@ impl VoxRenderer {
             depth_resolve_pipeline,
             water_scene_layout,
             water_pipeline,
+            volumetric_depth_layout,
+            volumetric_pipeline,
             bloom_layout,
             bloom_prefilter_pipeline,
             bloom_downsample_pipeline,
@@ -699,6 +755,7 @@ impl VoxRenderer {
             debug_line_count: 0,
             total_opaque_quads: 0,
             total_foliage_quads: 0,
+            total_flora_quads: 0,
             total_water_quads: 0,
             egui_renderer,
             raw_adapter_info,
@@ -809,6 +866,7 @@ impl VoxRenderer {
             &self.linear_clamp_sampler,
             &self.depth_resolve_layout,
             &self.water_scene_layout,
+            &self.volumetric_depth_layout,
             &self.bloom_layout,
             &self.post_layout,
             &self.post_uniform_buf,
@@ -824,12 +882,14 @@ impl VoxRenderer {
         opaque_i: &[u32],
         foliage_v: &[PackedVoxelVertex],
         foliage_i: &[u32],
+        flora_v: &[PackedVoxelVertex],
+        flora_i: &[u32],
         water_v: &[PackedVoxelVertex],
         water_i: &[u32],
     ) {
         self.remove_chunk(pos);
 
-        if opaque_i.is_empty() && foliage_i.is_empty() && water_i.is_empty() {
+        if opaque_i.is_empty() && foliage_i.is_empty() && flora_i.is_empty() && water_i.is_empty() {
             return;
         }
 
@@ -871,6 +931,14 @@ impl VoxRenderer {
             None
         };
 
+        let flora = if !flora_i.is_empty() {
+            let m = upload_voxel_mesh(&self.device, flora_v, flora_i);
+            self.total_flora_quads += m.quad_count;
+            Some(m)
+        } else {
+            None
+        };
+
         let water = if !water_i.is_empty() {
             let m = upload_voxel_mesh(&self.device, water_v, water_i);
             self.total_water_quads += m.quad_count;
@@ -887,6 +955,7 @@ impl VoxRenderer {
                 origin_bg,
                 opaque,
                 foliage,
+                flora,
                 water,
             },
         );
@@ -900,6 +969,8 @@ impl VoxRenderer {
             &mesh.opaque.indices,
             &mesh.foliage.vertices,
             &mesh.foliage.indices,
+            &mesh.flora.vertices,
+            &mesh.flora.indices,
             &mesh.water.vertices,
             &mesh.water.indices,
         );
@@ -913,6 +984,9 @@ impl VoxRenderer {
             }
             if let Some(m) = old.foliage {
                 self.total_foliage_quads = self.total_foliage_quads.saturating_sub(m.quad_count);
+            }
+            if let Some(m) = old.flora {
+                self.total_flora_quads = self.total_flora_quads.saturating_sub(m.quad_count);
             }
             if let Some(m) = old.water {
                 self.total_water_quads = self.total_water_quads.saturating_sub(m.quad_count);
@@ -928,6 +1002,7 @@ impl VoxRenderer {
         self.chunks.clear();
         self.total_opaque_quads = 0;
         self.total_foliage_quads = 0;
+        self.total_flora_quads = 0;
         self.total_water_quads = 0;
     }
 
@@ -1310,14 +1385,29 @@ impl VoxRenderer {
         let sun = sun_dir.normalize();
         let is_iso = if camera.mode == CameraMode::Isometric { 1.0 } else { 0.0 };
 
+        // Rayos volumétricos crepusculares: activos SOLO en High / Ultra / Extreme (0 coste en Low y Medium!)
+        let volumetric_enabled = self.settings.rt_sun_shadows
+            && self.settings.probe_gi_enabled
+            && self.settings.rt_shadow_steps >= 112;
+        let (vol_strength, vol_steps) = if !volumetric_enabled {
+            (0.0, 0.0)
+        } else if self.settings.rt_shadow_steps >= 192 {
+            (1.15, 12.0)
+        } else {
+            (1.0, 10.0)
+        };
+
+        let effective_fog_start = fog_range.0.max(40.0);
+        let effective_fog_end = fog_range.1.max(effective_fog_start + 80.0);
+
         let uniforms = FrameUniforms {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv_vp.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, time_sec],
             sun_dir: [sun.x, sun.y, sun.z, is_iso],
             fog_params: [
-                fog_range.0,
-                fog_range.1,
+                effective_fog_start,
+                effective_fog_end,
                 aspect,
                 self.settings.water_quality.as_u32() as f32,
             ],
@@ -1327,6 +1417,7 @@ impl VoxRenderer {
                 if self.settings.cloud_shadows { 1.0 } else { 0.0 },
                 if self.settings.probe_gi_enabled { 1.0 } else { 0.0 },
             ],
+            volumetric_params: [vol_strength, vol_steps, SEA_LEVEL as f32, CLOUD_LAYER_HEIGHT],
         };
         self.queue
             .write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1336,6 +1427,10 @@ impl VoxRenderer {
             exposure: 0.98,
             vignette: 0.12,
             output_is_srgb: if self.surface_config.format.is_srgb() { 1.0 } else { 0.0 },
+            volumetric_intensity: vol_strength,
+            vol_texel_x: 1.0 / self.targets.volumetric_width.max(1) as f32,
+            vol_texel_y: 1.0 / self.targets.volumetric_height.max(1) as f32,
+            _pad: 0.0,
         };
         self.queue
             .write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&post_uniforms));
@@ -1361,12 +1456,17 @@ impl VoxRenderer {
 
         let mut drawn_quads: u64 = 0;
         let mut has_visible_water = false;
+        let mut has_visible_flora = false;
         for &(_, c) in &visible_sorted {
             if let Some(m) = &c.opaque {
                 drawn_quads += m.quad_count;
             }
             if let Some(m) = &c.foliage {
                 drawn_quads += m.quad_count;
+            }
+            if let Some(m) = &c.flora {
+                drawn_quads += m.quad_count;
+                has_visible_flora = true;
             }
             if let Some(m) = &c.water {
                 drawn_quads += m.quad_count;
@@ -1488,7 +1588,26 @@ impl VoxRenderer {
                 }
             }
 
-            // 2b. Cielo atmosférico Rayleigh/Mie + estrellas + aurora (`depth_compare = Equal` en z=0.0 -> 0 píxeles tras terreno!)
+            // 2a-bis. Flora 3D cruzada alpha-cutout y penachos plumosos exteriores (`cull_mode: None`, `depth_write: true`)
+            if has_visible_flora {
+                pass.set_pipeline(&self.msaa_pipelines.flora);
+                pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                pass.set_bind_group(1, &self.texture_bind_group, &[]);
+                pass.set_bind_group(3, &self.lighting.fragment_bind_group, &[]);
+                for &(_, chunk) in &visible_sorted {
+                    if let Some(mesh) = &chunk.flora {
+                        pass.set_bind_group(2, &chunk.origin_bg, &[]);
+                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        pass.set_index_buffer(
+                            mesh.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    }
+                }
+            }
+
+            // 2b. Cielo atmosférico Rayleigh/Mie + estrellas + aurora (`depth_compare = Equal` en z=0.0 -> 0 píxeles tras terreno/flora!)
             pass.set_pipeline(&self.msaa_pipelines.sky);
             pass.set_bind_group(0, &self.frame_bind_group, &[]);
             pass.draw(0..3, 0..1);
@@ -1532,8 +1651,37 @@ impl VoxRenderer {
             }
         }
 
-        // 3. Depth Resolve (si MSAA > 1) + Snapshot + Agua Refractiva Beer-Lambert (solo Medium/High con agua visible)
-        if has_visible_water && !use_low_water_fast_path {
+        let need_refractive_water = has_visible_water && !use_low_water_fast_path;
+
+        // 3a. Depth Resolve compartido (una sola vez si MSAA > 1 y se usa agua refractiva o rayos volumétricos!)
+        if self.targets.msaa_samples > 1
+            && (need_refractive_water || volumetric_enabled)
+            && let (Some(resolved_view), Some(resolve_bg)) = (
+                &self.targets.resolved_depth_view,
+                &self.targets.depth_resolve_bg,
+            )
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vox_depth_resolve_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: resolved_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&self.depth_resolve_pipeline);
+            rpass.set_bind_group(0, resolve_bg, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+
+        // 3b. Snapshot + Agua Refractiva Beer-Lambert con sombras DDA y estelas de viento (solo Medium/High con agua visible)
+        if need_refractive_water {
             let extent = wgpu::Extent3d {
                 width: self.targets.width,
                 height: self.targets.height,
@@ -1546,39 +1694,12 @@ impl VoxRenderer {
                 extent,
             );
 
-            if self.targets.msaa_samples > 1 {
-                if let (Some(resolved_view), Some(resolve_bg), Some(resolved_tex)) = (
-                    &self.targets.resolved_depth_view,
-                    &self.targets.depth_resolve_bg,
-                    &self.targets.resolved_depth_tex,
-                ) {
-                    {
-                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("vox_depth_resolve_pass"),
-                            color_attachments: &[],
-                            depth_stencil_attachment: Some(
-                                wgpu::RenderPassDepthStencilAttachment {
-                                    view: resolved_view,
-                                    depth_ops: Some(wgpu::Operations {
-                                        load: wgpu::LoadOp::Clear(0.0),
-                                        store: wgpu::StoreOp::Store,
-                                    }),
-                                    stencil_ops: None,
-                                },
-                            ),
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                        });
-                        rpass.set_pipeline(&self.depth_resolve_pipeline);
-                        rpass.set_bind_group(0, resolve_bg, &[]);
-                        rpass.draw(0..3, 0..1);
-                    }
-                    encoder.copy_texture_to_texture(
-                        resolved_tex.as_image_copy(),
-                        self.targets.scene_depth_copy_tex.as_image_copy(),
-                        extent,
-                    );
-                }
+            if let Some(resolved_tex) = &self.targets.resolved_depth_tex {
+                encoder.copy_texture_to_texture(
+                    resolved_tex.as_image_copy(),
+                    self.targets.scene_depth_copy_tex.as_image_copy(),
+                    extent,
+                );
             } else {
                 encoder.copy_texture_to_texture(
                     self.targets.depth_tex.as_image_copy(),
@@ -1618,6 +1739,7 @@ impl VoxRenderer {
             wpass.set_pipeline(&self.water_pipeline);
             wpass.set_bind_group(0, &self.frame_bind_group, &[]);
             wpass.set_bind_group(2, &self.targets.water_scene_bg, &[]);
+            wpass.set_bind_group(3, &self.lighting.fragment_bind_group, &[]);
             for &(_, chunk) in &visible_sorted {
                 if let Some(mesh) = &chunk.water {
                     wpass.set_bind_group(1, &chunk.origin_bg, &[]);
@@ -1626,6 +1748,29 @@ impl VoxRenderer {
                     wpass.draw_indexed(0..mesh.index_count, 0, 0..1);
                 }
             }
+        }
+
+        // 3c. Rayos Volumétricos Crepusculares a media resolución (SOLO High / Ultra / Extreme — 0 coste en Low y Medium!)
+        if volumetric_enabled {
+            let mut vpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vox_volumetric_godrays_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.volumetric_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            vpass.set_pipeline(&self.volumetric_pipeline);
+            vpass.set_bind_group(0, &self.frame_bind_group, &[]);
+            vpass.set_bind_group(1, &self.lighting.fragment_bind_group, &[]);
+            vpass.set_bind_group(2, &self.targets.volumetric_depth_bg, &[]);
+            vpass.draw(0..3, 0..1);
         }
 
         // 4. Cadena física de Bloom HDR de 4 niveles (Karis prefilter -> downsamples -> upsamples aditivos)
@@ -1751,7 +1896,7 @@ impl VoxRenderer {
     pub fn stats_summary(&self) -> (usize, u64, u64) {
         (
             self.chunks.len(),
-            self.total_opaque_quads + self.total_foliage_quads,
+            self.total_opaque_quads + self.total_foliage_quads + self.total_flora_quads,
             self.total_water_quads,
         )
     }
@@ -1760,7 +1905,7 @@ impl VoxRenderer {
         (
             self.chunks.len(),
             self.total_opaque_quads,
-            self.total_foliage_quads,
+            self.total_foliage_quads + self.total_flora_quads,
             self.total_water_quads,
         )
     }
@@ -1940,6 +2085,7 @@ fn create_render_targets(
     linear_sampler: &wgpu::Sampler,
     depth_resolve_layout: &wgpu::BindGroupLayout,
     water_scene_layout: &wgpu::BindGroupLayout,
+    volumetric_depth_layout: &wgpu::BindGroupLayout,
     bloom_layout: &wgpu::BindGroupLayout,
     post_layout: &wgpu::BindGroupLayout,
     post_uniform_buf: &wgpu::Buffer,
@@ -2021,7 +2167,9 @@ fn create_render_targets(
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let rview = rtex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -2082,6 +2230,35 @@ fn create_render_targets(
                 resource: wgpu::BindingResource::Sampler(linear_sampler),
             },
         ],
+    });
+
+    // Textura volumétrica de rayos crepusculares a media resolución (4× menos píxeles que pantalla completa!)
+    let volumetric_width = (width / 2).max(1);
+    let volumetric_height = (height / 2).max(1);
+    let volumetric_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vox_volumetric_halfres"),
+        size: wgpu::Extent3d {
+            width: volumetric_width,
+            height: volumetric_height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HDR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let volumetric_view = volumetric_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let volumetric_depth_source = resolved_depth_view.as_ref().unwrap_or(&depth_view);
+    let volumetric_depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("vox_volumetric_depth_bg"),
+        layout: volumetric_depth_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(volumetric_depth_source),
+        }],
     });
 
     // Cadena de 4 niveles de Bloom HDR
@@ -2173,6 +2350,10 @@ fn create_render_targets(
                 binding: 3,
                 resource: post_uniform_buf.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&volumetric_view),
+            },
         ],
     });
 
@@ -2192,6 +2373,11 @@ fn create_render_targets(
         scene_depth_copy_tex,
         depth_resolve_bg,
         water_scene_bg,
+        _volumetric_tex: volumetric_tex,
+        volumetric_view,
+        volumetric_width,
+        volumetric_height,
+        volumetric_depth_bg,
         bloom_levels,
         bloom_prefilter_bg,
         bloom_down_bgs,
@@ -2267,6 +2453,14 @@ fn create_msaa_pipelines(
         ),
         sky: create_sky_pipeline(device, msaa_samples, frame_layout),
         voxel: create_voxel_pipeline(
+            device,
+            msaa_samples,
+            frame_layout,
+            texture_layout,
+            chunk_layout,
+            lighting_layout,
+        ),
+        flora: create_flora_pipeline(
             device,
             msaa_samples,
             frame_layout,
@@ -2493,6 +2687,63 @@ fn create_voxel_pipeline(
     })
 }
 
+fn create_flora_pipeline(
+    device: &wgpu::Device,
+    msaa_samples: u32,
+    frame_layout: &wgpu::BindGroupLayout,
+    texture_layout: &wgpu::BindGroupLayout,
+    chunk_layout: &wgpu::BindGroupLayout,
+    lighting_layout: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("vox_flora_shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/voxel.wgsl").into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("vox_flora_layout"),
+        bind_group_layouts: &[frame_layout, texture_layout, chunk_layout, lighting_layout],
+        push_constant_ranges: &[],
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("vox_flora_pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[packed_vertex_layout()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_flora"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: HDR_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            // Doble cara para briznas de hierba, margaritas y penachos plumosos 3D
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: true,
+            // Reversed-Z sobre el depth pre-pass: descarta flora oculta tras colinas y escribe profundidad exacta del recorte!
+            depth_compare: wgpu::CompareFunction::GreaterEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: msaa_state(msaa_samples),
+        multiview: None,
+        cache: None,
+    })
+}
+
 fn create_cloud_pipeline(
     device: &wgpu::Device,
     msaa_samples: u32,
@@ -2654,6 +2905,7 @@ fn create_water_pipeline(
     frame_layout: &wgpu::BindGroupLayout,
     chunk_layout: &wgpu::BindGroupLayout,
     water_scene_layout: &wgpu::BindGroupLayout,
+    lighting_layout: &wgpu::BindGroupLayout,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("vox_water_shader"),
@@ -2661,7 +2913,12 @@ fn create_water_pipeline(
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("vox_water_layout"),
-        bind_group_layouts: &[frame_layout, chunk_layout, water_scene_layout],
+        bind_group_layouts: &[
+            frame_layout,
+            chunk_layout,
+            water_scene_layout,
+            lighting_layout,
+        ],
         push_constant_ranges: &[],
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -2696,6 +2953,48 @@ fn create_water_pipeline(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
+        multisample: msaa_state(1),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn create_volumetric_pipeline(
+    device: &wgpu::Device,
+    frame_layout: &wgpu::BindGroupLayout,
+    lighting_layout: &wgpu::BindGroupLayout,
+    volumetric_depth_layout: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("vox_volumetric_shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/volumetric.wgsl").into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("vox_volumetric_pipeline_layout"),
+        bind_group_layouts: &[frame_layout, lighting_layout, volumetric_depth_layout],
+        push_constant_ranges: &[],
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("vox_volumetric_pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: HDR_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
         multisample: msaa_state(1),
         multiview: None,
         cache: None,
@@ -2915,7 +3214,8 @@ mod tests {
                 camera_pos: [eye.x, eye.y, eye.z, 1.0],
                 sun_dir: [sun.x, sun.y, sun.z, 0.0],
                 fog_params: [100.0, 320.0, 128.0 / 72.0, 2.0],
-                render_flags: [1.0, 64.0, 1.0, 1.0],
+                render_flags: [1.0, 128.0, 1.0, 1.0],
+                volumetric_params: [1.0, 8.0, SEA_LEVEL as f32, CLOUD_LAYER_HEIGHT],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -2958,6 +3258,8 @@ mod tests {
             }
         }
         test_chunk.set(9, 9, 9, vox_voxel::VoxelId::GLOW_MUSHROOM);
+        test_chunk.set(8, 9, 8, vox_voxel::VoxelId::WILDFLOWER_GOLD);
+        test_chunk.set(11, 9, 8, vox_voxel::VoxelId::TALL_GRASS);
         test_chunk.set(10, 10, 10, vox_voxel::VoxelId::LEAVES_GOLD);
         test_chunk.set(10, 11, 10, vox_voxel::VoxelId::LEAVES_BIRCH);
         test_chunk.set(7, 8, 7, vox_voxel::VoxelId::WATER);
@@ -2967,10 +3269,12 @@ mod tests {
             scratch.mesh_chunk(&test_chunk, &vox_voxel::mesher::ChunkNeighbors::default());
         assert!(!test_mesh.opaque.is_empty());
         assert!(!test_mesh.foliage.is_empty());
+        assert!(!test_mesh.flora.is_empty());
         assert!(!test_mesh.water.is_empty());
 
         let opaque_gpu = upload_voxel_mesh(&device, &test_mesh.opaque.vertices, &test_mesh.opaque.indices);
         let foliage_gpu = upload_voxel_mesh(&device, &test_mesh.foliage.vertices, &test_mesh.foliage.indices);
+        let flora_gpu = upload_voxel_mesh(&device, &test_mesh.flora.vertices, &test_mesh.flora.indices);
         let water_gpu = upload_voxel_mesh(&device, &test_mesh.water.vertices, &test_mesh.water.indices);
         let chunk_origin_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("vox_test_chunk_origin"),
@@ -3131,6 +3435,20 @@ mod tests {
                 },
             ],
         });
+        let volumetric_depth_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
         let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[
@@ -3170,6 +3488,16 @@ mod tests {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let post_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -3179,13 +3507,28 @@ mod tests {
                 exposure: 0.98,
                 vignette: 0.12,
                 output_is_srgb: 0.0,
+                volumetric_intensity: 1.0,
+                vol_texel_x: 1.0 / 64.0,
+                vol_texel_y: 1.0 / 36.0,
+                _pad: 0.0,
             }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
 
         let dr_pipe = create_depth_resolve_pipeline(&device, &depth_resolve_layout);
-        let water_pipe =
-            create_water_pipeline(&device, &frame_layout, &chunk_layout, &water_scene_layout);
+        let water_pipe = create_water_pipeline(
+            &device,
+            &frame_layout,
+            &chunk_layout,
+            &water_scene_layout,
+            &lighting.fragment_layout,
+        );
+        let vol_pipe = create_volumetric_pipeline(
+            &device,
+            &frame_layout,
+            &lighting.fragment_layout,
+            &volumetric_depth_layout,
+        );
         let (bloom_pre, bloom_down, bloom_up) = create_bloom_pipelines(&device, &bloom_layout);
         let post_pipe =
             create_post_pipeline(&device, wgpu::TextureFormat::Bgra8Unorm, &post_layout);
@@ -3236,6 +3579,7 @@ mod tests {
                 &sampler,
                 &depth_resolve_layout,
                 &water_scene_layout,
+                &volumetric_depth_layout,
                 &bloom_layout,
                 &post_layout,
                 &post_buf,
@@ -3335,6 +3679,15 @@ mod tests {
                 pass.set_index_buffer(foliage_gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..foliage_gpu.index_count, 0, 0..1);
 
+                pass.set_pipeline(&pipes.flora);
+                pass.set_bind_group(0, &frame_bg, &[]);
+                pass.set_bind_group(1, &texture_bg, &[]);
+                pass.set_bind_group(2, &chunk_origin_bg, &[]);
+                pass.set_bind_group(3, &lighting.fragment_bind_group, &[]);
+                pass.set_vertex_buffer(0, flora_gpu.vertex_buffer.slice(..));
+                pass.set_index_buffer(flora_gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..flora_gpu.index_count, 0, 0..1);
+
                 pass.set_pipeline(&pipes.sky);
                 pass.set_bind_group(0, &frame_bg, &[]);
                 pass.draw(0..3, 0..1);
@@ -3431,9 +3784,33 @@ mod tests {
                 wp.set_bind_group(0, &frame_bg, &[]);
                 wp.set_bind_group(1, &chunk_origin_bg, &[]);
                 wp.set_bind_group(2, &targets.water_scene_bg, &[]);
+                wp.set_bind_group(3, &lighting.fragment_bind_group, &[]);
                 wp.set_vertex_buffer(0, water_gpu.vertex_buffer.slice(..));
                 wp.set_index_buffer(water_gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 wp.draw_indexed(0..water_gpu.index_count, 0, 0..1);
+            }
+
+            // 3c. Half-res Volumetric God-Rays pass
+            {
+                let mut vp_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("test_volumetric"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.volumetric_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                vp_pass.set_pipeline(&vol_pipe);
+                vp_pass.set_bind_group(0, &frame_bg, &[]);
+                vp_pass.set_bind_group(1, &lighting.fragment_bind_group, &[]);
+                vp_pass.set_bind_group(2, &targets.volumetric_depth_bg, &[]);
+                vp_pass.draw(0..3, 0..1);
             }
 
             // 4. 4-level Bloom chain

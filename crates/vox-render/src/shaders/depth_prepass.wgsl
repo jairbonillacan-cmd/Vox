@@ -10,6 +10,7 @@ struct FrameUniforms {
     sun_dir: vec4<f32>,      // xyz = normalized sun dir, w = is_isometric
     fog_params: vec4<f32>,   // x = fog_start, y = fog_end, z = aspect, w = water_quality
     render_flags: vec4<f32>, // x = rt_sun_shadows, y = rt_shadow_steps, z = cloud_shadows, w = probe_gi
+    volumetric_params: vec4<f32>,
 }
 
 struct ChunkUniform {

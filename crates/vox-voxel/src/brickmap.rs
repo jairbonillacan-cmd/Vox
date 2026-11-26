@@ -2,13 +2,13 @@
 //! y World-Space Cached Light Probes RTGI (`vox-render`).
 //!
 //! Layout congelado compartido byte-a-byte con `crates/vox-render/src/lighting.rs` y WGSL:
-//! - Volumen deslizante de `48 × 16 × 48` bricks de `8³` voxels (`384 × 128 × 384` voxels = `36,864` celdas).
+//! - Volumen deslizante de `48 × 24 × 48` bricks de `8³` voxels (`384 × 192 × 384` voxels = `55,296` celdas).
 //! - `brick_grid`: índice lineal `gx + gz * BRICKMAP_W + gy * (BRICKMAP_W * BRICKMAP_D)`:
 //!   - `0`: brick completamente de aire (skip O(1) en 1 paso DDA).
 //!   - `(v & UNIFORM_BRICK_FLAG) != 0`: brick sólido uniforme con material `v & 0xFFFF`.
 //!   - en otro caso: `slot = v - 1` hacia `brick_occupancy` y `brick_materials`.
 //! - `brick_occupancy`: 16 `u32` (512 bits) por slot detallado; bit `lx + (lz << 3) + (ly << 6)`,
-//!   donde `1` = sólido/follaje/emisivo (`VoxelId::is_opaque()`) y `0` = aire/agua.
+//!   donde `1` = sólido/hojas/emisivo (`VoxelId::is_opaque()`) y `0` = aire/agua/flora cruzada (`is_cross_flora()`).
 //! - `brick_materials`: 128 `u32` (512 bytes `u8`, 4 por `u32`) por slot detallado;
 //!   material en índice `i` = `(word >> ((i & 3) * 8)) & 0xFF`.
 //! - `materials_lut`: tabla fija de `128` (`MAX_GPU_MATERIALS`) entradas [`GpuMaterialEntry`].
@@ -22,11 +22,11 @@ use crate::{BRICK_SIZE, BRICKS_PER_AXIS, Brick, Chunk64, MAX_GPU_MATERIALS, Voxe
 
 /// Ancho del volumen Brickmap en bricks de `8³` (`48 × 8 = 384` voxels en X).
 pub const BRICKMAP_W: usize = 48;
-/// Alto del volumen Brickmap en bricks de `8³` (`16 × 8 = 128` voxels en Y).
-pub const BRICKMAP_H: usize = 16;
+/// Alto del volumen Brickmap en bricks de `8³` (`24 × 8 = 192` voxels en Y para terrenos monumentales 256m).
+pub const BRICKMAP_H: usize = 24;
 /// Profundidad del volumen Brickmap en bricks de `8³` (`48 × 8 = 384` voxels en Z).
 pub const BRICKMAP_D: usize = 48;
-/// Total de celdas en `brick_grid` (`48 × 16 × 48 = 36,864`).
+/// Total de celdas en `brick_grid` (`48 × 24 × 48 = 55,296`).
 pub const BRICKMAP_CELLS: usize = BRICKMAP_W * BRICKMAP_H * BRICKMAP_D;
 /// Bit alto en `brick_grid` que marca un brick sólido uniforme (`material = entry & 0xFFFF`).
 pub const UNIFORM_BRICK_FLAG: u32 = 0x8000_0000;
@@ -64,9 +64,9 @@ pub struct GpuBrickmapVolume {
     pub brick_occupancy: Vec<u32>,
     pub brick_materials: Vec<u32>,
     pub materials_lut: Vec<GpuMaterialEntry>,
-    /// Slots compartidos (solo lectura, `occupancy == 0`) para bricks uniformes de agua.
-    /// Evitan duplicar memoria en océanos y se clonan en escritura (copy-on-write) en `patch_voxel`.
-    shared_water_slots: Vec<(VoxelId, u32)>,
+    /// Slots compartidos (solo lectura, `occupancy == 0`) para bricks uniformes no oclusores
+    /// (agua y flora cruzada). Evitan duplicar memoria y usan copy-on-write en `patch_voxel`.
+    shared_non_occluding_slots: Vec<(VoxelId, u32)>,
 }
 
 impl GpuBrickmapVolume {
@@ -128,7 +128,7 @@ impl GpuBrickmapVolume {
             brick_occupancy: vec![0u32; OCCUPANCY_WORDS_PER_BRICK],
             brick_materials: vec![0u32; MATERIAL_WORDS_PER_BRICK],
             materials_lut: Self::build_materials_lut(),
-            shared_water_slots: Vec::new(),
+            shared_non_occluding_slots: Vec::new(),
         }
     }
 
@@ -146,7 +146,7 @@ impl GpuBrickmapVolume {
             brick_occupancy: Vec::new(),
             brick_materials: Vec::new(),
             materials_lut: Self::build_materials_lut(),
-            shared_water_slots: Vec::new(),
+            shared_non_occluding_slots: Vec::new(),
         };
 
         let bricks_per_chunk_axis = BRICKS_PER_AXIS as i32;
@@ -194,9 +194,9 @@ impl GpuBrickmapVolume {
                                     volume.brick_grid[g_idx] =
                                         UNIFORM_BRICK_FLAG | (Self::encode_mat_u8(*id) as u32);
                                 } else {
-                                    // Agua uniforme: slot detallado compartido con occupancy = 0
-                                    // para que rayos DDA atraviesen el agua sin perder paridad en sample_voxel.
-                                    let slot = volume.get_or_alloc_shared_water_slot(*id);
+                                    // Agua o flora cruzada uniforme: slot detallado compartido con occupancy = 0
+                                    // para que rayos DDA atraviesen sin perder paridad en sample_voxel.
+                                    let slot = volume.get_or_alloc_shared_non_occluding_slot(*id);
                                     volume.brick_grid[g_idx] = slot + 1;
                                 }
                             }
@@ -290,11 +290,11 @@ impl GpuBrickmapVolume {
         }
 
         let mut slot = entry - 1;
-        if self.is_shared_water_slot(slot) {
+        if self.is_shared_non_occluding_slot(slot) {
             if self.read_detailed_voxel(slot, local_idx) == voxel {
                 return true;
             }
-            // Copy-on-write: clonar el slot compartido de agua antes de mutarlo
+            // Copy-on-write: clonar el slot compartido antes de mutarlo
             let new_slot = self.alloc_detailed_slot();
             let src_occ = (slot as usize) * OCCUPANCY_WORDS_PER_BRICK;
             let dst_occ = (new_slot as usize) * OCCUPANCY_WORDS_PER_BRICK;
@@ -334,7 +334,8 @@ impl GpuBrickmapVolume {
         self.read_detailed_voxel(entry - 1, local_idx)
     }
 
-    /// Consulta el bit de ocupación DDA exacto visto por GPU (`true` = sólido/follaje/emisivo, `false` = aire/agua/fuera).
+    /// Consulta el bit de ocupación DDA exacto visto por GPU (`true` = sólido/hojas/emisivo,
+    /// `false` = aire/agua/flora cruzada/fuera).
     pub fn is_occupied(&self, wx: i64, wy: i64, wz: i64) -> bool {
         let Some((g_idx, local_idx)) = self.world_to_indices(wx, wy, wz) else {
             return false;
@@ -344,7 +345,8 @@ impl GpuBrickmapVolume {
             return false;
         }
         if (entry & UNIFORM_BRICK_FLAG) != 0 {
-            return true;
+            let mat = VoxelId((entry & 0xFFFF) as u16);
+            return mat.is_opaque();
         }
         let slot = (entry - 1) as usize;
         let word = self.brick_occupancy[slot * OCCUPANCY_WORDS_PER_BRICK + (local_idx >> 5)];
@@ -438,22 +440,28 @@ impl GpuBrickmapVolume {
         slot
     }
 
-    fn get_or_alloc_shared_water_slot(&mut self, id: VoxelId) -> u32 {
-        if let Some(&(_, slot)) = self.shared_water_slots.iter().find(|&&(v, _)| v == id) {
+    fn get_or_alloc_shared_non_occluding_slot(&mut self, id: VoxelId) -> u32 {
+        if let Some(&(_, slot)) = self
+            .shared_non_occluding_slots
+            .iter()
+            .find(|&&(v, _)| v == id)
+        {
             return slot;
         }
         let slot = self.alloc_detailed_slot();
         let mat_base = (slot as usize) * MATERIAL_WORDS_PER_BRICK;
         let fill_word = u32::from_ne_bytes([Self::encode_mat_u8(id); 4]);
         self.brick_materials[mat_base..mat_base + MATERIAL_WORDS_PER_BRICK].fill(fill_word);
-        // brick_occupancy permanece en 0 para agua
-        self.shared_water_slots.push((id, slot));
+        // brick_occupancy permanece en 0 para agua y flora cruzada
+        self.shared_non_occluding_slots.push((id, slot));
         slot
     }
 
     #[inline]
-    fn is_shared_water_slot(&self, slot: u32) -> bool {
-        self.shared_water_slots.iter().any(|&(_, s)| s == slot)
+    fn is_shared_non_occluding_slot(&self, slot: u32) -> bool {
+        self.shared_non_occluding_slots
+            .iter()
+            .any(|&(_, s)| s == slot)
     }
 
     #[inline]
@@ -512,20 +520,20 @@ mod tests {
     #[test]
     fn frozen_gpu_layouts_and_non_empty_buffers() {
         assert_eq!(BRICKMAP_W, 48);
-        assert_eq!(BRICKMAP_H, 16);
+        assert_eq!(BRICKMAP_H, 24);
         assert_eq!(BRICKMAP_D, 48);
-        assert_eq!(BRICKMAP_CELLS, 36_864);
+        assert_eq!(BRICKMAP_CELLS, 55_296);
         assert_eq!(UNIFORM_BRICK_FLAG, 0x8000_0000);
         assert_eq!(std::mem::size_of::<GpuBrickmapHeader>(), 32);
         assert_eq!(std::mem::size_of::<GpuMaterialEntry>(), 32);
 
         let empty_chunks = HashMap::new();
-        let bm = GpuBrickmapVolume::build_from_chunks([0, 32, 0], &empty_chunks);
+        let bm = GpuBrickmapVolume::build_from_chunks([0, 96, 0], &empty_chunks);
         assert_eq!(bm.brick_grid.len(), BRICKMAP_CELLS);
         assert!(bm.brick_occupancy.len() >= OCCUPANCY_WORDS_PER_BRICK);
         assert!(bm.brick_materials.len() >= MATERIAL_WORDS_PER_BRICK);
         assert_eq!(bm.materials_lut.len(), MAX_GPU_MATERIALS);
-        assert_eq!(bm.header.dims_bricks, [48, 16, 48, 0]);
+        assert_eq!(bm.header.dims_bricks, [48, 24, 48, 0]);
 
         // Verificar banderas de materiales en la LUT
         let stone = bm.materials_lut[VoxelId::STONE.0 as usize];
@@ -537,22 +545,30 @@ mod tests {
         let mushroom = bm.materials_lut[VoxelId::GLOW_MUSHROOM.0 as usize];
         assert!(mushroom.emissive_flags[1] > 1.0);
         assert_eq!(mushroom.emissive_flags[3], 0.0);
+        let violet_cap = bm.materials_lut[VoxelId::GLOW_MUSHROOM_MAGENTA.0 as usize];
+        assert!(violet_cap.albedo_roughness[2] > violet_cap.albedo_roughness[0]);
+        assert!(violet_cap.emissive_flags[2] > 1.0);
     }
 
     #[test]
     fn bit_for_bit_parity_with_chunk64_including_negative_coords_and_water() {
         let mut chunks = HashMap::new();
 
-        // Chunk en (0, 0, 0) con bricks uniformes (sólido + agua) y bricks detallados mixtos
+        // Chunk en (0, 0, 0) con bricks uniformes (sólido + agua) y bricks detallados mixtos + flora cruzada
         let mut c0 = Chunk64::new_empty(ChunkPos::new(0, 0, 0));
         c0.fill_brick(0, 0, 0, VoxelId::STONE);
         c0.fill_brick(1, 0, 0, VoxelId::WATER);
         c0.fill_brick(2, 0, 0, VoxelId::SWAMP_WATER);
         c0.set(17, 3, 5, VoxelId::GRASS);
+        c0.set(17, 4, 5, VoxelId::TALL_GRASS);
         c0.set(18, 3, 5, VoxelId::LEAVES_BIRCH);
+        c0.set(18, 4, 5, VoxelId::WILDFLOWER_BLUE);
         c0.set(19, 3, 5, VoxelId::WATER);
+        c0.set(19, 4, 5, VoxelId::LILYPAD);
         c0.set(20, 3, 5, VoxelId::GLOW_MUSHROOM);
+        c0.set(20, 4, 5, VoxelId::FERN);
         c0.set(21, 7, 7, VoxelId::LAVA_MAGMA);
+        c0.set(22, 3, 5, VoxelId::CORAL_PINK);
         c0.set(63, 63, 63, VoxelId::AMETHYST_CRYSTAL);
 
         // Chunk en coordenadas negativas (-1, 0, -1)
@@ -560,6 +576,7 @@ mod tests {
         c_neg.fill_brick(7, 1, 7, VoxelId::BASALT);
         c_neg.set(63, 0, 63, VoxelId::CHALK);
         c_neg.set(62, 0, 63, VoxelId::WATER);
+        c_neg.set(62, 1, 63, VoxelId::WILDFLOWER_GOLD);
         c_neg.set(0, 15, 0, VoxelId::LANTERN_WARM);
 
         chunks.insert(c0.pos, c0);
@@ -625,9 +642,9 @@ mod tests {
         assert_eq!(bm.sample_voxel(2, 4, 5), VoxelId::STONE);
         assert!(bm.is_occupied(2, 4, 5));
 
-        // 4. Colocar bloque dentro de brick de agua compartida (copy-on-write no debe corromper el otro brick de agua!)
-        assert!(bm.patch_voxel(10, 2, 2, VoxelId::CORAL_PINK));
-        assert_eq!(bm.sample_voxel(10, 2, 2), VoxelId::CORAL_PINK);
+        // 4. Colocar bloque sólido dentro de brick de agua compartida (copy-on-write no debe corromper el otro brick de agua!)
+        assert!(bm.patch_voxel(10, 2, 2, VoxelId::RUIN_BRICK));
+        assert_eq!(bm.sample_voxel(10, 2, 2), VoxelId::RUIN_BRICK);
         assert!(bm.is_occupied(10, 2, 2));
         assert_eq!(bm.sample_voxel(11, 2, 2), VoxelId::WATER);
         assert!(!bm.is_occupied(11, 2, 2));
@@ -635,9 +652,53 @@ mod tests {
         assert_eq!(bm.sample_voxel(18, 2, 2), VoxelId::WATER);
         assert!(!bm.is_occupied(18, 2, 2));
 
-        // 5. Coordenadas fuera del volumen devuelven false
+        // 5. Flora cruzada parcheada NO bloquea rayos DDA (`is_occupied == false`) pero conserva su VoxelId exacto
+        for (dx, flora) in [
+            (0i64, VoxelId::TALL_GRASS),
+            (1, VoxelId::WILDFLOWER_BLUE),
+            (2, VoxelId::WILDFLOWER_GOLD),
+            (3, VoxelId::FERN),
+            (4, VoxelId::LILYPAD),
+            (5, VoxelId::CORAL_PINK),
+        ] {
+            assert!(bm.patch_voxel(30 + dx, 12, 12, flora));
+            assert_eq!(bm.sample_voxel(30 + dx, 12, 12), flora);
+            assert!(
+                !bm.is_occupied(30 + dx, 12, 12),
+                "cross flora {flora:?} must not block DDA sun shadow rays"
+            );
+        }
+
+        // 6. Coordenadas fuera del volumen devuelven false
         assert!(!bm.patch_voxel(100_000, 0, 0, VoxelId::STONE));
         assert_eq!(bm.sample_voxel(100_000, 0, 0), VoxelId::AIR);
+    }
+
+    #[test]
+    fn brickmap_covers_192m_vertical_monumental_range() {
+        let mut chunks = HashMap::new();
+        let mut c0 = Chunk64::new_empty(ChunkPos::new(0, 0, 0));
+        c0.set(4, 12, 4, VoxelId::STONE);
+        let mut c1 = Chunk64::new_empty(ChunkPos::new(0, 1, 0));
+        c1.set(4, 32, 4, VoxelId::RUIN_BRICK); // world y = 96
+        let mut c2 = Chunk64::new_empty(ChunkPos::new(0, 2, 0));
+        c2.set(4, 52, 4, VoxelId::DARK_RUIN_BRICK); // world y = 180
+        chunks.insert(c0.pos, c0);
+        chunks.insert(c1.pos, c1);
+        chunks.insert(c2.pos, c2);
+
+        let bm = GpuBrickmapVolume::build_from_chunks([0, 96, 0], &chunks);
+        let (min_w, max_w) = bm.world_bounds();
+        assert_eq!(max_w[1] - min_w[1], 192);
+        assert_eq!(min_w[1], 0);
+        assert_eq!(max_w[1], 192);
+
+        assert_eq!(bm.sample_voxel(4, 12, 4), VoxelId::STONE);
+        assert!(bm.is_occupied(4, 12, 4));
+        assert_eq!(bm.sample_voxel(4, 96, 4), VoxelId::RUIN_BRICK);
+        assert!(bm.is_occupied(4, 96, 4));
+        assert_eq!(bm.sample_voxel(4, 180, 4), VoxelId::DARK_RUIN_BRICK);
+        assert!(bm.is_occupied(4, 180, 4));
     }
 
     #[test]

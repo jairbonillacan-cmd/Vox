@@ -1,5 +1,6 @@
 //! Widgets táctiles artesanales para juego voxel (paneles coronados con pasto, botones de
-//! pasto esmeralda 3D, botones de roble tallado, botones de terracota y sliders de musgo/piedra).
+//! pasto de pradera 3D `#54b442 -> #3a8a2e`, botones de roble/nogal tallado, chips ligeros,
+//! encabezados plegables, terracota y sliders de musgo/piedra).
 //!
 //! Exportados públicamente para compartirse 1:1 entre `vox-ui` (HUD/ESC/Inventario) y `vox-launcher`.
 
@@ -29,9 +30,9 @@ pub fn pixel_bevel_box_shapes(
     let inner = rect.shrink(1.0);
 
     // Marco exterior tallado oscuro
-    shapes.push(Shape::rect_filled(rect, CornerRadius::same(3), outer));
+    shapes.push(Shape::rect_filled(rect, CornerRadius::same(4), outer));
     // Cuerpo principal
-    shapes.push(Shape::rect_filled(inner, CornerRadius::same(2), fill));
+    shapes.push(Shape::rect_filled(inner, CornerRadius::same(3), fill));
 
     if inner.width() > b * 2.0 && inner.height() > b * 2.0 {
         // Bisel superior iluminado
@@ -47,7 +48,7 @@ pub fn pixel_bevel_box_shapes(
                 Pos2::new(inner.min.x + b, inner.max.y - b),
             ),
             CornerRadius::ZERO,
-            hi.gamma_multiply(0.84),
+            hi.gamma_multiply(0.82),
         ));
         // Bisel inferior profundo
         shapes.push(Shape::rect_filled(
@@ -62,7 +63,7 @@ pub fn pixel_bevel_box_shapes(
                 Pos2::new(inner.max.x, inner.max.y - b),
             ),
             CornerRadius::ZERO,
-            lo.gamma_multiply(0.92),
+            lo.gamma_multiply(0.90),
         ));
     }
 
@@ -104,8 +105,8 @@ pub fn draw_grass_overhang_strip(ctx: &egui::Context, painter: &Painter, rect: R
     }
 }
 
-/// Panel principal de piedra y madera tallada (`#2a231c`) con bisel 3D pixelado y corona
-/// colgante de pasto verde esmeralda + flores silvestres en el borde superior.
+/// Panel principal de nogal y piedra tallada con bisel 3D cálido, sombra suave y corona
+/// colgante de pasto de pradera + flores silvestres en el borde superior.
 pub fn draw_grass_crowned_panel<R>(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
@@ -116,20 +117,25 @@ pub fn draw_grass_crowned_panel<R>(
         .fill(Color32::TRANSPARENT)
         .stroke(Stroke::NONE)
         .inner_margin(Margin {
-            left: 18,
-            right: 18,
-            top: 22,
-            bottom: 12,
+            left: 20,
+            right: 20,
+            top: 24,
+            bottom: 14,
         })
         .show(ui, add_contents);
 
     let rect = inner_resp.response.rect;
     let mut bg_shapes = Vec::with_capacity(14);
-    // Sombra proyectada cálida bajo el panel
+    // Sombra proyectada profunda y suave bajo el panel
     bg_shapes.push(Shape::rect_filled(
-        rect.translate(Vec2::new(0.0, 6.0)).expand(2.0),
+        rect.translate(Vec2::new(0.0, 8.0)).expand(4.0),
+        CornerRadius::same(8),
+        Color32::from_black_alpha(120),
+    ));
+    bg_shapes.push(Shape::rect_filled(
+        rect.translate(Vec2::new(0.0, 3.0)).expand(1.5),
         CornerRadius::same(6),
-        Color32::from_black_alpha(110),
+        Color32::from_black_alpha(95),
     ));
     bg_shapes.extend(pixel_bevel_box_shapes(
         rect,
@@ -137,15 +143,15 @@ pub fn draw_grass_crowned_panel<R>(
         VoxPalette::BEVEL_LIGHT,
         VoxPalette::BEVEL_DARK,
         VoxPalette::OUTLINE_DARK,
-        2.5,
+        2.0,
     ));
 
-    // Sutiles juntas de bloques de piedra cálida en el fondo del panel
-    let mortar = Color32::from_rgba_unmultiplied(18, 14, 10, 48);
-    let inner = rect.shrink(5.0);
-    let step_y = 44.0;
-    let mut y = inner.min.y + 34.0;
-    while y < inner.max.y - 12.0 {
+    // Sutiles juntas horizontales de mampostería cálida en el fondo del panel
+    let mortar = Color32::from_rgba_unmultiplied(16, 12, 9, 36);
+    let inner = rect.shrink(6.0);
+    let step_y = 48.0;
+    let mut y = inner.min.y + 38.0;
+    while y < inner.max.y - 14.0 {
         bg_shapes.push(Shape::line_segment(
             [Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)],
             Stroke::new(1.0_f32, mortar),
@@ -158,14 +164,14 @@ pub fn draw_grass_crowned_panel<R>(
     // Franja colgante de pasto y flores silvestres sobre el borde superior
     let grass_rect = Rect::from_min_size(
         Pos2::new(rect.min.x - 1.0, rect.min.y - 4.0),
-        Vec2::new(rect.width() + 2.0, 22.0),
+        Vec2::new(rect.width() + 2.0, 21.0),
     );
     draw_grass_overhang_strip(ui.ctx(), ui.painter(), grass_rect);
 
     inner_resp
 }
 
-/// Tarjeta interior de piedra cálida tallada (`#332b22`) con bisel 3D limpio.
+/// Tarjeta interior de piedra cálida tallada con bisel limpio y espaciado aireado.
 pub fn draw_carved_stone_card<R>(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
@@ -174,7 +180,7 @@ pub fn draw_carved_stone_card<R>(
     let inner_resp = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
         .stroke(Stroke::NONE)
-        .inner_margin(Margin::symmetric(14, 8))
+        .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             add_contents(ui)
@@ -183,16 +189,16 @@ pub fn draw_carved_stone_card<R>(
     let shapes = pixel_bevel_box_shapes(
         rect,
         VoxPalette::BG_CARD,
-        Color32::from_rgb(90, 74, 56),
+        Color32::from_rgb(92, 75, 56),
         VoxPalette::BEVEL_DARK,
-        Color32::from_rgb(24, 19, 14),
+        Color32::from_rgb(22, 17, 13),
         1.5,
     );
     ui.painter().set(bg_slot, Shape::Vec(shapes));
     inner_resp
 }
 
-/// Panel de tablones de roble tallado con vetas sutiles y bisel 3D (útil para docks, HUD y sidebar).
+/// Panel de tablones de roble tallado con vetas sutiles y bisel 3D (docks, HUD y barras).
 pub fn draw_oak_timber_panel<R>(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
@@ -201,7 +207,7 @@ pub fn draw_oak_timber_panel<R>(
     let inner_resp = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
         .stroke(Stroke::NONE)
-        .inner_margin(Margin::symmetric(12, 9))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, add_contents);
 
     let rect = inner_resp.response.rect;
@@ -214,8 +220,8 @@ pub fn draw_oak_timber_panel<R>(
         2.0,
     );
 
-    // Vetas horizontales sutiles de madera de roble
-    let grain = Color32::from_rgba_unmultiplied(38, 24, 13, 62);
+    // Vetas horizontales sutiles de madera de nogal/roble
+    let grain = Color32::from_rgba_unmultiplied(34, 21, 11, 56);
     let inner = rect.shrink(4.0);
     let mut gy = inner.min.y + 8.0;
     while gy < inner.max.y - 4.0 {
@@ -230,17 +236,15 @@ pub fn draw_oak_timber_panel<R>(
     inner_resp
 }
 
-/// Pinta un destello pixel-art dorado de 4 puntas (evita dependencias de glifos Unicode).
+/// Pinta un destello pixel-art dorado de 4 puntas (sin depender de glifos Unicode).
 pub fn paint_pixel_sparkle(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
     let c = Pos2::new(center.x.round(), center.y.round());
     let r = radius.max(3.0);
-    // Halo suave cálido
     painter.circle_filled(
         c,
         r * 1.15,
         Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 52),
     );
-    // Brazos pixel-art vertical y horizontal
     painter.rect_filled(
         Rect::from_center_size(c, Vec2::new(2.0, r * 2.0)),
         CornerRadius::ZERO,
@@ -251,7 +255,6 @@ pub fn paint_pixel_sparkle(painter: &Painter, center: Pos2, radius: f32, color: 
         CornerRadius::ZERO,
         color,
     );
-    // Núcleo cálido y destello central brillante
     painter.rect_filled(
         Rect::from_center_size(c, Vec2::splat((r * 0.85).max(3.0))),
         CornerRadius::ZERO,
@@ -264,12 +267,12 @@ pub fn paint_pixel_sparkle(painter: &Painter, center: Pos2, radius: f32, color: 
     );
 }
 
-/// Encabezado cálido de sección con pequeño rombo de musgo esmeralda y línea tallada.
+/// Encabezado cálido de sección con pequeño rombo de musgo esmeralda.
 pub fn vox_section_header(ui: &mut egui::Ui, title: &str) {
     ui.horizontal(|ui| {
         let (pip_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
         let c = pip_rect.center();
-        let r = 4.2;
+        let r = 4.0;
         ui.painter().add(Shape::convex_polygon(
             vec![
                 Pos2::new(c.x, c.y - r),
@@ -289,16 +292,28 @@ pub fn vox_section_header(ui: &mut egui::Ui, title: &str) {
     });
 }
 
-/// Botón táctil robusto de **Pasto Esmeralda** con bisel soleado superior (`#86db5c`),
-/// cuerpo verde frondoso (`#4da83b`), grosor inferior 3D de musgo (`#24541c`) y hundimiento físico al pulsar.
+/// Botón táctil robusto de **Pasto de Pradera** (`#54b442 -> #3a8a2e`) con bisel soleado superior,
+/// sombra cálida, labio inferior 3D de musgo profundo y hundimiento físico al pulsar.
 pub fn vox_grass_button(ui: &mut egui::Ui, label: &str, big: bool) -> Response {
     let font = FontId::proportional(if big { 15.5 } else { 13.0 });
-    let text_galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
-    let pad_x = if big { 22.0 } else { 14.0 };
-    let height = if big { 40.0 } else { 30.0 };
-    let min_w = if big { 148.0 } else { 78.0 };
-    let desired = Vec2::new((text_galley.size().x + pad_x * 2.0).max(min_w), height);
+    let text_galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, VoxPalette::TEXT_PRIMARY);
+    let pad_x = if big { 24.0 } else { 15.0 };
+    let height = if big { 42.0 } else { 30.0 };
+    let min_w = if big { 152.0 } else { 78.0 };
+    let width = (text_galley.size().x + pad_x * 2.0).max(min_w);
+    vox_grass_button_sized(ui, label, big, Vec2::new(width, height))
+}
 
+/// Variante de tamaño explícito de `vox_grass_button` (ideal para botones de ancho completo en tarjetas).
+pub fn vox_grass_button_sized(
+    ui: &mut egui::Ui,
+    label: &str,
+    big: bool,
+    desired: Vec2,
+) -> Response {
+    let font = FontId::proportional(if big { 15.5 } else { 13.0 });
     let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_enabled() {
         response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -311,11 +326,17 @@ pub fn vox_grass_button(ui: &mut egui::Ui, label: &str, big: bool) -> Response {
         let press_shift = if pressed { 2.0 } else { 0.0 };
 
         let painter = ui.painter();
+        // Sombra suave bajo el botón
+        painter.rect_filled(
+            rect.translate(Vec2::new(0.0, 2.5)),
+            CornerRadius::same(5),
+            Color32::from_black_alpha(95),
+        );
         if hovered && !pressed {
             painter.rect_filled(
                 rect.expand(2.0),
-                CornerRadius::same(5),
-                Color32::from_rgba_unmultiplied(134, 219, 92, 54),
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(138, 220, 98, 52),
             );
         }
 
@@ -324,43 +345,53 @@ pub fn vox_grass_button(ui: &mut egui::Ui, label: &str, big: bool) -> Response {
             rect.max,
         );
 
-        let (body, hi, deep, outline, fg) = if !enabled {
+        let (top_body, low_body, hi, deep, outline, fg) = if !enabled {
             (
                 Color32::from_rgb(56, 72, 50),
+                Color32::from_rgb(46, 60, 42),
                 Color32::from_rgb(76, 94, 68),
-                Color32::from_rgb(34, 46, 30),
+                Color32::from_rgb(32, 44, 28),
                 VoxPalette::OUTLINE_DARK,
                 VoxPalette::TEXT_MUTED,
             )
         } else if pressed {
             (
-                Color32::from_rgb(64, 146, 48),
-                Color32::from_rgb(104, 192, 74),
+                VoxPalette::GRASS_SHADE,
+                Color32::from_rgb(46, 114, 36),
+                VoxPalette::GRASS_BRIGHT,
                 VoxPalette::GRASS_DEEP,
-                Color32::from_rgb(18, 36, 14),
+                Color32::from_rgb(16, 36, 13),
                 VoxPalette::TEXT_PRIMARY,
             )
         } else if hovered {
             (
-                Color32::from_rgb(92, 188, 70),
-                Color32::from_rgb(160, 238, 114),
+                Color32::from_rgb(98, 196, 76),
+                Color32::from_rgb(68, 156, 54),
+                Color32::from_rgb(164, 236, 118),
                 Color32::from_rgb(38, 92, 30),
-                Color32::from_rgb(20, 42, 16),
+                Color32::from_rgb(18, 42, 15),
                 Color32::WHITE,
             )
         } else {
             (
-                VoxPalette::GRASS_MID,
+                VoxPalette::GRASS_BRIGHT,
+                VoxPalette::GRASS_SHADE,
                 VoxPalette::GRASS_HIGHLIGHT,
                 VoxPalette::GRASS_DEEP,
-                Color32::from_rgb(20, 40, 15),
+                Color32::from_rgb(18, 38, 14),
                 VoxPalette::TEXT_PRIMARY,
             )
         };
 
-        painter.rect_filled(draw_rect, CornerRadius::same(4), outline);
+        painter.rect_filled(draw_rect, CornerRadius::same(5), outline);
         let inner = draw_rect.shrink(1.5);
-        painter.rect_filled(inner, CornerRadius::same(3), body);
+        // Degradado orgánico de 2 tonos (#54b442 -> #3a8a2e)
+        painter.rect_filled(inner, CornerRadius::same(4), low_body);
+        let upper_half = Rect::from_min_max(
+            inner.min,
+            Pos2::new(inner.max.x, inner.min.y + inner.height() * 0.54),
+        );
+        painter.rect_filled(upper_half, CornerRadius::same(3), top_body);
 
         // Labio inferior 3D de musgo profundo
         let eff_lip = (lip - press_shift * 0.6).max(1.5);
@@ -370,8 +401,8 @@ pub fn vox_grass_button(ui: &mut egui::Ui, label: &str, big: bool) -> Response {
         );
         painter.rect_filled(bot_rect, CornerRadius::same(2), deep);
 
-        // Brillo soleado superior (briznas de luz)
-        let top_h = if big { 3.5 } else { 2.5 };
+        // Brillo soleado superior
+        let top_h = if big { 3.0 } else { 2.0 };
         let top_rect = Rect::from_min_max(
             inner.min,
             Pos2::new(inner.max.x, inner.min.y + top_h),
@@ -379,13 +410,16 @@ pub fn vox_grass_button(ui: &mut egui::Ui, label: &str, big: bool) -> Response {
         painter.rect_filled(top_rect, CornerRadius::same(2), hi);
 
         // Texto centrado con sombra tallada oscura
-        let text_center = Pos2::new(inner.center().x, (inner.min.y + inner.max.y - eff_lip) * 0.5 + 0.5);
+        let text_center = Pos2::new(
+            inner.center().x,
+            (inner.min.y + inner.max.y - eff_lip) * 0.5 + 0.5,
+        );
         painter.text(
             text_center + Vec2::new(0.0, 1.5),
             Align2::CENTER_CENTER,
             label,
             font.clone(),
-            Color32::from_rgba_unmultiplied(15, 34, 12, 210),
+            Color32::from_rgba_unmultiplied(14, 32, 11, 215),
         );
         painter.text(text_center, Align2::CENTER_CENTER, label, font, fg);
     }
@@ -393,13 +427,24 @@ pub fn vox_grass_button(ui: &mut egui::Ui, label: &str, big: bool) -> Response {
     response
 }
 
-/// Botón tallado de **Roble Cálido** (`#5e4126`) con biseles `#8c6640` / `#332112` y
-/// corona verde musgo + borde dorado soleado cuando está `selected`.
+/// Botón tallado de **Roble / Nogal Cálido** con corona verde pradera y borde dorado cuando está `selected`.
 pub fn vox_wood_button(ui: &mut egui::Ui, label: &str, selected: bool) -> Response {
     let font = FontId::proportional(13.0);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), VoxPalette::TEXT_PRIMARY);
-    let desired = Vec2::new((galley.size().x + 22.0).max(62.0), 28.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, VoxPalette::TEXT_PRIMARY);
+    let desired = Vec2::new((galley.size().x + 24.0).max(64.0), 30.0);
+    vox_wood_button_sized(ui, label, selected, desired)
+}
 
+/// Variante de tamaño explícito de `vox_wood_button` para menús simétricos y barras segmentadas.
+pub fn vox_wood_button_sized(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    desired: Vec2,
+) -> Response {
+    let font = FontId::proportional(if desired.y >= 36.0 { 14.0 } else { 13.0 });
     let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_enabled() {
         response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -424,7 +469,7 @@ pub fn vox_wood_button(ui: &mut egui::Ui, label: &str, selected: bool) -> Respon
             )
         } else if selected {
             (
-                Color32::from_rgb(106, 74, 42),
+                Color32::from_rgb(108, 76, 44),
                 VoxPalette::GRASS_HIGHLIGHT,
                 VoxPalette::OAK_DARK,
                 VoxPalette::GOLD_BRIGHT,
@@ -432,7 +477,7 @@ pub fn vox_wood_button(ui: &mut egui::Ui, label: &str, selected: bool) -> Respon
         } else if hovered {
             (
                 VoxPalette::OAK_HOVER,
-                Color32::from_rgb(162, 122, 78),
+                Color32::from_rgb(168, 126, 82),
                 VoxPalette::OAK_DARK,
                 VoxPalette::TEXT_PRIMARY,
             )
@@ -441,11 +486,16 @@ pub fn vox_wood_button(ui: &mut egui::Ui, label: &str, selected: bool) -> Respon
                 VoxPalette::OAK_BODY,
                 VoxPalette::OAK_HIGHLIGHT,
                 VoxPalette::OAK_DARK,
-                VoxPalette::TEXT_SECONDARY,
+                VoxPalette::TEXT_PRIMARY,
             )
         };
 
         let painter = ui.painter();
+        painter.rect_filled(
+            rect.translate(Vec2::new(0.0, 2.0)),
+            CornerRadius::same(4),
+            Color32::from_black_alpha(75),
+        );
         draw_pixel_bevel_box(
             painter,
             draw_rect,
@@ -454,32 +504,37 @@ pub fn vox_wood_button(ui: &mut egui::Ui, label: &str, selected: bool) -> Respon
             lo,
             if selected {
                 VoxPalette::GOLD_SUN
+            } else if hovered {
+                VoxPalette::BORDER_BRIGHT
             } else {
                 VoxPalette::OUTLINE_DARK
             },
-            2.0,
+            1.8,
         );
 
-        // Remate de musgo verde en la parte superior cuando está seleccionado (pestaña/opción activa)
+        // Remate de pasto verde en la parte superior cuando está seleccionado
         if selected {
             let cap = Rect::from_min_max(
-                Pos2::new(draw_rect.min.x + 2.0, draw_rect.min.y + 1.5),
-                Pos2::new(draw_rect.max.x - 2.0, draw_rect.min.y + 4.5),
+                Pos2::new(draw_rect.min.x + 2.5, draw_rect.min.y + 1.5),
+                Pos2::new(draw_rect.max.x - 2.5, draw_rect.min.y + 4.0),
             );
             painter.rect_filled(cap, CornerRadius::same(1), VoxPalette::GRASS_BRIGHT);
         }
 
-        // Sutil veta de madera
-        let grain_y = draw_rect.center().y + 3.0;
+        // Sutil veta horizontal de madera
+        let grain_y = draw_rect.center().y + 3.5;
         painter.line_segment(
             [
-                Pos2::new(draw_rect.min.x + 4.0, grain_y),
-                Pos2::new(draw_rect.max.x - 4.0, grain_y),
+                Pos2::new(draw_rect.min.x + 5.0, grain_y),
+                Pos2::new(draw_rect.max.x - 5.0, grain_y),
             ],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(36, 22, 12, 55)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(34, 21, 11, 48)),
         );
 
-        let tc = Pos2::new(draw_rect.center().x, draw_rect.center().y + if selected { 0.5 } else { 0.0 });
+        let tc = Pos2::new(
+            draw_rect.center().x,
+            draw_rect.center().y + if selected { 0.5 } else { 0.0 },
+        );
         painter.text(
             tc + Vec2::new(0.0, 1.0),
             Align2::CENTER_CENTER,
@@ -493,12 +548,225 @@ pub fn vox_wood_button(ui: &mut egui::Ui, label: &str, selected: bool) -> Respon
     response
 }
 
-/// Botón de **Terracota** rojo ladrillo (`#8f382d`) con bisel cálido para Salir / Eliminar.
+/// Chip táctil más esbelto (`25px`) para filtros rápidos (categorías de inventario, biomas y horas).
+pub fn vox_chip_button(ui: &mut egui::Ui, label: &str, selected: bool) -> Response {
+    let font = FontId::proportional(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), VoxPalette::TEXT_PRIMARY);
+    let desired = Vec2::new((galley.size().x + 20.0).max(46.0), 25.0);
+
+    let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_enabled() {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let hovered = ui.is_enabled() && response.hovered();
+        let painter = ui.painter();
+        let (fill, stroke, text_col) = if selected {
+            (
+                VoxPalette::MOSS_DARK_BG,
+                Stroke::new(1.3_f32, VoxPalette::GRASS_BRIGHT),
+                VoxPalette::GRASS_HIGHLIGHT,
+            )
+        } else if hovered {
+            (
+                VoxPalette::BG_CARD_HOVER,
+                Stroke::new(1.0_f32, VoxPalette::GOLD_SUN),
+                VoxPalette::TEXT_PRIMARY,
+            )
+        } else {
+            (
+                VoxPalette::BG_INPUT,
+                Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE),
+                VoxPalette::TEXT_SECONDARY,
+            )
+        };
+        painter.rect_filled(rect, CornerRadius::same(5), fill);
+        painter.rect_stroke(rect, CornerRadius::same(5), stroke, StrokeKind::Inside);
+        painter.text(rect.center(), Align2::CENTER_CENTER, label, font, text_col);
+    }
+    response
+}
+
+/// Botón limpio de retorno con flecha izquierda geométrica pintada a mano (cero fallos de fuente).
+pub fn vox_back_button(ui: &mut egui::Ui, label: &str) -> Response {
+    let font = FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), VoxPalette::TEXT_PRIMARY);
+    let desired = Vec2::new((galley.size().x + 34.0).max(86.0), 30.0);
+
+    let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_enabled() {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let hovered = ui.is_enabled() && response.hovered();
+        let pressed = ui.is_enabled() && response.is_pointer_button_down_on();
+        let shift = if pressed { 1.0 } else { 0.0 };
+        let draw_rect = Rect::from_min_max(
+            Pos2::new(rect.min.x, rect.min.y + shift),
+            rect.max,
+        );
+        let painter = ui.painter();
+        draw_pixel_bevel_box(
+            painter,
+            draw_rect,
+            if hovered {
+                VoxPalette::OAK_HOVER
+            } else {
+                VoxPalette::OAK_BODY
+            },
+            if hovered {
+                Color32::from_rgb(168, 126, 82)
+            } else {
+                VoxPalette::OAK_HIGHLIGHT
+            },
+            VoxPalette::OAK_DARK,
+            if hovered {
+                VoxPalette::GOLD_SUN
+            } else {
+                VoxPalette::OUTLINE_DARK
+            },
+            1.5,
+        );
+
+        let cy = draw_rect.center().y;
+        let ax = draw_rect.min.x + 12.0;
+        let arrow_col = if hovered {
+            VoxPalette::GOLD_BRIGHT
+        } else {
+            VoxPalette::TEXT_PRIMARY
+        };
+        let stroke = Stroke::new(1.8_f32, arrow_col);
+        painter.line_segment([Pos2::new(ax + 4.0, cy - 4.0), Pos2::new(ax, cy)], stroke);
+        painter.line_segment([Pos2::new(ax, cy), Pos2::new(ax + 4.0, cy + 4.0)], stroke);
+        painter.line_segment([Pos2::new(ax + 0.5, cy), Pos2::new(ax + 8.5, cy)], stroke);
+
+        let text_pos = Pos2::new(draw_rect.min.x + 26.0, cy);
+        painter.text(
+            text_pos + Vec2::new(0.0, 1.0),
+            Align2::LEFT_CENTER,
+            label,
+            font.clone(),
+            Color32::from_black_alpha(150),
+        );
+        painter.text(text_pos, Align2::LEFT_CENTER, label, font, arrow_col);
+    }
+    response
+}
+
+/// Barra plegable artesanal en madera/piedra con chevrón geométrico limpio.
+/// Devuelve `true` si el estado `open` cambió al hacer clic.
+pub fn vox_collapsible_header(
+    ui: &mut egui::Ui,
+    open: &mut bool,
+    title: &str,
+    subtitle: Option<&str>,
+) -> bool {
+    let width = ui.available_width().max(180.0);
+    let desired = Vec2::new(width, 36.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_enabled() {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+
+    let mut toggled = false;
+    if response.clicked() {
+        *open = !*open;
+        toggled = true;
+    }
+
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let painter = ui.painter();
+        draw_pixel_bevel_box(
+            painter,
+            rect,
+            if *open {
+                Color32::from_rgb(56, 45, 34)
+            } else if hovered {
+                VoxPalette::BG_CARD_HOVER
+            } else {
+                VoxPalette::BG_CARD
+            },
+            if *open {
+                VoxPalette::OAK_HIGHLIGHT
+            } else {
+                Color32::from_rgb(88, 72, 54)
+            },
+            VoxPalette::BEVEL_DARK,
+            if hovered || *open {
+                VoxPalette::GOLD_SUN
+            } else {
+                VoxPalette::OUTLINE_DARK
+            },
+            1.5,
+        );
+
+        // Chevrón geométrico pintado (▸ cerrado / ▾ abierto)
+        let cx = rect.min.x + 16.0;
+        let cy = rect.center().y;
+        let chev_col = if *open {
+            VoxPalette::GRASS_HIGHLIGHT
+        } else {
+            VoxPalette::GOLD_SUN
+        };
+        let tri = if *open {
+            vec![
+                Pos2::new(cx - 4.5, cy - 2.5),
+                Pos2::new(cx + 4.5, cy - 2.5),
+                Pos2::new(cx, cy + 3.5),
+            ]
+        } else {
+            vec![
+                Pos2::new(cx - 2.5, cy - 4.5),
+                Pos2::new(cx + 3.5, cy),
+                Pos2::new(cx - 2.5, cy + 4.5),
+            ]
+        };
+        painter.add(Shape::convex_polygon(tri, chev_col, Stroke::NONE));
+
+        painter.text(
+            Pos2::new(rect.min.x + 30.0, cy),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(13.5),
+            if *open || hovered {
+                VoxPalette::TEXT_PRIMARY
+            } else {
+                VoxPalette::TEXT_SECONDARY
+            },
+        );
+
+        if let Some(sub) = subtitle {
+            painter.text(
+                Pos2::new(rect.max.x - 12.0, cy),
+                Align2::RIGHT_CENTER,
+                sub,
+                FontId::proportional(11.5),
+                VoxPalette::TEXT_MUTED,
+            );
+        }
+    }
+
+    toggled
+}
+
+/// Botón de **Terracota** rojo ladrillo con bisel cálido para Salir / Eliminar.
 pub fn vox_terracotta_button(ui: &mut egui::Ui, label: &str) -> Response {
     let font = FontId::proportional(13.0);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), VoxPalette::TEXT_PRIMARY);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, VoxPalette::TEXT_PRIMARY);
     let desired = Vec2::new((galley.size().x + 24.0).max(80.0), 30.0);
+    vox_terracotta_button_sized(ui, label, desired)
+}
 
+/// Variante de tamaño explícito de `vox_terracotta_button`.
+pub fn vox_terracotta_button_sized(ui: &mut egui::Ui, label: &str, desired: Vec2) -> Response {
+    let font = FontId::proportional(13.0);
     let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_enabled() {
         response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -523,7 +791,7 @@ pub fn vox_terracotta_button(ui: &mut egui::Ui, label: &str) -> Response {
         } else if hovered {
             (
                 VoxPalette::TERRACOTTA_HOVER,
-                Color32::from_rgb(218, 114, 96),
+                Color32::from_rgb(222, 118, 98),
                 VoxPalette::TERRACOTTA_DEEP,
             )
         } else {
@@ -535,6 +803,11 @@ pub fn vox_terracotta_button(ui: &mut egui::Ui, label: &str) -> Response {
         };
 
         let painter = ui.painter();
+        painter.rect_filled(
+            rect.translate(Vec2::new(0.0, 2.0)),
+            CornerRadius::same(4),
+            Color32::from_black_alpha(75),
+        );
         draw_pixel_bevel_box(
             painter,
             draw_rect,
@@ -542,7 +815,7 @@ pub fn vox_terracotta_button(ui: &mut egui::Ui, label: &str) -> Response {
             hi,
             lo,
             Color32::from_rgb(38, 16, 13),
-            2.0,
+            1.8,
         );
 
         let tc = draw_rect.center();
@@ -562,12 +835,17 @@ pub fn vox_terracotta_button(ui: &mut egui::Ui, label: &str) -> Response {
 /// Checkbox táctil de piedra hundida con relleno de pasto verde y palomita soleada.
 pub fn vox_nature_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> Response {
     let font = FontId::proportional(13.0);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), VoxPalette::TEXT_PRIMARY);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), VoxPalette::TEXT_PRIMARY);
     let box_sz = 18.0;
     let gap = 7.0;
     let desired = Vec2::new(box_sz + gap + galley.size().x + 4.0, 22.0);
 
     let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_enabled() {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
     if response.clicked() {
         *checked = !*checked;
         response.mark_changed();
@@ -587,7 +865,7 @@ pub fn vox_nature_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -
             draw_pixel_bevel_box(
                 painter,
                 box_rect,
-                VoxPalette::GRASS_MID,
+                VoxPalette::GRASS_BRIGHT,
                 VoxPalette::GRASS_HIGHLIGHT,
                 VoxPalette::GRASS_DEEP,
                 if hovered {
@@ -597,7 +875,6 @@ pub fn vox_nature_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -
                 },
                 1.5,
             );
-            // Palomita pixel-art nítida
             let p0 = Pos2::new(box_rect.min.x + 4.5, box_rect.center().y + 0.5);
             let p1 = Pos2::new(box_rect.center().x - 1.0, box_rect.max.y - 5.0);
             let p2 = Pos2::new(box_rect.max.x - 4.0, box_rect.min.y + 5.0);
@@ -638,7 +915,7 @@ pub fn vox_nature_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -
     response
 }
 
-/// Slider artesanal en ranura de piedra tallada (`#1f1a15`) con relleno verde musgo (`#5db844`),
+/// Slider artesanal en ranura de piedra tallada con relleno verde pradera (`#54b442`),
 /// perilla táctil de roble/oro y valor formateado mostrado UNA SOLA VEZ a la derecha.
 pub fn vox_nature_slider(
     ui: &mut egui::Ui,
@@ -653,7 +930,7 @@ pub fn vox_nature_slider(
     let span = (max_v - min_v).max(f32::EPSILON);
 
     let track_w = 190.0_f32;
-    let pill_w = 96.0_f32;
+    let pill_w = 92.0_f32;
     let gap = 10.0_f32;
     let total_h = 24.0_f32;
     let desired = Vec2::new(track_w + gap + pill_w, total_h);
@@ -700,19 +977,19 @@ pub fn vox_nature_slider(
         // Ranura hundida de piedra tallada
         let groove_rect = Rect::from_center_size(
             Pos2::new(track_hit_rect.center().x, cy),
-            Vec2::new(track_w, 12.0),
+            Vec2::new(track_w, 11.0),
         );
         draw_pixel_bevel_box(
             painter,
             groove_rect,
             VoxPalette::BG_INPUT,
-            Color32::from_rgb(16, 12, 9),
-            Color32::from_rgb(76, 63, 49),
+            Color32::from_rgb(15, 11, 8),
+            Color32::from_rgb(76, 62, 48),
             VoxPalette::OUTLINE_DARK,
             1.5,
         );
 
-        // Relleno verde musgo soleado
+        // Relleno verde pradera soleado
         let fill_inner = groove_rect.shrink(2.0);
         let fill_w = (fill_inner.width() * norm).clamp(0.0, fill_inner.width());
         if fill_w > 1.5 {
@@ -729,7 +1006,7 @@ pub fn vox_nature_slider(
             };
             painter.rect_filled(fill_rect, CornerRadius::same(1), body_col);
             painter.rect_filled(
-                Rect::from_min_size(fill_rect.min, Vec2::new(fill_rect.width(), 2.5)),
+                Rect::from_min_size(fill_rect.min, Vec2::new(fill_rect.width(), 2.0)),
                 CornerRadius::ZERO,
                 hi_col,
             );
@@ -751,13 +1028,12 @@ pub fn vox_nature_slider(
             if active {
                 VoxPalette::GOLD_BRIGHT
             } else {
-                Color32::from_rgb(198, 158, 102)
+                Color32::from_rgb(202, 160, 104)
             },
             VoxPalette::OAK_DARK,
             VoxPalette::OUTLINE_DARK,
             1.5,
         );
-        // Ranura central decorativa en la perilla
         painter.line_segment(
             [
                 Pos2::new(thumb_cx, thumb_rect.min.y + 5.0),
@@ -766,15 +1042,15 @@ pub fn vox_nature_slider(
             Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(44, 28, 14, 150)),
         );
 
-        // Etiqueta única de valor en piedra tallada a la derecha (nunca duplicada)
+        // Etiqueta única de valor en piedra tallada a la derecha
         let pill_rect = Rect::from_min_size(
             Pos2::new(track_hit_rect.max.x + gap, full_rect.min.y + 1.0),
             Vec2::new(pill_w, total_h - 2.0),
         );
-        painter.rect_filled(pill_rect, CornerRadius::same(3), VoxPalette::BG_INPUT);
+        painter.rect_filled(pill_rect, CornerRadius::same(4), VoxPalette::BG_INPUT);
         painter.rect_stroke(
             pill_rect,
-            CornerRadius::same(3),
+            CornerRadius::same(4),
             Stroke::new(
                 1.0_f32,
                 if active {

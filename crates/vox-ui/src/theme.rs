@@ -1,5 +1,6 @@
-//! Tema visual artesanal de juego voxel (*lush grass, moss, carved oak timber, warm stone & sunlit gold*)
-//! compartido entre la interfaz in-game (`vox-ui`) y el launcher nativo (`vox-launcher`).
+//! Tema visual artesanal de juego voxel (*forest meadow grass, moss, warm walnut-oak timber,
+//! carved stone & sunlit honey gold*) compartido entre la interfaz in-game (`vox-ui`) y el
+//! launcher nativo (`vox-launcher`).
 
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Margin, Painter, Pos2, Rect, Shadow, Stroke,
@@ -7,71 +8,72 @@ use egui::{
 };
 use vox_voxel::VoxelId;
 
-/// Paleta orgánica y artesanal de Vox Engine v2.1 (pasto esmeralda, musgo, roble tallado,
-/// piedra cálida y oro solar — cero estética corporativa neón).
+/// Paleta orgánica y artesanal de Vox Engine v3 (pasto de pradera `#54b442 -> #3a8a2e`,
+/// musgo del bosque, nogal/roble cálido, piedra tallada y crema suave `#f2eadc`).
 pub struct VoxPalette;
 
 impl VoxPalette {
-    // --- Superficies de tierra, piedra tallada y madera oscura ---
-    pub const BG_DEEP: Color32 = Color32::from_rgb(24, 20, 15);
-    pub const BG_PANEL: Color32 = Color32::from_rgba_premultiplied(39, 32, 25, 244);
-    pub const BG_PANEL_SOLID: Color32 = Color32::from_rgb(42, 35, 28);
-    pub const BG_CARD: Color32 = Color32::from_rgba_premultiplied(49, 41, 32, 240);
-    pub const BG_CARD_HOVER: Color32 = Color32::from_rgba_premultiplied(62, 52, 40, 246);
-    pub const BG_INPUT: Color32 = Color32::from_rgb(31, 26, 21);
-    /// Velo cálido de atardecer para modales (`rgba(16, 14, 10, 145)` premultiplicado).
-    pub const BACKDROP_DIM: Color32 = Color32::from_rgba_premultiplied(9, 8, 6, 145);
+    // --- Superficies de nogal oscuro, piedra tallada y tierra cálida ---
+    pub const BG_DEEP: Color32 = Color32::from_rgb(23, 19, 14);
+    pub const BG_PANEL: Color32 = Color32::from_rgba_premultiplied(37, 30, 23, 246);
+    pub const BG_PANEL_SOLID: Color32 = Color32::from_rgb(40, 33, 25);
+    pub const BG_CARD: Color32 = Color32::from_rgba_premultiplied(48, 39, 30, 238);
+    pub const BG_CARD_HOVER: Color32 = Color32::from_rgba_premultiplied(64, 52, 39, 246);
+    pub const BG_INPUT: Color32 = Color32::from_rgb(29, 23, 18);
+    /// Velo cálido y respirable de atardecer para modales sobre la escena 3D.
+    pub const BACKDROP_DIM: Color32 = Color32::from_rgba_premultiplied(10, 8, 6, 132);
 
-    // --- Biseles 3D de piedra y roble ---
-    pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(82, 68, 52);
-    pub const BORDER_BRIGHT: Color32 = Color32::from_rgb(110, 92, 70);
-    pub const BEVEL_LIGHT: Color32 = Color32::from_rgb(110, 92, 70);
-    pub const BEVEL_DARK: Color32 = Color32::from_rgb(23, 18, 14);
-    pub const OUTLINE_DARK: Color32 = Color32::from_rgb(18, 14, 10);
+    // --- Biseles 3D de piedra cálida y nogal ---
+    pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(84, 68, 51);
+    pub const BORDER_BRIGHT: Color32 = Color32::from_rgb(118, 96, 72);
+    pub const BEVEL_LIGHT: Color32 = Color32::from_rgb(116, 94, 70);
+    pub const BEVEL_DARK: Color32 = Color32::from_rgb(21, 16, 12);
+    pub const OUTLINE_DARK: Color32 = Color32::from_rgb(16, 12, 9);
 
-    // --- Pasto esmeralda y musgo del bosque ---
-    pub const GRASS_HIGHLIGHT: Color32 = Color32::from_rgb(134, 219, 92);
-    pub const GRASS_BRIGHT: Color32 = Color32::from_rgb(93, 184, 68);
-    pub const GRASS_MID: Color32 = Color32::from_rgb(77, 168, 59);
-    pub const GRASS_DEEP: Color32 = Color32::from_rgb(36, 84, 28);
-    pub const MOSS_DARK_BG: Color32 = Color32::from_rgb(34, 58, 29);
+    // --- Pasto de pradera boscosa (#54b442 -> #3a8a2e) y musgo ---
+    pub const GRASS_HIGHLIGHT: Color32 = Color32::from_rgb(138, 220, 98);
+    pub const GRASS_BRIGHT: Color32 = Color32::from_rgb(84, 180, 66);
+    pub const GRASS_MID: Color32 = Color32::from_rgb(68, 158, 54);
+    pub const GRASS_SHADE: Color32 = Color32::from_rgb(58, 138, 46);
+    pub const GRASS_DEEP: Color32 = Color32::from_rgb(35, 84, 28);
+    pub const MOSS_DARK_BG: Color32 = Color32::from_rgb(33, 56, 28);
 
-    // --- Roble tallado ---
-    pub const OAK_HIGHLIGHT: Color32 = Color32::from_rgb(140, 102, 64);
-    pub const OAK_BODY: Color32 = Color32::from_rgb(94, 65, 38);
-    pub const OAK_HOVER: Color32 = Color32::from_rgb(112, 78, 47);
-    pub const OAK_FRAME: Color32 = Color32::from_rgb(71, 49, 29);
-    pub const OAK_DARK: Color32 = Color32::from_rgb(51, 33, 18);
+    // --- Roble y nogal cálido tallado ---
+    pub const OAK_HIGHLIGHT: Color32 = Color32::from_rgb(150, 110, 70);
+    pub const OAK_BODY: Color32 = Color32::from_rgb(96, 66, 40);
+    pub const OAK_HOVER: Color32 = Color32::from_rgb(116, 81, 49);
+    pub const OAK_FRAME: Color32 = Color32::from_rgb(72, 49, 30);
+    pub const OAK_DARK: Color32 = Color32::from_rgb(47, 31, 18);
 
-    // --- Terracota (acciones destructivas / salir) ---
-    pub const TERRACOTTA_HIGHLIGHT: Color32 = Color32::from_rgb(196, 94, 78);
-    pub const TERRACOTTA_BODY: Color32 = Color32::from_rgb(143, 56, 45);
-    pub const TERRACOTTA_HOVER: Color32 = Color32::from_rgb(166, 68, 55);
-    pub const TERRACOTTA_DEEP: Color32 = Color32::from_rgb(79, 27, 21);
+    // --- Terracota cocida (acciones destructivas / salir) ---
+    pub const TERRACOTTA_HIGHLIGHT: Color32 = Color32::from_rgb(202, 99, 82);
+    pub const TERRACOTTA_BODY: Color32 = Color32::from_rgb(148, 59, 47);
+    pub const TERRACOTTA_HOVER: Color32 = Color32::from_rgb(174, 72, 58);
+    pub const TERRACOTTA_DEEP: Color32 = Color32::from_rgb(82, 29, 22);
 
     // --- Acentos principales (compatibilidad de nombres + paleta orgánica de naturaleza) ---
     /// Acento natural principal (verde pradera soleada; mantiene el nombre legado por compatibilidad).
-    pub const ACCENT_TEAL: Color32 = Color32::from_rgb(116, 207, 84);
-    pub const ACCENT_TEAL_BG: Color32 = Color32::from_rgb(36, 72, 29);
+    pub const ACCENT_TEAL: Color32 = Color32::from_rgb(112, 204, 84);
+    pub const ACCENT_TEAL_BG: Color32 = Color32::from_rgb(35, 68, 29);
     /// Oro solar / miel cálida para selecciones activas y encabezados.
-    pub const ACCENT_AMBER: Color32 = Color32::from_rgb(242, 193, 78);
-    pub const ACCENT_AMBER_BG: Color32 = Color32::from_rgb(84, 59, 22);
-    pub const GOLD_SUN: Color32 = Color32::from_rgb(242, 193, 78);
-    pub const GOLD_BRIGHT: Color32 = Color32::from_rgb(255, 228, 140);
+    pub const ACCENT_AMBER: Color32 = Color32::from_rgb(240, 192, 82);
+    pub const ACCENT_AMBER_BG: Color32 = Color32::from_rgb(82, 57, 23);
+    pub const GOLD_SUN: Color32 = Color32::from_rgb(240, 192, 82);
+    pub const GOLD_BRIGHT: Color32 = Color32::from_rgb(252, 226, 142);
 
-    // --- Tipografía pergamino cálido ---
-    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(246, 239, 226);
-    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(204, 190, 166);
-    pub const TEXT_MUTED: Color32 = Color32::from_rgb(150, 134, 110);
+    // --- Tipografía crema pergamino suave (#f2eadc) ---
+    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 234, 220);
+    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(198, 184, 160);
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(146, 130, 108);
 
     // --- Semánticos ---
-    pub const SUCCESS: Color32 = Color32::from_rgb(118, 212, 87);
-    pub const WARNING: Color32 = Color32::from_rgb(242, 190, 73);
-    pub const DANGER: Color32 = Color32::from_rgb(224, 98, 83);
-    pub const DANGER_BG: Color32 = Color32::from_rgb(92, 34, 27);
+    pub const SUCCESS: Color32 = Color32::from_rgb(112, 206, 84);
+    pub const WARNING: Color32 = Color32::from_rgb(240, 188, 76);
+    pub const DANGER: Color32 = Color32::from_rgb(224, 98, 84);
+    pub const DANGER_BG: Color32 = Color32::from_rgb(92, 35, 28);
 }
 
-/// Aplica el tema artesanal de madera, piedra tallada y pasto de Vox al `egui::Context`.
+/// Aplica el tema artesanal de nogal, piedra tallada y pasto de pradera al `egui::Context`.
 pub fn apply_vox_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
 
@@ -81,21 +83,21 @@ pub fn apply_vox_theme(ctx: &egui::Context) {
     visuals.panel_fill = VoxPalette::BG_DEEP;
     visuals.window_fill = VoxPalette::BG_PANEL;
     visuals.window_stroke = Stroke::new(1.5_f32, VoxPalette::BORDER_BRIGHT);
-    visuals.window_corner_radius = CornerRadius::same(6);
+    visuals.window_corner_radius = CornerRadius::same(7);
     visuals.window_shadow = Shadow {
-        offset: [0, 10],
-        blur: 24,
+        offset: [0, 12],
+        blur: 28,
         spread: 0,
-        color: Color32::from_black_alpha(155),
+        color: Color32::from_black_alpha(150),
     };
     visuals.popup_shadow = Shadow {
-        offset: [0, 6],
-        blur: 16,
+        offset: [0, 8],
+        blur: 18,
         spread: 0,
         color: Color32::from_black_alpha(140),
     };
     visuals.extreme_bg_color = VoxPalette::BG_INPUT;
-    visuals.faint_bg_color = Color32::from_rgb(38, 31, 24);
+    visuals.faint_bg_color = Color32::from_rgb(36, 29, 22);
     visuals.code_bg_color = VoxPalette::BG_INPUT;
     visuals.hyperlink_color = VoxPalette::GRASS_HIGHLIGHT;
     visuals.warn_fg_color = VoxPalette::WARNING;
@@ -105,7 +107,7 @@ pub fn apply_vox_theme(ctx: &egui::Context) {
     visuals.selection.stroke = Stroke::new(1.5_f32, VoxPalette::GRASS_BRIGHT);
     visuals.slider_trailing_fill = true;
 
-    let rounding = CornerRadius::same(4);
+    let rounding = CornerRadius::same(5);
     visuals.widgets.noninteractive.bg_fill = VoxPalette::BG_CARD;
     visuals.widgets.noninteractive.weak_bg_fill = VoxPalette::BG_CARD;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE);
@@ -113,7 +115,7 @@ pub fn apply_vox_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.corner_radius = rounding;
 
     visuals.widgets.inactive.bg_fill = VoxPalette::OAK_BODY;
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(66, 51, 36);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(64, 49, 34);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, VoxPalette::BORDER_BRIGHT);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, VoxPalette::TEXT_PRIMARY);
     visuals.widgets.inactive.corner_radius = rounding;
@@ -124,8 +126,8 @@ pub fn apply_vox_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, VoxPalette::TEXT_PRIMARY);
     visuals.widgets.hovered.corner_radius = rounding;
 
-    visuals.widgets.active.bg_fill = VoxPalette::GRASS_MID;
-    visuals.widgets.active.weak_bg_fill = VoxPalette::GRASS_DEEP;
+    visuals.widgets.active.bg_fill = VoxPalette::GRASS_BRIGHT;
+    visuals.widgets.active.weak_bg_fill = VoxPalette::GRASS_SHADE;
     visuals.widgets.active.bg_stroke = Stroke::new(1.4_f32, VoxPalette::GRASS_HIGHLIGHT);
     visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
     visuals.widgets.active.corner_radius = rounding;
@@ -138,10 +140,10 @@ pub fn apply_vox_theme(ctx: &egui::Context) {
 
     style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(11.0, 5.5);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.window_margin = Margin::same(14);
     style.spacing.slider_width = 190.0;
-    style.spacing.scroll.bar_width = 9.0;
+    style.spacing.scroll.bar_width = 8.0;
     style.spacing.scroll.floating = false;
 
     style.text_styles.insert(
@@ -173,39 +175,39 @@ pub fn card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(VoxPalette::BG_CARD)
         .stroke(Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(5))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(14, 10))
 }
 
-/// Frame principal para modales flotantes de piedra y roble.
+/// Frame principal para modales flotantes de piedra y nogal.
 pub fn modal_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(VoxPalette::BG_PANEL)
         .stroke(Stroke::new(1.5_f32, VoxPalette::BORDER_BRIGHT))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(18, 14))
         .shadow(Shadow {
-            offset: [0, 12],
-            blur: 28,
+            offset: [0, 14],
+            blur: 30,
             spread: 0,
-            color: Color32::from_black_alpha(170),
+            color: Color32::from_black_alpha(165),
         })
 }
 
-/// Frame cálido de placa de madera/piedra para el HUD.
+/// Frame ligero de placa cálida para el HUD.
 pub fn hud_pill_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(Color32::from_rgba_premultiplied(36, 28, 20, 224))
-        .stroke(Stroke::new(1.5_f32, VoxPalette::OAK_HIGHLIGHT))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(11, 7))
+        .fill(Color32::from_rgba_premultiplied(28, 22, 16, 192))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(150, 110, 70, 150)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 6))
 }
 
 /// Pinta una insignia artesanal compacta con borde sutil.
 pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     egui::Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.55)))
+        .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.50)))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
@@ -221,7 +223,7 @@ pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
 /// Color natural y terroso por categoría de bioma.
 pub fn biome_category_color(category: &str) -> Color32 {
     match category {
-        "Forest" => Color32::from_rgb(112, 206, 92),
+        "Forest" => Color32::from_rgb(108, 202, 88),
         "Highland" => Color32::from_rgb(186, 152, 230),
         "Arid" => Color32::from_rgb(232, 148, 84),
         "Coastal" => Color32::from_rgb(104, 198, 212),
@@ -263,7 +265,7 @@ pub fn voxel_emissive_glow(id: VoxelId) -> Option<Color32> {
     ))
 }
 
-/// Bloque representativo de cada bioma para lucir iconos 3D isométricos en tarjetas de biomas.
+/// Bloque representativo de cada bioma para lucir iconos 3D isométricos en HUD y tarjetas.
 pub const fn biome_signature_voxel(biome: vox_core::BiomeId) -> VoxelId {
     use vox_core::BiomeId;
     match biome {
@@ -357,7 +359,7 @@ pub fn draw_voxel_block_preview(painter: &Painter, rect: Rect, voxel: VoxelId) {
     );
 }
 
-/// Pinta un velo cálido de atardecer para modales sobre la escena 3D.
+/// Pinta un velo cálido y calmado para modales sobre la escena 3D.
 pub fn draw_modal_backdrop(ctx: &egui::Context, id_salt: &str) {
     let screen = ctx.screen_rect();
     egui::Area::new(egui::Id::new(id_salt))

@@ -12,6 +12,8 @@ pub struct CliArgs {
     pub seed_override: Option<u64>,
     pub start_biome: Option<BiomeId>,
     pub profile_override: Option<GraphicsPreset>,
+    /// `true` cuando el usuario pasó `--preset <x>` como override temporal de sesión (no sobrescribe `settings.toml`).
+    pub ephemeral_preset: bool,
     pub radius_override: Option<u32>,
     pub smoke_frames: Option<u32>,
     pub benchmark_frames: Option<u32>,
@@ -25,6 +27,7 @@ impl Default for CliArgs {
             seed_override: None,
             start_biome: None,
             profile_override: None,
+            ephemeral_preset: false,
             radius_override: None,
             smoke_frames: None,
             benchmark_frames: None,
@@ -70,9 +73,17 @@ impl CliArgs {
                         out.start_biome = BiomeId::from_slug(val.as_ref());
                     }
                 }
-                "--profile" | "--preset" => {
+                "--profile" => {
                     if let Some(val) = args.next() {
                         out.profile_override = parse_profile_preset(val.as_ref());
+                    }
+                }
+                "--preset" => {
+                    if let Some(val) = args.next() {
+                        out.profile_override = parse_profile_preset(val.as_ref());
+                        if out.profile_override.is_some() {
+                            out.ephemeral_preset = true;
+                        }
                     }
                 }
                 "--radius" => {
@@ -202,11 +213,10 @@ mod tests {
     }
 
     #[test]
-    fn cli_preset_flag_parses_all_five_presets() {
-        assert_eq!(
-            CliArgs::parse_from(["--preset", "low"]).profile_override,
-            Some(GraphicsPreset::Low)
-        );
+    fn cli_preset_flag_parses_all_five_presets_as_ephemeral() {
+        let low = CliArgs::parse_from(["--preset", "low"]);
+        assert_eq!(low.profile_override, Some(GraphicsPreset::Low));
+        assert!(low.ephemeral_preset);
         assert_eq!(
             CliArgs::parse_from(["--preset", "medium"]).profile_override,
             Some(GraphicsPreset::Medium)
@@ -223,5 +233,9 @@ mod tests {
             CliArgs::parse_from(["--preset", "extreme"]).profile_override,
             Some(GraphicsPreset::Extreme)
         );
+        // Launcher `--profile` keeps normal persistence behavior
+        let launcher = CliArgs::parse_from(["--profile", "High"]);
+        assert_eq!(launcher.profile_override, Some(GraphicsPreset::High));
+        assert!(!launcher.ephemeral_preset);
     }
 }

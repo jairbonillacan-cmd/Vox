@@ -4,7 +4,8 @@
 //! - Compresión automática: `Empty` (0 B), `Uniform` (2 B), o `Detailed` con
 //!   máscara de ocupación `[u64; 8]` (512 bits) + paleta compacta.
 //! - Catálogo congelado de 70 materiales artísticos (71 IDs incluyendo `AIR`) y 83 capas de textura.
-//! - Binary Greedy Meshing multihilo con Smooth Ambient Occlusion por vértice.
+//! - Binary Greedy Meshing multihilo con Smooth Ambient Occlusion por vértice, 4 streams
+//!   (`opaque`, `foliage`, `flora`, `water`) y generación rápida LOD 2× / LOD 4×.
 
 pub mod brickmap;
 pub mod mesher;
@@ -320,9 +321,30 @@ impl VoxelId {
         matches!(self.0, 6 | 56)
     }
 
+    /// `true` para flora no cúbica 3D (quads cruzados `X`, nenúfares planos y corales)
+    /// emitida con `ALPHA_CUTOUT` en `ChunkMesh::flora`.
+    /// No ocluye terreno subyacente, no bloquea el paso ni obstruye sombras solares DDA.
+    #[inline]
+    pub const fn is_cross_flora(self) -> bool {
+        matches!(self.0, 14 | 61..=63 | 65..=69)
+    }
+
+    /// `true` para hojas de copa de árbol (`LEAVES_*`), que emiten volumen en `foliage`
+    /// más flecos plumosos sub-voxel exteriores (`ALPHA_CUTOUT`) en `flora`.
+    #[inline]
+    pub const fn is_tree_leaves(self) -> bool {
+        matches!(self.0, 5 | 8 | 48..=55)
+    }
+
+    /// `true` para corales arrecifales sumergidos (`CORAL_BLUE`, `CORAL_PINK`, `CORAL_GOLD`).
+    #[inline]
+    pub const fn is_submerged_coral(self) -> bool {
+        matches!(self.0, 61..=63)
+    }
+
     #[inline]
     pub const fn is_opaque(self) -> bool {
-        self.0 != 0 && !self.is_water()
+        self.0 != 0 && !self.is_water() && !self.is_cross_flora()
     }
 
     #[inline]
@@ -371,11 +393,7 @@ impl VoxelId {
             11 => tile::SLATE,
             12 => tile::RUIN_BRICK,
             13 => tile::MOSS_STONE,
-            14 => match face_dir {
-                2 => tile::WILDFLOWER_BLUE,
-                3 => tile::DIRT,
-                _ => tile::GRASS_SIDE,
-            },
+            14 => tile::WILDFLOWER_BLUE,
             15 => tile::GRANITE,
             16 => tile::LIMESTONE,
             17 => tile::CHALK,
@@ -470,23 +488,21 @@ impl VoxelId {
             55 => tile::LEAVES_PALM,
             56 => tile::SWAMP_WATER,
             57 => tile::LAVA_MAGMA,
-            58 => tile::GLOW_MUSHROOM_MAGENTA,
+            58 => {
+                if face_dir == 3 {
+                    tile::GLOW_MUSHROOM_CYAN
+                } else {
+                    tile::GLOW_MUSHROOM_MAGENTA
+                }
+            }
             59 => tile::MUSHROOM_STEM,
             60 => tile::AMETHYST_CRYSTAL,
             61 => tile::CORAL_BLUE,
             62 => tile::CORAL_PINK,
             63 => tile::CORAL_GOLD,
             64 => tile::LANTERN_WARM,
-            65 => match face_dir {
-                2 => tile::WILDFLOWER_GOLD,
-                3 => tile::DIRT,
-                _ => tile::GRASS_SIDE,
-            },
-            66 => match face_dir {
-                2 => tile::LAVENDER_TUFT,
-                3 => tile::DIRT,
-                _ => tile::GRASS_LAVENDER_SIDE,
-            },
+            65 => tile::WILDFLOWER_GOLD,
+            66 => tile::LAVENDER_TUFT,
             67 => tile::TALL_GRASS,
             68 => tile::FERN,
             69 => tile::LILYPAD,
@@ -1083,13 +1099,13 @@ impl VoxelId {
                 category: "Emissive",
             },
             58 => MaterialVisual {
-                albedo_rgb: [0.88, 0.24, 0.76],
-                roughness: 0.40,
-                emissive_rgb: [2.10, 0.25, 1.85],
+                albedo_rgb: [0.34, 0.16, 0.56],
+                roughness: 0.44,
+                emissive_rgb: [0.88, 0.34, 1.85],
                 opacity: 1.0,
                 is_foliage: false,
                 is_water: false,
-                display_name: "Magenta Glow Mushroom",
+                display_name: "Violet Glow Mushroom",
                 category: "Emissive",
             },
             59 => MaterialVisual {
@@ -1572,7 +1588,7 @@ mod tests {
             assert_eq!(vis.is_foliage, id.is_foliage());
             let emissive_sum = vis.emissive_rgb[0] + vis.emissive_rgb[1] + vis.emissive_rgb[2];
             assert_eq!(emissive_sum > 0.0, id.is_emissive());
-            assert_eq!(id.is_opaque(), !id.is_water());
+            assert_eq!(id.is_opaque(), !id.is_water() && !id.is_cross_flora());
             for face in 0..6u8 {
                 let layer = id.tile_for_face(face);
                 assert!(
@@ -1581,5 +1597,39 @@ mod tests {
                 );
             }
         }
+
+        // Verificar clasificación de flora cruzada, hojas de árbol y seta gigante púrpura/cian
+        let cross_ids = [
+            VoxelId::WILDFLOWER_BLUE,
+            VoxelId::WILDFLOWER_GOLD,
+            VoxelId::LAVENDER_TUFT,
+            VoxelId::TALL_GRASS,
+            VoxelId::FERN,
+            VoxelId::LILYPAD,
+            VoxelId::CORAL_BLUE,
+            VoxelId::CORAL_PINK,
+            VoxelId::CORAL_GOLD,
+        ];
+        for id in cross_ids {
+            assert!(id.is_cross_flora(), "{id:?} must be cross flora");
+            assert!(!id.is_opaque(), "{id:?} must not occlude terrain/DDA");
+            assert!(!id.is_tree_leaves(), "{id:?} must not be tree leaves");
+        }
+        assert_eq!(
+            VoxelId::ALL_PLACEABLE.iter().filter(|id| id.is_cross_flora()).count(),
+            cross_ids.len()
+        );
+        assert_eq!(
+            VoxelId::ALL_PLACEABLE.iter().filter(|id| id.is_tree_leaves()).count(),
+            10
+        );
+        assert_eq!(
+            VoxelId::GLOW_MUSHROOM_MAGENTA.tile_for_face(2),
+            tile::GLOW_MUSHROOM_MAGENTA
+        );
+        assert_eq!(
+            VoxelId::GLOW_MUSHROOM_MAGENTA.tile_for_face(3),
+            tile::GLOW_MUSHROOM_CYAN
+        );
     }
 }

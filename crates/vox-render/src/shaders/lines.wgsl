@@ -7,6 +7,7 @@ struct FrameUniforms {
     sun_dir: vec4<f32>,
     fog_params: vec4<f32>,
     render_flags: vec4<f32>,
+    volumetric_params: vec4<f32>,
 }
 
 @group(0) @binding(0)

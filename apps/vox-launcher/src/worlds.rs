@@ -15,13 +15,17 @@ use crate::disk_audit::measure_dir;
 pub struct WorldMeta {
     pub name: String,
     pub seed: u64,
+    #[allow(dead_code)]
     pub player_pos: [f32; 3],
     #[allow(dead_code)]
     pub player_yaw: f32,
     #[allow(dead_code)]
     pub player_pitch: f32,
+    #[allow(dead_code)]
     pub time_of_day: f32,
+    #[allow(dead_code)]
     pub walk_mode: bool,
+    #[allow(dead_code)]
     pub modified_chunks: usize,
     pub start_biome: Option<BiomeId>,
 }
@@ -49,6 +53,7 @@ pub struct SavedWorldEntry {
     pub path: PathBuf,
     pub meta: WorldMeta,
     pub size_bytes: u64,
+    #[allow(dead_code)]
     pub chunk_files: usize,
 }
 

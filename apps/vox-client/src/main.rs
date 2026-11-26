@@ -32,7 +32,7 @@ use winit::{
 
 use cli::CliArgs;
 use qa_modes::{BenchmarkRunner, run_capture_shots_suite};
-use world_session::{DEFAULT_UPLOAD_BUDGET_PER_FRAME, WorldSession};
+use world_session::{DEFAULT_SPAWN_XZ, DEFAULT_UPLOAD_BUDGET_PER_FRAME, WorldSession};
 
 const FIXED_SIM_DT: f32 = 1.0 / 60.0;
 const DAY_CYCLE_HOURS_PER_SEC: f32 = 0.035;
@@ -179,6 +179,9 @@ impl VoxApp {
     }
 
     fn save_settings_quietly(&self) {
+        if self.cli.is_automated() || self.cli.ephemeral_preset {
+            return;
+        }
         if let Err(err) = self.settings.save(&self.settings_path) {
             tracing::warn!(
                 "No se pudo guardar {}: {err}",
@@ -253,7 +256,7 @@ impl VoxApp {
         for action in actions {
             match action {
                 UiAction::ResumeGame => {
-                    self.hud.pause_open = false;
+                    self.hud.close_pause();
                     self.hud.inventory_open = false;
                     self.set_cursor_capture(true);
                 }
@@ -261,7 +264,7 @@ impl VoxApp {
                     self.apply_live_settings();
                 }
                 UiAction::TeleportToBiome(biome) => {
-                    self.hud.pause_open = false;
+                    self.hud.close_pause();
                     self.hud.inventory_open = false;
                     self.clear_movement_inputs();
                     if let Some(renderer) = &mut self.renderer {
@@ -284,7 +287,7 @@ impl VoxApp {
                     self.set_cursor_capture(true);
                 }
                 UiAction::RegenerateSeed(new_seed) => {
-                    self.hud.pause_open = false;
+                    self.hud.close_pause();
                     self.hud.inventory_open = false;
                     self.clear_movement_inputs();
                     if let Some(renderer) = &mut self.renderer {
@@ -340,7 +343,7 @@ impl ApplicationHandler for VoxApp {
         }
 
         let mut attrs = Window::default_attributes()
-            .with_title("Vox Engine v2 — Vulkan RTGI")
+            .with_title("Vox Engine v3 — Vulkan RTGI")
             .with_visible(true);
         if self.cli.capture_shots_dir.is_some() {
             // Resolución física exacta 1440×860 para capturas PNG reproducibles independiente del DPI
@@ -424,7 +427,7 @@ impl ApplicationHandler for VoxApp {
 
         self.boot_ms = self.process_start.elapsed().as_secs_f64() * 1000.0;
         tracing::info!(
-            "Vox Engine v2 listo en {:.1} ms | Mundo: '{}' (seed {}) | GPU: {} ({}) | MSAA {}x | RT Shadows: {} | Probe RTGI: {}",
+            "Vox Engine v3 listo en {:.1} ms | Mundo: '{}' (seed {}) | GPU: {} ({}) | MSAA {}x | RT Shadows: {} | Probe RTGI: {} | Horizonte: {} chunks",
             self.boot_ms,
             self.world.world_name,
             self.world.seed,
@@ -432,10 +435,11 @@ impl ApplicationHandler for VoxApp {
             renderer.adapter_info.backend,
             renderer.active_msaa_samples(),
             self.settings.graphics.rt_sun_shadows,
-            self.settings.graphics.probe_gi_enabled
+            self.settings.graphics.probe_gi_enabled,
+            self.world.total_stream_radius()
         );
         tracing::info!(
-            "Controles: Click=Capturar/Minar | Click Der=Colocar | WASD+Space/Shift (+Ctrl sprint) | F=Gancho | V=Walk/Fly | I=Isométrico | E/Tab=Inventario | 1-9/Scroll=Hotbar | F2=Captura | F3=Debug | ESC=Settings"
+            "Controles: Click=Capturar/Minar | Click Der=Colocar | WASD+Space/Shift (+Ctrl sprint) | F=Gancho | V=Walk/Fly | I=Isométrico | E/Tab=Inventario | 1-9/Scroll=Hotbar | F2=Captura | F3=Debug | ESC=Pausa"
         );
 
         // Modo automatizado --capture-shots <dir>: capturar las 10 escenas QA y salir limpiamente
@@ -955,7 +959,7 @@ impl ApplicationHandler for VoxApp {
                                     };
                                     let p = self.camera.position;
                                     win.set_title(&format!(
-                                        "Vox v2 | {:.0} FPS | {} ({}) | {} | {} | Chunks {}/{} | Quads {} | ({:.0}, {:.0}, {:.0})",
+                                        "Vox v3 | {:.0} FPS | {} ({}) | {} | {} | Chunks {}/{} | Quads {} | ({:.0}, {:.0}, {:.0})",
                                         self.current_fps,
                                         renderer.adapter_info.name,
                                         renderer.adapter_info.backend,
@@ -1117,7 +1121,7 @@ fn main() {
             world_seed: seed,
         });
         tracing::info!(
-            "Vox Client v2 | Jugador: '{}' | Mundo: '{}' | Seed: {} | Tick: {} Hz | Eco cuevas: {}",
+            "Vox Client v3 | Jugador: '{}' | Mundo: '{}' | Seed: {} | Tick: {} Hz | Eco cuevas: {}",
             player_name,
             cli.world_name,
             seed,
@@ -1137,18 +1141,21 @@ fn main() {
         );
     }
 
-    // Determinar punto inicial de enfoque antes de generar el núcleo síncrono (<100 ms)
-    let initial_focus_xz = if let Some(biome) = cli.start_biome {
+    // Determinar punto inicial de enfoque antes de generar el núcleo síncrono (<150 ms)
+    let (initial_focus_xz, initial_focus_y) = if let Some(biome) = cli.start_biome {
         let [bx, bz] = locate_biome(seed, [0, 0], biome);
-        [bx as f32 + 0.5, bz as f32 + 0.5]
+        ([bx as f32 + 0.5, bz as f32 + 0.5], None)
     } else if let Some(meta) = &saved_meta {
         if cli.seed_override.is_none() || cli.seed_override == Some(meta.seed) {
-            [meta.player_pos[0], meta.player_pos[2]]
+            (
+                [meta.player_pos[0], meta.player_pos[2]],
+                Some(meta.player_pos[1]),
+            )
         } else {
-            [-24.0, 34.0]
+            (DEFAULT_SPAWN_XZ, None)
         }
     } else {
-        [-24.0, 34.0]
+        (DEFAULT_SPAWN_XZ, None)
     };
 
     let seed_matches_saved = saved_meta
@@ -1163,12 +1170,13 @@ fn main() {
         settings.graphics.rt_sun_shadows || settings.graphics.probe_gi_enabled
     };
 
-    let world = WorldSession::open_and_boot(
+    let world = WorldSession::open_and_boot_at(
         &paths.saves,
         &cli.world_name,
         seed,
         settings.graphics.render_distance_chunks,
         initial_focus_xz,
+        initial_focus_y,
         use_saved_deltas,
         initial_brickmap_enabled,
     )

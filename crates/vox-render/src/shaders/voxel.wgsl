@@ -1,17 +1,20 @@
-// Shader principal PBR de terreno, arquitectura, flora y emisivos en HDR lineal (Vox v2.1):
+// Shader principal PBR de terreno, arquitectura, follaje, flora 3D alpha-cutout y emisivos en HDR lineal (Vox v3):
 // - `@invariant` en `clip_pos` para igualdad exacta bit-a-bit con `depth_prepass.wgsl` (`depth_compare = Equal`).
-// - Muestreo `textureSampleGrad` con sharp-pixel box AA de cerca + mipmaps 5 niveles anisotrópicos 8× a distancia.
-// - Sombras solares Ray-Traced DDA adaptativas con caché de brick 8³ + salto temprano en caras traseras/niebla/Low.
-// - World-Space Cached Light Probes RTGI Multi-Rebote (irradiancia direccional + sky_visibility sin light-leaking).
-// - Translucidez solar dorada en follaje (SSS retroiluminado con paso por dosel fino) + perspectiva aérea Mie volumétrica.
+// - `fs_main`: terreno opaco + núcleos interiores de follaje (cero `discard` -> Hardware Early-Z al 100%).
+// - `fs_flora`: flora cruzada 3D (`TALL_GRASS`, margaritas, flores azules, helechos, lavanda, nenúfares, corales)
+//   y penachos plumosos exteriores de hojas (`LEAVES_*`) con `cull_mode: None`, recorte `alpha < 0.45`,
+//   viento orgánico con raíces ancladas y translucidez solar cálida (SSS).
+// - Niebla de valle exponencial analítica consciente de altura + perspectiva aérea suave hasta 2.2 km (LOD4).
+// - Atardeceres cinematográficos: hora dorada ámbar-rosa / sombras índigo (17:00) y ocaso rosa-magenta (18:45).
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,   // xyz = eye, w = time_sec
-    sun_dir: vec4<f32>,      // xyz = normalized sun dir, w = is_isometric
-    fog_params: vec4<f32>,   // x = fog_start, y = fog_end, z = aspect, w = water_quality
-    render_flags: vec4<f32>, // x = rt_sun_shadows, y = rt_shadow_steps, z = cloud_shadows, w = probe_gi
+    camera_pos: vec4<f32>,        // xyz = eye, w = time_sec
+    sun_dir: vec4<f32>,           // xyz = normalized sun dir, w = is_isometric
+    fog_params: vec4<f32>,        // x = fog_start, y = fog_end, z = aspect, w = water_quality
+    render_flags: vec4<f32>,      // x = rt_sun_shadows, y = rt_shadow_steps, z = cloud_shadows, w = probe_gi
+    volumetric_params: vec4<f32>, // x = vol_strength, y = vol_steps, z = sea_level, w = cloud_height
 }
 
 struct ChunkUniform {
@@ -20,13 +23,13 @@ struct ChunkUniform {
 
 struct BrickmapHeader {
     origin_bricks: vec4<i32>, // xyz = bx0, by0, bz0; w = valid_flag
-    dims_bricks: vec4<u32>,   // xyz = 48, 16, 48; w = detailed_brick_count
+    dims_bricks: vec4<u32>,   // xyz = 48, 24, 48; w = detailed_brick_count
 }
 
 struct ProbeGridUniforms {
     origin_probes: vec4<i32>,     // xyz = origin in probe coords, w = enabled
-    dims_and_dispatch: vec4<u32>, // xyz = 32, 16, 32; w = dispatch_count
-    params: vec4<f32>,            // x = spacing (6.0), y = rays_per_probe, z = frame_idx, w = brickmap_valid
+    dims_and_dispatch: vec4<u32>, // xyz = 32, 24, 32; w = dispatch_count
+    params: vec4<f32>,            // x = spacing (8.0), y = rays_per_probe, z = frame_idx, w = brickmap_valid
 }
 
 struct LightProbe {
@@ -85,8 +88,13 @@ fn decode_normal(dir: u32) -> vec3<f32> {
 fn is_foliage_layer(layer: u32) -> bool {
     return layer == 6u
         || layer == 7u
+        || layer == 15u
         || (layer >= 61u && layer <= 68u)
-        || (layer >= 80u && layer <= 82u);
+        || (layer >= 78u && layer <= 82u);
+}
+
+fn is_ground_plant_layer(layer: u32) -> bool {
+    return layer == 15u || (layer >= 78u && layer <= 81u);
 }
 
 @vertex
@@ -103,15 +111,22 @@ fn vs_main(v: VsIn) -> VsOut {
     let tile_v = f32((v.packed_tex >> 24u) & 0xFFu);
 
     var world_pos = chunk.origin.xyz + vec3<f32>(lx, ly, lz);
+    let is_alpha_cutout = (flags & 8u) != 0u;
 
-    // Fórmula de viento bit-idéntica a `depth_prepass.wgsl`
-    if (flags & 1u) != 0u {
+    if is_alpha_cutout && tex_layer == 82u {
+        // Nenúfar flotante (`LILYPAD`): sesgo +0.04m anti Z-fighting sobre el agua + flotación sutil
+        let t = frame.camera_pos.w;
+        let bob = sin(t * 1.4 + world_pos.x * 0.55 + world_pos.z * 0.45) * 0.010;
+        world_pos.y += 0.04 + bob;
+    } else if (flags & 1u) != 0u {
         let cam_dist = length(world_pos - frame.camera_pos.xyz);
         let dist_fade = 1.0 - smoothstep(65.0, 145.0, cam_dist);
         let t = frame.camera_pos.w;
         let phase1 = world_pos.x * 0.28 + world_pos.z * 0.20 + world_pos.y * 0.16 + t * 1.65;
         let phase2 = world_pos.x * 0.61 - world_pos.z * 0.48 + t * 2.75;
-        let sway = (sin(phase1) * 0.026 + sin(phase2) * 0.012) * dist_fade;
+        // Para `foliage` interior (`!is_alpha_cutout`), fórmula bit-idéntica a `depth_prepass.wgsl`!
+        let sway_scale = select(1.0, 1.55, is_alpha_cutout);
+        let sway = (sin(phase1) * 0.026 + sin(phase2) * 0.012) * dist_fade * sway_scale;
         world_pos.x += sway;
         world_pos.z += sway * 0.6;
         world_pos.y += cos(phase1 * 0.8) * 0.008 * dist_fade;
@@ -130,8 +145,7 @@ fn vs_main(v: VsIn) -> VsOut {
     return out;
 }
 
-// Traza 1 rayo de sombra solar jerárquico con caché de brick 8³ (evita releer `brick_grid` dentro del mismo brick).
-// Devuelve `vec2(visibility, hit_dist)`: `visibility = 1.0` si recibe sol directo, `0.0` si bloqueado a `hit_dist`.
+// Traza 1 rayo de sombra solar jerárquico con caché de brick 8³ (48 × 24 × 48 = 192 m verticales).
 fn trace_sun_shadow(ro_world: vec3<f32>, sun: vec3<f32>, max_steps: i32, max_ray_dist: f32) -> vec2<f32> {
     if brickmap.origin_bricks.w == 0 {
         return vec2<f32>(1.0, max_ray_dist);
@@ -248,12 +262,13 @@ fn trace_sun_shadow(ro_world: vec3<f32>, sun: vec3<f32>, max_steps: i32, max_ray
     return vec2<f32>(1.0, max_ray_dist);
 }
 
-// Sombra suave proyectada por la capa de nubes macro 16×16 (y ≈ 134) sincronizada con la deriva.
+// Sombra suave proyectada por la capa de nubes macro 16×16 (y ≈ 230 en mundos de 256 m).
 fn eval_cloud_shadow(world_pos: vec3<f32>, sun: vec3<f32>) -> f32 {
-    if sun.y <= 0.06 || world_pos.y > 132.0 {
+    let cloud_y = frame.volumetric_params.w;
+    if sun.y <= 0.06 || world_pos.y > cloud_y - 2.0 {
         return 1.0;
     }
-    let t_cloud = (134.0 - world_pos.y) / max(sun.y, 0.12);
+    let t_cloud = (cloud_y - world_pos.y) / max(sun.y, 0.14);
     let drift = frame.camera_pos.w * 1.4;
     let p = world_pos.xz + sun.xz * t_cloud - vec2<f32>(drift, drift * 0.35);
     let q = p * 0.011;
@@ -282,7 +297,6 @@ fn eval_probe_directional_rgba(probe: LightProbe, n: vec3<f32>) -> vec4<f32> {
     return cx * n2.x + cy * n2.y + cz * n2.z;
 }
 
-// Muestreo rápido de 1 sola probe (nearest-cell) para enmascarar neblina solar dentro de cavernas (coste ~0).
 fn sample_air_sky_visibility(world_pos: vec3<f32>) -> f32 {
     let spacing = probe_grid.params.x;
     let g = vec3<i32>(floor(world_pos / spacing));
@@ -297,10 +311,9 @@ fn sample_air_sky_visibility(world_pos: vec3<f32>) -> f32 {
     if p.pos_valid.w < 0.5 {
         return 0.0;
     }
-    return clamp((p.faces[2].w * 0.55 + (p.faces[0].w + p.faces[1].w + p.faces[4].w + p.faces[5].w) * 0.1125), 0.0, 1.0);
+    return clamp(p.faces[2].w * 0.55 + (p.faces[0].w + p.faces[1].w + p.faces[4].w + p.faces[5].w) * 0.1125, 0.0, 1.0);
 }
 
-// Muestrea trilinealmente la grilla toroidal de Light Probes RTGI evitando light-leaking.
 fn sample_rtgi_probes(world_pos: vec3<f32>, n: vec3<f32>) -> RtgiSample {
     var out: RtgiSample;
     out.irradiance = vec3<f32>(0.0);
@@ -312,7 +325,7 @@ fn sample_rtgi_probes(world_pos: vec3<f32>, n: vec3<f32>) -> RtgiSample {
     }
 
     let spacing = probe_grid.params.x;
-    let sample_pos = world_pos + n * 0.85;
+    let sample_pos = world_pos + n * 0.95;
     let rel = (sample_pos - vec3<f32>(spacing * 0.5)) / spacing;
     let base_g = vec3<i32>(floor(rel));
     let frac_g = fract(rel);
@@ -370,7 +383,6 @@ fn sample_rtgi_probes(world_pos: vec3<f32>, n: vec3<f32>) -> RtgiSample {
     return out;
 }
 
-// Función de fase Henyey-Greenstein normalizada para dispersión Mie hacia el sol
 fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     let g2 = g * g;
     let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.08);
@@ -378,30 +390,141 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
 }
 
 fn eval_horizon_fog_hdr(dir: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
-    let sun_elev = clamp(sun.y, -0.35, 1.0);
-    let day = smoothstep(-0.10, 0.26, sun_elev);
-    let golden = exp(-abs(sun_elev - 0.14) * 5.2);
-    let twilight = exp(-abs(sun_elev + 0.02) * 8.0);
+    let sun_elev = clamp(sun.y, -0.45, 1.0);
+    let is_evening = smoothstep(0.15, -0.25, sun.x);
+    let day = smoothstep(-0.14, 0.24, sun_elev);
+    let golden = exp(-abs(sun_elev - 0.18) * 4.4);
+    let deep_sunset = exp(-pow((sun_elev + 0.08) / 0.17, 2.0)) * (0.45 + 0.55 * is_evening);
 
-    let horizon_day = vec3<f32>(0.38, 0.72, 1.02);
-    let horizon_golden_cool = vec3<f32>(0.28, 0.54, 0.90);
-    let horizon_twilight = vec3<f32>(0.42, 0.20, 0.36);
+    let horizon_day = vec3<f32>(0.42, 0.68, 0.96);
+    let horizon_golden_cool = mix(vec3<f32>(0.32, 0.52, 0.84), vec3<f32>(0.44, 0.32, 0.66), is_evening * 0.62);
+    let horizon_sunset_rose = vec3<f32>(1.18, 0.24, 0.44);
     let horizon_night = vec3<f32>(0.018, 0.032, 0.072);
 
     var fog = mix(horizon_night, horizon_day, day);
-    fog = mix(fog, horizon_golden_cool, golden * 0.56);
-    fog = mix(fog, horizon_twilight, twilight * 0.46);
+    fog = mix(fog, horizon_golden_cool, golden * 0.58);
+    fog = mix(fog, horizon_sunset_rose, deep_sunset * 0.88);
 
     let dir_xz = normalize(vec2<f32>(dir.x, dir.z) + vec2<f32>(1e-5, 0.0));
     let sun_xz = normalize(vec2<f32>(sun.x, sun.z) + vec2<f32>(1e-5, 0.0));
     let sun_hemi = smoothstep(-0.22, 0.86, dot(dir_xz, sun_xz));
-    fog = mix(fog, vec3<f32>(1.84, 0.84, 0.28), golden * sun_hemi * 0.86);
+    let warm_golden = mix(vec3<f32>(1.78, 0.86, 0.34), vec3<f32>(1.88, 0.68, 0.36), is_evening);
+    fog = mix(fog, warm_golden, golden * sun_hemi * 0.84);
+    fog = mix(fog, vec3<f32>(2.15, 0.62, 0.28), deep_sunset * sun_hemi * 0.78);
 
     let sun_cos = clamp(dot(dir, sun), -1.0, 1.0);
     let mie_scatter = hg_phase(sun_cos, 0.68) * 0.62 + hg_phase(sun_cos, 0.30) * 0.38;
-    let sun_tint = mix(vec3<f32>(1.08, 0.96, 0.82), vec3<f32>(1.56, 0.76, 0.26), golden);
-    fog += sun_tint * mie_scatter * (0.24 + golden * 0.78) * day;
+    let sun_tint = mix(
+        mix(vec3<f32>(1.08, 0.96, 0.84), vec3<f32>(1.62, 0.74, 0.32), golden),
+        vec3<f32>(1.92, 0.52, 0.34),
+        deep_sunset * 0.75
+    );
+    fog += sun_tint * mie_scatter * (0.22 + golden * 0.72 + deep_sunset * 0.62) * max(day, deep_sunset * 0.62);
     return fog;
+}
+
+// Niebla exponencial analítica de valle + perspectiva aérea soñadora hasta horizontes LOD4 de 2.2 km (Imágenes 1, 5, 7!)
+fn apply_valley_mist_and_horizon(
+    lit_in: vec3<f32>,
+    world_pos: vec3<f32>,
+    view_dir: vec3<f32>,
+    dist: f32,
+    sun: vec3<f32>,
+    rtgi_enabled: bool,
+    is_iso: bool,
+) -> vec3<f32> {
+    let sun_elev = clamp(sun.y, -0.45, 1.0);
+    let is_evening = smoothstep(0.15, -0.25, sun.x);
+    let day = smoothstep(-0.14, 0.24, sun_elev);
+    let golden = exp(-abs(sun_elev - 0.18) * 4.4);
+    let deep_sunset = exp(-pow((sun_elev + 0.08) / 0.17, 2.0)) * (0.45 + 0.55 * is_evening);
+    let light_energy = max(day, deep_sunset * 0.78);
+
+    let fog_start = frame.fog_params.x;
+    let fog_end = frame.fog_params.y;
+    let fog_t = smoothstep(fog_start, fog_end, dist);
+    // En Primera Persona: horizonte suave hasta 2.2 km (LOD4).
+    // En Isométrico: eliminar el velo gris sobre la maqueta para conservar sombras esmeralda ricas y caliza nítida (Imagen 1!).
+    let iso_edge_fog = smoothstep(fog_start * 1.15, fog_end * 1.30, dist) * 0.06;
+    let fog_strength = select(pow(fog_t, 1.75) * 0.985, iso_edge_fog, is_iso);
+    let underground = smoothstep(4.0, -24.0, frame.camera_pos.y);
+    let deep_mantle = smoothstep(-145.0, -205.0, frame.camera_pos.y);
+    let cavern_haze_col = mix(vec3<f32>(0.012, 0.020, 0.036), vec3<f32>(0.038, 0.014, 0.016), deep_mantle);
+    let fog_color = mix(eval_horizon_fog_hdr(view_dir, sun), cavern_haze_col, underground);
+
+    var final_hdr = lit_in;
+
+    // Integral analítica de niebla de valle en superficie + bruma cavernosa bajo tierra (`y < 0`)
+    if is_iso {
+        // Profundidad atmosférica ultra-limpia solo en hondonadas lejanas del diorama isométrico (cero lavado gris en primer plano!)
+        let sea_level = frame.volumetric_params.z;
+        let iso_depth = smoothstep(320.0, 560.0, dist);
+        let iso_low = exp(-max(world_pos.y - sea_level, 0.0) * 0.045);
+        let iso_mist = iso_depth * (0.025 + 0.055 * iso_low);
+        let iso_tint = mix(
+            vec3<f32>(0.016, 0.028, 0.056),
+            mix(vec3<f32>(0.16, 0.28, 0.48), vec3<f32>(0.24, 0.20, 0.42), max(golden, deep_sunset) * 0.65),
+            light_energy
+        );
+        final_hdr = mix(final_hdr, iso_tint, clamp(iso_mist, 0.0, 0.09));
+    } else if dist > 22.0 {
+        if underground > 0.5 {
+            let cave_fog = (1.0 - exp(-max(dist - 16.0, 0.0) * 0.0085)) * 0.62 * underground;
+            final_hdr = mix(final_hdr, cavern_haze_col, clamp(cave_fog, 0.0, 0.68));
+        } else {
+            let sea_level = frame.volumetric_params.z;
+            let h_ref = sea_level + 4.0;
+            let k_falloff = 0.019;
+            let y0 = max(frame.camera_pos.y - h_ref, -10.0);
+            let y1 = max(world_pos.y - h_ref, -10.0);
+            let dy = y1 - y0;
+            let h_integral = select(
+                (exp(-k_falloff * y0) - exp(-k_falloff * y1)) / (k_falloff * dy),
+                exp(-k_falloff * y0),
+                abs(dy) < 0.05
+            );
+            let valley_pool = clamp(h_integral, 0.0, 1.35);
+            let low_floor_boost = exp(-max(world_pos.y - (sea_level + 8.0), 0.0) * 0.025) * 0.35;
+            let base_density = mix(0.00145, 0.00215, max(golden, deep_sunset * 0.8))
+                * (0.28 + 0.72 * valley_pool + low_floor_boost);
+            let mist_cap = 0.56;
+            var aerial_t = (1.0 - exp(-max(dist - 22.0, 0.0) * base_density)) * mist_cap;
+
+            var air_open = 1.0;
+            if rtgi_enabled {
+                let p1 = frame.camera_pos.xyz + view_dir * min(dist * 0.35, 32.0);
+                let p2 = frame.camera_pos.xyz + view_dir * min(dist * 0.72, 74.0);
+                air_open = (sample_air_sky_visibility(p1) + sample_air_sky_visibility(p2)) * 0.5;
+            }
+
+            let eff_sun = normalize(vec3<f32>(sun.x, max(sun.y, 0.11), sun.z));
+            let sun_cos = clamp(dot(view_dir, eff_sun), -1.0, 1.0);
+            let mie_shaft = (hg_phase(sun_cos, 0.70) * 0.54 + hg_phase(sun_cos, 0.30) * 0.30) * light_energy;
+
+            let cool_mist_day = vec3<f32>(0.34, 0.52, 0.80);
+            let cool_mist_golden = mix(vec3<f32>(0.30, 0.46, 0.76), vec3<f32>(0.40, 0.32, 0.62), is_evening * 0.65);
+            let mist_sunset = vec3<f32>(0.82, 0.24, 0.46);
+            var valley_mist_col = mix(vec3<f32>(0.015, 0.026, 0.058), cool_mist_day, day);
+            valley_mist_col = mix(valley_mist_col, cool_mist_golden, golden * 0.55);
+            valley_mist_col = mix(valley_mist_col, mist_sunset, deep_sunset * 0.84);
+
+            let golden_shaft_col = mix(
+                mix(vec3<f32>(1.16, 0.98, 0.80), vec3<f32>(1.88, 0.90, 0.36), golden),
+                vec3<f32>(2.04, 0.58, 0.38),
+                deep_sunset * 0.78
+            );
+            let aerial_col = mix(
+                valley_mist_col + golden_shaft_col * mie_shaft * (0.20 + golden * 0.72 + deep_sunset * 0.62),
+                cavern_haze_col,
+                underground
+            );
+
+            aerial_t *= air_open;
+            final_hdr = mix(final_hdr, aerial_col, clamp(aerial_t, 0.0, mist_cap));
+        }
+    }
+
+    return mix(final_hdr, fog_color, fog_strength);
 }
 
 fn hash21_vox(p: vec2<f32>) -> f32 {
@@ -431,10 +554,10 @@ fn eval_emissive_hdr(
 ) -> vec3<f32> {
     let pulse = 0.92 + 0.08 * sin(frame.camera_pos.w * 2.2 + world_pos.x * 0.4 + world_pos.z * 0.35);
     switch tex_layer {
-        case 10u: { // GLOW_MUSHROOM_CYAN
+        case 10u: { // GLOW_MUSHROOM_CYAN + branquias inferiores cian de hongos violeta gigantes (Imagen 7!)
             let is_spot = smoothstep(0.68, 0.92, emissive_mask);
             let form = mix(0.62 + 0.38 * shade_mod, 1.0, is_spot);
-            let tint = mix(vec3<f32>(0.06, 1.72, 2.08), vec3<f32>(0.38, 2.68, 2.80), is_spot);
+            let tint = mix(vec3<f32>(0.06, 1.68, 2.04), vec3<f32>(0.42, 2.60, 2.78), is_spot);
             return tint * emissive_mask * form * pulse;
         }
         case 70u: { // LAVA_MAGMA
@@ -449,22 +572,22 @@ fn eval_emissive_hdr(
             let magma_col = mix(vec3<f32>(2.48, 0.20, 0.015), vec3<f32>(4.25, 0.84, 0.08), molten * molten);
             return magma_col * molten * lava_pulse;
         }
-        case 71u: { // GLOW_MUSHROOM_MAGENTA
-            let is_spot = smoothstep(0.68, 0.92, emissive_mask);
-            let form = mix(0.62 + 0.38 * shade_mod, 1.0, is_spot);
-            let tint = mix(vec3<f32>(2.04, 0.16, 1.78), vec3<f32>(2.85, 0.56, 2.52), is_spot);
+        case 71u: { // GLOW_MUSHROOM_MAGENTA -> sombrero aterciopelado violeta real oscuro (emisión muy sutil, cero blowout Bloom; branquias `-Y` son cian!)
+            let is_spot = smoothstep(0.18, 0.32, emissive_mask);
+            let form = mix(0.45 + 0.55 * shade_mod, 0.95, is_spot);
+            let tint = mix(vec3<f32>(0.24, 0.08, 0.48), vec3<f32>(0.58, 0.44, 1.12), is_spot);
             return tint * emissive_mask * form * pulse;
         }
         case 73u: { // AMETHYST_CRYSTAL
-            return vec3<f32>(1.52, 0.48, 2.58) * emissive_mask * pulse;
+            return vec3<f32>(1.42, 0.46, 2.48) * emissive_mask * pulse;
         }
         case 77u: { // LANTERN_WARM
             let flicker = 0.95 + 0.05 * sin(frame.camera_pos.w * 5.2 + world_pos.x * 1.9);
-            return vec3<f32>(3.25, 1.82, 0.58) * emissive_mask * flicker;
+            return vec3<f32>(3.15, 1.78, 0.56) * emissive_mask * flicker;
         }
         default: {
             if (flags & 2u) != 0u {
-                return albedo * 2.0 * max(emissive_mask, 0.60);
+                return albedo * 1.9 * max(emissive_mask, 0.55);
             }
             return vec3<f32>(0.0);
         }
@@ -473,7 +596,6 @@ fn eval_emissive_hdr(
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // 1. Muestreo libre de costuras y parpadeo (`textureSampleGrad` + sharp-pixel box AA)
     let duv_dx = dpdx(in.uv);
     let duv_dy = dpdy(in.uv);
     let tex_size = 16.0;
@@ -498,15 +620,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let v_to_cam = -view_dir;
     let is_iso = frame.sun_dir.w > 0.5;
 
-    // Calcular distancia de niebla temprano para omitir sombras DDA costosas en el horizonte >95% cubierto
     let fog_start = frame.fog_params.x;
     let fog_end = frame.fog_params.y;
     let fog_t = smoothstep(fog_start, fog_end, dist);
-    let fog_strength = select(fog_t * fog_t * 0.985, fog_t * 0.16, is_iso);
+    let fog_strength = select(pow(fog_t, 1.75) * 0.985, fog_t * 0.16, is_iso);
 
     let is_foliage = ((in.flags & 1u) != 0u) || is_foliage_layer(in.tex_layer);
 
-    // Micro-relieve táctil sutil desde `height` (limitado en gradiente y omitido en follaje para cero bordes de 1px en siluetas)
     let bump_fade = (1.0 - smoothstep(14.0, 44.0, dist)) * select(1.0, 0.0, is_foliage);
     let dh_dx = dpdx(height_val);
     let dh_dy = dpdy(height_val);
@@ -517,38 +637,44 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let safe_bump = raw_bump * min(1.0, 0.75 / max(bump_len, 1e-4));
     let n = normalize(geom_n - safe_bump * (0.26 * bump_fade));
 
-    let sun_elev = clamp(sun.y, -0.35, 1.0);
-    let day = smoothstep(-0.08, 0.25, sun_elev);
-    let golden = exp(-abs(sun_elev - 0.14) * 5.2);
-    // Sol directo cálido dorado con alto contraste cinematográfico sobre sombras atmosféricas azules
-    let sun_color = mix(vec3<f32>(2.85, 2.54, 2.12), vec3<f32>(3.85, 1.88, 0.70), golden) * day;
+    // Regímenes atmosféricos: mañana dorada (07:30), hora dorada ámbar-rosa / sombras índigo (17:00), atardecer magenta-naranja (18:45!)
+    let sun_elev = clamp(sun.y, -0.45, 1.0);
+    let is_evening = smoothstep(0.15, -0.25, sun.x);
+    let day = smoothstep(-0.14, 0.24, sun_elev);
+    let golden = exp(-abs(sun_elev - 0.18) * 4.4);
+    let deep_sunset = exp(-pow((sun_elev + 0.08) / 0.17, 2.0)) * (0.45 + 0.55 * is_evening);
+    let light_energy = max(day, deep_sunset * 0.84);
+    let eff_sun = normalize(vec3<f32>(sun.x, max(sun.y, 0.11), sun.z));
 
-    // 2. Luz directa solar + DDA Shadow Ray adaptativo (bypass total en `rt_sun_shadows=0`, `ndl<=0.005`, o niebla >95%)
-    let ndl_geom = dot(geom_n, sun);
-    let ndl = max(dot(n, sun), 0.0);
+    let golden_sun_col = mix(vec3<f32>(3.65, 1.98, 0.78), vec3<f32>(3.92, 1.66, 0.86), is_evening);
+    let surface_sun_mask = smoothstep(-28.0, 4.0, in.world_pos.y);
+    var sun_color = mix(vec3<f32>(2.78, 2.52, 2.16), golden_sun_col, golden);
+    sun_color = mix(sun_color, vec3<f32>(4.15, 1.38, 0.62), deep_sunset * 0.88) * light_energy * surface_sun_mask;
+
+    let ndl_geom = dot(geom_n, eff_sun);
+    let ndl = max(dot(n, eff_sun), 0.0);
     let terminator = smoothstep(0.0, 0.11, ndl_geom);
     var shadow = 1.0;
     var cloud_vis = 1.0;
 
-    if ndl_geom > 0.005 && day > 0.01 {
+    if ndl_geom > 0.005 && light_energy > 0.01 && surface_sun_mask > 0.005 {
         if frame.render_flags.z > 0.5 && fog_strength < 0.96 {
-            cloud_vis = eval_cloud_shadow(in.world_pos, sun);
+            cloud_vis = eval_cloud_shadow(in.world_pos, eff_sun);
         }
         if frame.render_flags.x > 0.5 && fog_strength < 0.95 {
             let base_steps = clamp(i32(frame.render_flags.y), 16, 384);
-            let dist_scale = mix(1.0, 0.36, smoothstep(85.0, 215.0, dist));
-            let max_steps = max(i32(f32(base_steps) * dist_scale), 20);
-            let max_ray_dist = mix(185.0, 96.0, smoothstep(85.0, 215.0, dist));
+            let dist_scale = mix(1.0, 0.42, smoothstep(105.0, 260.0, dist));
+            let max_steps = max(i32(f32(base_steps) * dist_scale), 24);
+            // Alcance extendido para sombras diagonales largas de torres góticas de 150 m (Imagen 1!)
+            let max_ray_dist = mix(245.0, 128.0, smoothstep(110.0, 260.0, dist));
 
-            // Sesgo adaptativo por pendiente y distancia: elimina auto-sombreado escalonado en aristas voxel
             let slope_bias = mix(0.085, 0.032, clamp(ndl_geom, 0.0, 1.0));
             let dist_bias = clamp(dist * 0.00042, 0.0, 0.075);
-            let ray_origin = in.world_pos + geom_n * (slope_bias + dist_bias) + sun * 0.032;
+            let ray_origin = in.world_pos + geom_n * (slope_bias + dist_bias) + eff_sun * 0.032;
 
-            let hit_res = trace_sun_shadow(ray_origin, sun, max_steps, max_ray_dist);
+            let hit_res = trace_sun_shadow(ray_origin, eff_sun, max_steps, max_ray_dist);
             if hit_res.x < 0.5 {
-                // Contacto nítido de cerca + penumbra suave atmosférica para bloqueadores lejanos (cero ruido)
-                shadow = smoothstep(10.0, 54.0, hit_res.y) * 0.13;
+                shadow = smoothstep(12.0, 62.0, hit_res.y) * 0.12;
             }
         }
         shadow *= cloud_vis;
@@ -556,79 +682,83 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         shadow = 0.0;
     }
 
-    // Especular PBR sutil (hielo glaciar, obsidiana, amatista, barro húmedo brillan bajo el sol)
-    let h_vec = normalize(sun + v_to_cam);
+    let h_vec = normalize(eff_sun + v_to_cam);
     let spec_pow = mix(128.0, 10.0, roughness * roughness);
     let spec_f0 = mix(0.04, 0.09, 1.0 - roughness);
     let ndh = max(dot(n, h_vec), 0.0);
     let spec = pow(ndh, spec_pow) * spec_f0 * (1.0 - roughness * 0.78) * shadow * ndl * terminator;
 
-    // 3. Iluminación indirecta: Probe RTGI Multi-Rebote (High+) o hemisferio escultórico + wrap cálido en `Low`
-    let sky_hemi_day = mix(vec3<f32>(0.22, 0.40, 0.74), vec3<f32>(0.24, 0.38, 0.72), golden);
-    let sky_hemi = mix(vec3<f32>(0.018, 0.034, 0.076), sky_hemi_day, day);
-    let ground_bounce_day = mix(vec3<f32>(0.16, 0.15, 0.11), vec3<f32>(0.24, 0.15, 0.09), golden);
-    let ground_bounce = mix(vec3<f32>(0.010, 0.016, 0.030), ground_bounce_day, day);
+    // Sombras atmosféricas: azul frío de día -> índigo en 17:00 -> ciruela-violeta en 18:45 (Imagen 2!)
+    let sky_hemi_golden = mix(vec3<f32>(0.22, 0.36, 0.70), vec3<f32>(0.22, 0.24, 0.64), is_evening);
+    var sky_hemi_lit = mix(vec3<f32>(0.22, 0.38, 0.72), sky_hemi_golden, golden);
+    sky_hemi_lit = mix(sky_hemi_lit, vec3<f32>(0.42, 0.13, 0.38), deep_sunset * 0.88);
+    let sky_hemi = mix(vec3<f32>(0.018, 0.034, 0.076), sky_hemi_lit, light_energy);
+
+    var ground_bounce_lit = mix(vec3<f32>(0.15, 0.14, 0.11), vec3<f32>(0.22, 0.14, 0.11), golden);
+    ground_bounce_lit = mix(ground_bounce_lit, vec3<f32>(0.24, 0.09, 0.16), deep_sunset * 0.85);
+    let ground_bounce = mix(vec3<f32>(0.010, 0.016, 0.030), ground_bounce_lit, light_energy);
+
     let hemi_t = geom_n.y * 0.5 + 0.5;
-    let fallback_ambient = mix(ground_bounce, sky_hemi, hemi_t) * 0.62;
+    let frag_mantle = smoothstep(-145.0, -205.0, in.world_pos.y);
+    let cavern_amb = mix(vec3<f32>(0.014, 0.022, 0.040), vec3<f32>(0.036, 0.016, 0.014), frag_mantle);
+    let fallback_ambient = mix(cavern_amb, mix(ground_bounce, sky_hemi, hemi_t) * 0.62, surface_sun_mask);
 
     var indirect = fallback_ambient;
-    var canopy_sky_vis = 0.72;
+    var canopy_sky_vis = 0.72 * surface_sun_mask;
     let rtgi_enabled = frame.render_flags.w > 0.5 && probe_grid.origin_probes.w != 0;
     if rtgi_enabled {
         let rtgi = sample_rtgi_probes(in.world_pos, geom_n);
-        // En cuevas cubiertas, las probes devuelven irradiancia y `sky_vis` casi nulos salvo junto a emisivos!
-        let cool_sky_tint = sky_hemi * rtgi.sky_vis * (0.10 + 0.08 * max(geom_n.y, 0.0));
+        let cool_sky_tint = sky_hemi * rtgi.sky_vis * surface_sun_mask * (0.10 + 0.08 * max(geom_n.y, 0.0));
         let rtgi_indirect = rtgi.irradiance * 0.76 + cool_sky_tint + vec3<f32>(0.003, 0.005, 0.010);
         indirect = mix(fallback_ambient, rtgi_indirect, rtgi.confidence);
-        canopy_sky_vis = mix(0.72, rtgi.sky_vis, rtgi.confidence);
+        canopy_sky_vis = mix(0.72 * surface_sun_mask, rtgi.sky_vis, rtgi.confidence);
     } else {
-        // Modo Low (sin RTGI): hemisferio enriquecido (~1.2x día) + half-Lambert cálido + piso nocturno legible (~0.032)
-        // para que acantilados, basalto volcánico y colinas sombreadas jamás se aplasten a negro puro!
-        let low_sky = mix(vec3<f32>(0.036, 0.052, 0.096), sky_hemi_day * 1.22, day);
-        let low_ground = mix(vec3<f32>(0.026, 0.030, 0.044), ground_bounce_day * 1.38, day);
+        // Modo Low (0 RTGI, 0 DDA): hemisferio luminoso en superficie y bruma cavernosa legible bajo tierra
+        let low_sky = mix(vec3<f32>(0.036, 0.052, 0.096), sky_hemi_lit * 1.22, light_energy);
+        let low_ground = mix(vec3<f32>(0.026, 0.030, 0.044), ground_bounce_lit * 1.38, light_energy);
         let half_lambert = ndl_geom * 0.5 + 0.5;
         let warm_wrap = sun_color * (0.14 * half_lambert) * (0.55 + 0.45 * cloud_vis);
-        indirect = mix(low_ground, low_sky, hemi_t) + warm_wrap;
+        let surface_low = mix(low_ground, low_sky, hemi_t) + warm_wrap;
+        let cave_low = cavern_amb * (1.8 + 0.6 * hemi_t);
+        indirect = mix(cave_low, surface_low, surface_sun_mask);
     }
 
-    // Contraste direccional para legibilidad arquitectónica de caras voxel
     let dir_shade = 0.85 + 0.15 * abs(geom_n.y) + 0.05 * max(geom_n.x, 0.0);
     let combined_ao = in.ao * micro_ao;
 
     let direct_diffuse = albedo * sun_color * ndl * terminator * shadow * 1.14;
     let direct_spec = sun_color * spec * 1.20;
 
-    // 4. Translucidez solar dorada en follaje retroiluminado (SSS @jj3maj en abedul, otoño y cerezo!)
     var foliage_sss = vec3<f32>(0.0);
-    if is_foliage && day > 0.01 {
-        let v_dot_sun = max(dot(view_dir, sun), 0.0);
+    if is_foliage && light_energy > 0.01 {
+        let v_dot_sun = max(dot(view_dir, eff_sun), 0.0);
         let is_conifer = in.tex_layer == 63u || in.tex_layer == 64u;
         let conifer_scale = select(1.0, 0.40, is_conifer);
         let forward_glow = pow(v_dot_sun, 4.5) * 0.86 + pow(v_dot_sun, 1.8) * 0.26;
         let back_wrap = max(-ndl_geom, 0.0) * 0.36 + (1.0 - abs(ndl_geom)) * 0.14;
-        // Paso por dosel fino: hojas iluminadas o bajo cielo abierto brillan; en cuevas oscuras (`canopy_sky_vis≈0`) se apagan
         let canopy_pass = max(shadow * 0.90, canopy_sky_vis * (0.28 + 0.50 * cloud_vis) * 0.80);
         let sss_tint = mix(
             albedo * vec3<f32>(1.24, 1.16, 0.68),
-            albedo * vec3<f32>(1.48, 0.96, 0.40),
-            golden * 0.62
+            albedo * vec3<f32>(1.52, 0.92, 0.42),
+            max(golden, deep_sunset) * 0.65
         );
         foliage_sss = sss_tint * sun_color * (forward_glow * 0.42 + back_wrap * 0.22) * canopy_pass * conifer_scale;
     }
 
     var lit = (direct_diffuse + albedo * indirect * dir_shade + foliage_sss) * combined_ao + direct_spec;
 
-    // Agua `Low` (sin copia de escena): tinte Beer-Lambert submarino directo (0 pasadas extra) para que la arena
-    // sumergida (y < SEA_LEVEL 26.0) no atraviese el alpha del agua como cuadros blancos deslumbrantes!
-    if frame.fog_params.w < 0.5 && in.world_pos.y < 26.0 {
-        let sub_depth = clamp(26.0 - in.world_pos.y, 0.0, 22.0);
+    // Agua `Low` (sin copia de escena): tinte Beer-Lambert submarino solo en plataforma costera (nunca en cavernas secas y < 0!)
+    let sea_level = frame.volumetric_params.z;
+    let cam_surface = smoothstep(-8.0, 12.0, frame.camera_pos.y);
+    if frame.fog_params.w < 0.5 && cam_surface > 0.01 && in.world_pos.y < sea_level && in.world_pos.y > sea_level - 26.0 {
+        let sub_depth = clamp(sea_level - in.world_pos.y, 0.0, 22.0);
         let low_beer = exp(-sub_depth * vec3<f32>(0.38, 0.12, 0.06));
-        let shallow_mask = smoothstep(8.0, 25.5, in.world_pos.y);
-        let low_scatter = vec3<f32>(0.022, 0.19, 0.29) * (0.14 + 0.86 * day) * shallow_mask;
-        lit = lit * low_beer + low_scatter * (vec3<f32>(1.0) - low_beer) * 0.42;
+        let shallow_mask = smoothstep(sea_level - 22.0, sea_level - 0.5, in.world_pos.y) * cam_surface;
+        let low_scatter = vec3<f32>(0.022, 0.19, 0.29) * (0.14 + 0.86 * light_energy);
+        let tinted = lit * low_beer + low_scatter * (vec3<f32>(1.0) - low_beer) * 0.42;
+        lit = mix(lit, tinted, shallow_mask);
     }
 
-    // 5. Emisivos HDR multicolor (alimentan el Bloom físico conservando volumen voxel)
     lit += eval_emissive_hdr(
         in.tex_layer,
         emissive_mask,
@@ -638,47 +768,154 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         combined_ao * dir_shade,
     );
 
-    // 6. Perspectiva aérea volumétrica + neblina solar direccional Mie (techo contenido a 0.28 para bosques vívidos!)
-    let fog_color = eval_horizon_fog_hdr(view_dir, sun);
-    var final_hdr = lit;
+    let final_hdr = apply_valley_mist_and_horizon(
+        lit,
+        in.world_pos,
+        view_dir,
+        dist,
+        sun,
+        rtgi_enabled,
+        is_iso,
+    );
+    return vec4<f32>(final_hdr, 1.0);
+}
 
-    if !is_iso && dist > 18.0 {
-        let avg_y = (frame.camera_pos.y + in.world_pos.y) * 0.5;
-        let valley_height = exp(-max(avg_y - 24.0, 0.0) * 0.022);
-        let base_density = mix(0.0012, 0.0020, golden) * (0.36 + 0.64 * valley_height);
-        var aerial_t = (1.0 - exp(-max(dist - 18.0, 0.0) * base_density)) * 0.27;
+// Entry point dedicado para flora 3D cruzada (`TALL_GRASS`, margaritas, flores azules, helechos,
+// lavanda, nenúfares, corales) y penachos plumosos exteriores de hojas (`LEAVES_*`):
+// - Doble cara (`cull_mode: None`), recorte `alpha < 0.45`, UV con clamp anti-sangrado superior/inferior,
+//   luz difusa envuelta + retroiluminación SSS cálida y sombra DDA moteada del dosel!
+@fragment
+fn fs_flora(in: VsOut) -> @location(0) vec4<f32> {
+    let duv_dx = dpdx(in.uv);
+    let duv_dy = dpdy(in.uv);
+    let tex_size = 16.0;
+    let p = in.uv * tex_size;
+    let fw = max(abs(duv_dx) + abs(duv_dy), vec2<f32>(1e-4)) * tex_size;
+    let nearest_edge = floor(p + vec2<f32>(0.5));
+    let p_aa = nearest_edge + clamp((p - nearest_edge) / min(fw, vec2<f32>(1.0)), vec2<f32>(-0.5), vec2<f32>(0.5));
+    // Clamping estricto dentro de `[0.5/16, 15.5/16]` para que la raíz (`v=1`) jamás sangre sobre la punta transparente (`v=0`)!
+    let sample_uv = clamp(p_aa / tex_size, vec2<f32>(0.5 / tex_size), vec2<f32>(1.0 - 0.5 / tex_size));
 
-        // Enmascarar neblina solar dentro de cavernas mediante 2 lecturas O(1) de visibilidad celeste en `probes`
-        var air_open = 1.0;
-        if rtgi_enabled {
-            let p1 = frame.camera_pos.xyz + view_dir * min(dist * 0.35, 28.0);
-            let p2 = frame.camera_pos.xyz + view_dir * min(dist * 0.72, 68.0);
-            air_open = (sample_air_sky_visibility(p1) + sample_air_sky_visibility(p2)) * 0.5;
-        }
-
-        // Haz solar dorado cálido modulado por claros de nubes cuando miramos hacia el sol
-        let sun_cos = clamp(dot(view_dir, sun), -1.0, 1.0);
-        let mie_shaft = (hg_phase(sun_cos, 0.72) * 0.56 + hg_phase(sun_cos, 0.32) * 0.30) * day;
-        var shaft_cloud = 1.0;
-        if frame.render_flags.z > 0.5 && sun_cos > 0.15 && day > 0.04 {
-            let mid_ray = frame.camera_pos.xyz + view_dir * min(dist * 0.55, 72.0);
-            shaft_cloud = 0.45 + 0.55 * eval_cloud_shadow(mid_ray, sun);
-        }
-
-        let cool_haze = mix(
-            vec3<f32>(0.016, 0.028, 0.062),
-            mix(vec3<f32>(0.28, 0.56, 0.94), vec3<f32>(0.28, 0.52, 0.88), golden * 0.65),
-            day
-        );
-        let golden_shaft_col = mix(vec3<f32>(1.18, 0.98, 0.76), vec3<f32>(1.92, 0.96, 0.34), golden);
-        let aerial_col = cool_haze + golden_shaft_col * mie_shaft * (0.26 + golden * 0.88) * shaft_cloud;
-
-        aerial_t *= air_open;
-        final_hdr = mix(final_hdr, aerial_col, clamp(aerial_t, 0.0, 0.28));
+    let albedo_rgba = textureSampleGrad(voxel_albedo, voxel_sampler, sample_uv, i32(in.tex_layer), duv_dx, duv_dy);
+    if albedo_rgba.a < 0.45 {
+        discard;
     }
 
-    // Neblina de horizonte suave y continua con `sky.wgsl`
-    final_hdr = mix(final_hdr, fog_color, fog_strength);
+    let albedo = albedo_rgba.rgb;
+    let pbr = textureSampleGrad(voxel_pbr, voxel_sampler, sample_uv, i32(in.tex_layer), duv_dx, duv_dy);
+    let micro_ao = mix(0.70, 1.0, pbr.g);
 
+    let sun = normalize(frame.sun_dir.xyz);
+    let sun_elev = clamp(sun.y, -0.45, 1.0);
+    let is_evening = smoothstep(0.15, -0.25, sun.x);
+    let day = smoothstep(-0.14, 0.24, sun_elev);
+    let golden = exp(-abs(sun_elev - 0.18) * 4.4);
+    let deep_sunset = exp(-pow((sun_elev + 0.08) / 0.17, 2.0)) * (0.45 + 0.55 * is_evening);
+    let light_energy = max(day, deep_sunset * 0.84);
+    let eff_sun = normalize(vec3<f32>(sun.x, max(sun.y, 0.11), sun.z));
+
+    let golden_sun_col = mix(vec3<f32>(3.65, 1.98, 0.78), vec3<f32>(3.92, 1.66, 0.86), is_evening);
+    let surface_sun_mask = smoothstep(-28.0, 4.0, in.world_pos.y);
+    var sun_color = mix(vec3<f32>(2.78, 2.52, 2.16), golden_sun_col, golden);
+    sun_color = mix(sun_color, vec3<f32>(4.15, 1.38, 0.62), deep_sunset * 0.88) * light_energy * surface_sun_mask;
+
+    let to_frag = in.world_pos - frame.camera_pos.xyz;
+    let dist = length(to_frag);
+    let view_dir = to_frag / max(dist, 0.001);
+    let is_iso = frame.sun_dir.w > 0.5;
+    let up_n = vec3<f32>(0.0, 1.0, 0.0);
+
+    // Sombra DDA solar rápida sobre la flora cercana para recibir luz moteada bajo los árboles (Imagen 6!)
+    var shadow = 1.0;
+    var cloud_vis = 1.0;
+    if light_energy > 0.01 && surface_sun_mask > 0.005 {
+        if frame.render_flags.z > 0.5 {
+            cloud_vis = eval_cloud_shadow(in.world_pos, eff_sun);
+        }
+        if frame.render_flags.x > 0.5 && dist < 115.0 {
+            let max_steps = min(clamp(i32(frame.render_flags.y), 24, 96), 72);
+            let ray_origin = in.world_pos + vec3<f32>(0.0, 0.18, 0.0) + eff_sun * 0.08;
+            let hit_res = trace_sun_shadow(ray_origin, eff_sun, max_steps, 120.0);
+            if hit_res.x < 0.5 {
+                shadow = smoothstep(8.0, 44.0, hit_res.y) * 0.16;
+            }
+        }
+        shadow *= cloud_vis;
+    } else {
+        shadow = 0.0;
+    }
+
+    // Luz indirecta (RTGI Probes en High+, hemisferio cálido en Low)
+    let sky_hemi_golden = mix(vec3<f32>(0.22, 0.36, 0.70), vec3<f32>(0.22, 0.24, 0.64), is_evening);
+    var sky_hemi_lit = mix(vec3<f32>(0.22, 0.38, 0.72), sky_hemi_golden, golden);
+    sky_hemi_lit = mix(sky_hemi_lit, vec3<f32>(0.42, 0.13, 0.38), deep_sunset * 0.88);
+    let sky_hemi = mix(vec3<f32>(0.018, 0.034, 0.076), sky_hemi_lit, light_energy);
+
+    var ground_bounce_lit = mix(vec3<f32>(0.15, 0.14, 0.11), vec3<f32>(0.22, 0.14, 0.11), golden);
+    ground_bounce_lit = mix(ground_bounce_lit, vec3<f32>(0.24, 0.09, 0.16), deep_sunset * 0.85);
+    let ground_bounce = mix(vec3<f32>(0.010, 0.016, 0.030), ground_bounce_lit, light_energy);
+
+    let fallback_ambient = mix(ground_bounce, sky_hemi, 0.75) * 0.66;
+    var indirect = fallback_ambient;
+    var canopy_sky_vis = 0.75;
+    let rtgi_enabled = frame.render_flags.w > 0.5 && probe_grid.origin_probes.w != 0;
+    if rtgi_enabled {
+        let rtgi = sample_rtgi_probes(in.world_pos + vec3<f32>(0.0, 0.25, 0.0), up_n);
+        let cool_sky_tint = sky_hemi * rtgi.sky_vis * 0.18;
+        let rtgi_indirect = rtgi.irradiance * 0.80 + cool_sky_tint + vec3<f32>(0.004, 0.006, 0.012);
+        indirect = mix(fallback_ambient, rtgi_indirect, rtgi.confidence);
+        canopy_sky_vis = mix(0.75, rtgi.sky_vis, rtgi.confidence);
+    } else {
+        let low_sky = mix(vec3<f32>(0.038, 0.054, 0.098), sky_hemi_lit * 1.24, light_energy);
+        let low_ground = mix(vec3<f32>(0.028, 0.032, 0.046), ground_bounce_lit * 1.38, light_energy);
+        let warm_wrap = sun_color * 0.13 * (0.55 + 0.45 * cloud_vis);
+        indirect = mix(low_ground, low_sky, 0.74) + warm_wrap;
+    }
+
+    // Sombreado orgánico bilateral para hojas finas y briznas (sin costuras oscuras en X)
+    let ndl_up = clamp(dot(up_n, eff_sun) * 0.72 + 0.28, 0.0, 1.0);
+    let direct_diffuse = albedo * sun_color * ndl_up * shadow * 1.06;
+
+    // Retroiluminación solar cálida (SSS) para que puntas de pasto, margaritas y hojas plumosas resplandezcan al sol!
+    let v_dot_sun = max(dot(view_dir, eff_sun), 0.0);
+    let forward_glow = pow(v_dot_sun, 4.0) * 0.92 + pow(v_dot_sun, 1.6) * 0.30;
+    let canopy_pass = max(shadow * 0.94, canopy_sky_vis * (0.28 + 0.46 * cloud_vis) * 0.72);
+    let sss_tint = mix(
+        albedo * vec3<f32>(1.28, 1.20, 0.74),
+        albedo * vec3<f32>(1.56, 0.94, 0.46),
+        max(golden, deep_sunset) * 0.65
+    );
+    let is_conifer = in.tex_layer == 63u || in.tex_layer == 64u;
+    let sss_scale = select(1.0, 0.45, is_conifer);
+    let flora_sss = sss_tint * sun_color * (forward_glow * 0.46 + 0.14) * canopy_pass * sss_scale * light_energy;
+
+    // Gradiente sutil raíz->punta en plantas de suelo (`v = 1` raíz ligeramente más sombreada, `v = 0` punta luminosa)
+    let is_plant = is_ground_plant_layer(in.tex_layer);
+    let root_grad = select(1.0, mix(1.04, 0.74, clamp(in.uv.y, 0.0, 1.0)), is_plant);
+    let combined_ao = in.ao * micro_ao * root_grad;
+
+    var lit = (direct_diffuse + albedo * indirect + flora_sss) * combined_ao;
+
+    // Corales sumergidos bajo `SEA_LEVEL` en modo `WaterQuality::Low` (sin afectar cavernas subterráneas)
+    let sea_level = frame.volumetric_params.z;
+    let cam_surface = smoothstep(-8.0, 12.0, frame.camera_pos.y);
+    if frame.fog_params.w < 0.5 && cam_surface > 0.01 && in.world_pos.y < sea_level && in.world_pos.y > sea_level - 26.0 {
+        let sub_depth = clamp(sea_level - in.world_pos.y, 0.0, 22.0);
+        let low_beer = exp(-sub_depth * vec3<f32>(0.38, 0.12, 0.06));
+        let shallow_mask = smoothstep(sea_level - 22.0, sea_level - 0.5, in.world_pos.y) * cam_surface;
+        let low_scatter = vec3<f32>(0.022, 0.19, 0.29) * (0.14 + 0.86 * light_energy);
+        let tinted = lit * low_beer + low_scatter * (vec3<f32>(1.0) - low_beer) * 0.42;
+        lit = mix(lit, tinted, shallow_mask);
+    }
+
+    let final_hdr = apply_valley_mist_and_horizon(
+        lit,
+        in.world_pos,
+        view_dir,
+        dist,
+        sun,
+        rtgi_enabled,
+        is_iso,
+    );
     return vec4<f32>(final_hdr, 1.0);
 }

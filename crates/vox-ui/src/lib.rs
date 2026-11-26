@@ -1,10 +1,10 @@
-//! Interfaz gráfica artesanal de Vox Engine v2.1 sobre `egui 0.31`:
-//! - Tema cálido de pasto esmeralda, musgo, roble tallado y piedra (`apply_vox_theme`)
+//! Interfaz gráfica artesanal de Vox Engine v3 sobre `egui 0.31`:
+//! - Tema cálido de pasto de pradera (`#54b442 -> #3a8a2e`), musgo, nogal/roble tallado y piedra (`apply_vox_theme`)
 //! - Sistema procedural de arte pixel-art e iconos 3D isométricos (`pixel_art`)
-//! - Widgets táctiles artesanales compartidos con `vox-launcher` (`widgets`)
-//! - HUD limpio e inmersivo (mira pixel-art, placa acogedora de bioma, hotbar de roble y musgo)
-//! - Ventana modal `ESC` coronada con pasto y flores silvestres (4 pestañas + 24 biomas)
-//! - Cofre de Bloques buscable (`E` / `Tab`) con iconos 3D reales para los 70 materiales
+//! - Widgets táctiles artesanales compartidos con `vox-launcher` (`widgets`, `draw_simple_quality_cards`)
+//! - HUD minimalista e inmersivo (mira limpia, píldora discreta de bioma, hotbar compacta `42px` de roble)
+//! - Menú de Pausa `ESC` limpio en 2 pasos (`PauseView`: tarjeta `380px` -> Ajustes simples / 24 Biomas)
+//! - Cofre de Bloques simplificado (`E` / `Tab`) con chips de categoría y los 70 iconos 3D reales
 
 pub mod hud;
 pub mod inventory;
@@ -15,21 +15,26 @@ pub mod widgets;
 
 pub use egui;
 pub use hud::draw_hud;
-pub use inventory::{draw_inventory_modal, filtered_materials};
+pub use inventory::{
+    INVENTORY_CATEGORY_CHIPS, draw_inventory_modal, filtered_materials, filtered_materials_by_chip,
+    material_matches_chip,
+};
 pub use pixel_art::{
     UiArtCache, build_grass_banner_image, build_grass_crest_image, build_voxel_icon_image,
     grass_banner_texture, grass_crest_texture, paint_voxel_icon, voxel_icon_texture,
 };
 pub use settings_menu::{
-    SettingsTab, draw_graphics_settings_editor, draw_settings_modal, parse_seed_or_hash,
-    preset_friendly_label,
+    PauseView, SettingsTab, draw_graphics_settings_editor, draw_quality_pill_bar,
+    draw_settings_modal, draw_simple_quality_cards, parse_seed_or_hash, preset_friendly_label,
+    simple_quality_label,
 };
 pub use theme::{VoxPalette, apply_vox_theme};
 pub use widgets::{
     draw_carved_stone_card, draw_grass_crowned_panel, draw_grass_overhang_strip,
-    draw_oak_timber_panel, draw_pixel_bevel_box, paint_pixel_sparkle, vox_grass_button,
+    draw_oak_timber_panel, draw_pixel_bevel_box, paint_pixel_sparkle, vox_back_button,
+    vox_chip_button, vox_collapsible_header, vox_grass_button, vox_grass_button_sized,
     vox_nature_checkbox, vox_nature_slider, vox_nature_slider_u32, vox_section_header,
-    vox_terracotta_button, vox_wood_button,
+    vox_terracotta_button, vox_terracotta_button_sized, vox_wood_button, vox_wood_button_sized,
 };
 
 use serde::{Deserialize, Serialize};
@@ -117,8 +122,11 @@ pub struct HudState {
     pub camera_mode: CameraMode,
     pub inventory_open: bool,
     pub pause_open: bool,
+    pub pause_view: PauseView,
+    pub advanced_settings_open: bool,
     pub settings_tab: SettingsTab,
     pub search_query: String,
+    pub inventory_category: String,
     pub sort: InventorySort,
     pub biome_search: String,
     pub biome_category_filter: String,
@@ -149,8 +157,11 @@ impl Default for HudState {
             camera_mode: CameraMode::FirstPerson,
             inventory_open: false,
             pause_open: false,
+            pause_view: PauseView::Menu,
+            advanced_settings_open: false,
             settings_tab: SettingsTab::Graphics,
             search_query: String::new(),
+            inventory_category: String::new(),
             sort: InventorySort::NameAZ,
             biome_search: String::new(),
             biome_category_filter: String::new(),
@@ -195,19 +206,48 @@ impl HudState {
         self.pause_open || self.inventory_open
     }
 
-    /// Alterna la ventana de pausa (`ESC`), cerrando el inventario si estaba abierto.
+    /// Abre una vista concreta de pausa (`Menu`, `Settings` o `Biomes`), útil para UX y capturas QA.
+    #[inline]
+    pub fn open_pause(&mut self, view: PauseView) {
+        self.inventory_open = false;
+        self.pause_open = true;
+        self.pause_view = view;
+    }
+
+    /// Cierra la pausa y reinicia `pause_view` a `PauseView::Menu` para la próxima vez que se pulse `ESC`.
+    #[inline]
+    pub fn close_pause(&mut self) {
+        self.pause_open = false;
+        self.pause_view = PauseView::Menu;
+    }
+
+    /// Alterna la ventana de pausa (`ESC`) en 2 pasos:
+    /// - Si el inventario está abierto -> lo cierra.
+    /// - Si pausa está abierta en `Settings`/`Biomes` -> vuelve limpiamente a `PauseView::Menu`.
+    /// - Si pausa está en `PauseView::Menu` -> cierra pausa y reanuda el juego.
+    /// - Si pausa está cerrada -> abre directamente `PauseView::Menu`.
     pub fn toggle_pause(&mut self) {
         if self.inventory_open {
             self.inventory_open = false;
             return;
         }
-        self.pause_open = !self.pause_open;
+        if self.pause_open {
+            if self.pause_view != PauseView::Menu {
+                self.pause_view = PauseView::Menu;
+            } else {
+                self.pause_open = false;
+            }
+        } else {
+            self.pause_open = true;
+            self.pause_view = PauseView::Menu;
+        }
     }
 
     /// Alterna el inventario (`E` / `Tab`).
     pub fn toggle_inventory(&mut self) {
         if self.pause_open {
             self.pause_open = false;
+            self.pause_view = PauseView::Menu;
             self.inventory_open = true;
         } else {
             self.inventory_open = !self.inventory_open;
@@ -300,7 +340,37 @@ mod tests {
     }
 
     #[test]
-    fn filtered_materials_covers_all_70_placeable_blocks() {
+    fn pause_two_step_navigation_resets_to_menu_on_reopen() {
+        let mut hud = HudState::default();
+        assert!(!hud.pause_open);
+        assert_eq!(hud.pause_view, PauseView::Menu);
+
+        // ESC abre PauseView::Menu
+        hud.toggle_pause();
+        assert!(hud.pause_open);
+        assert_eq!(hud.pause_view, PauseView::Menu);
+
+        // Entrar en Ajustes y pulsar ESC vuelve primero al Menú principal
+        hud.pause_view = PauseView::Settings;
+        hud.toggle_pause();
+        assert!(hud.pause_open);
+        assert_eq!(hud.pause_view, PauseView::Menu);
+
+        // Segundo ESC reanuda el juego
+        hud.toggle_pause();
+        assert!(!hud.pause_open);
+
+        // Si estaba en Biomas y se cierra directamente, reabrir vuelve a Menu
+        hud.open_pause(PauseView::Biomes);
+        assert!(hud.pause_open);
+        assert_eq!(hud.pause_view, PauseView::Biomes);
+        hud.close_pause();
+        assert!(!hud.pause_open);
+        assert_eq!(hud.pause_view, PauseView::Menu);
+    }
+
+    #[test]
+    fn filtered_materials_and_category_chips_cover_all_70_placeable_blocks() {
         let all_az = filtered_materials("", InventorySort::NameAZ);
         assert_eq!(all_az.len(), 70);
         assert!(all_az.windows(2).all(|w| {
@@ -313,6 +383,21 @@ mod tests {
         let glowing = filtered_materials("emissive", InventorySort::NameAZ);
         assert!(glowing.len() >= 5);
         assert!(glowing.iter().all(|v| v.is_emissive()));
+
+        // Verificar que los 5 chips específicos particionan/cubren todos los 70 bloques
+        let mut covered = HashSet::new();
+        for chip in &INVENTORY_CATEGORY_CHIPS[1..] {
+            let found = filtered_materials_by_chip("", chip, InventorySort::NameAZ);
+            assert!(!found.is_empty(), "category chip '{chip}' should not be empty");
+            for id in found {
+                covered.insert(id);
+            }
+        }
+        assert_eq!(
+            covered.len(),
+            70,
+            "quick category chips must cover all 70 placeable blocks"
+        );
     }
 
     #[test]
@@ -332,7 +417,6 @@ mod tests {
                 id
             );
 
-            // Verificar que el sombreado 3D produce múltiples tonos reales (no un bloque plano)
             let unique_colors: HashSet<[u8; 3]> = img
                 .pixels
                 .iter()
@@ -348,7 +432,6 @@ mod tests {
 
             let tex_id = voxel_icon_texture(&ctx, id);
             assert!(unique_tex_ids.insert(tex_id), "duplicate TextureId for {:?}", id);
-            // Verificar caché idempotente
             assert_eq!(voxel_icon_texture(&ctx, id), tex_id);
         }
         assert_eq!(unique_tex_ids.len(), 70);
@@ -367,7 +450,6 @@ mod tests {
             .filter(|p| p.a() == 255 && p.g() > p.r() && p.g() > p.b())
             .count();
         assert!(green_px > 400, "grass banner should be richly green ({green_px} px)");
-        // Debe tener transparencia en los huecos inferiores y sobre las puntas
         let transparent_px = banner.pixels.iter().filter(|p| p.a() == 0).count();
         assert!(transparent_px > 100);
 
@@ -388,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn draw_game_ui_renders_hud_inventory_and_all_settings_tabs_without_panic() {
+    fn draw_game_ui_renders_hud_inventory_and_all_pause_views_without_panic() {
         let ctx = egui::Context::default();
         let mut settings = GameSettings::default();
         let telemetry = UiTelemetry {
@@ -412,7 +494,7 @@ mod tests {
             world_seed: 424242,
         };
 
-        // 1. HUD limpio normal (show_debug_hud == false) y con F3 activo
+        // 1. HUD minimalista normal (show_debug_hud == false) y con F3 activo
         let mut hud = HudState::default();
         settings.gameplay.show_debug_hud = false;
         let actions = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
@@ -424,20 +506,33 @@ mod tests {
         settings.gameplay.show_debug_hud = true;
         let _ = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
 
-        // 2. Cofre de Bloques (Inventario completo con los 70 iconos 3D)
+        // 2. Cofre de Bloques con todos los chips de categoría y búsqueda
         hud.toggle_inventory();
         assert!(hud.inventory_open);
-        let _ = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
+        for chip in INVENTORY_CATEGORY_CHIPS {
+            hud.inventory_category = if chip == "Todos" {
+                String::new()
+            } else {
+                chip.to_string()
+            };
+            let _ = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
+        }
+        hud.inventory_category.clear();
         hud.search_query = "mushroom".to_string();
         let _ = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
 
-        // 3. Modal ESC Pausa y Ajustes en las 4 pestañas
-        hud.inventory_open = false;
-        hud.pause_open = true;
-        for tab in SettingsTab::ALL {
-            hud.settings_tab = tab;
-            let _ = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
-        }
+        // 3. Flujo ESC en 2 pasos: Menu -> Settings (colapsado y expandido) -> Biomes
+        hud.open_pause(PauseView::Menu);
+        let _ = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
+
+        hud.open_pause(PauseView::Settings);
+        hud.advanced_settings_open = false;
+        let _ = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
+        hud.advanced_settings_open = true;
+        let _ = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
+
+        hud.open_pause(PauseView::Biomes);
+        let _ = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
     }
 
     #[test]
@@ -465,7 +560,7 @@ mod tests {
         let telemetry = UiTelemetry::default();
         let mut hud = HudState {
             pause_open: true,
-            settings_tab: SettingsTab::Graphics,
+            pause_view: PauseView::Settings,
             ..HudState::default()
         };
 
@@ -477,7 +572,7 @@ mod tests {
             ..Default::default()
         };
 
-        // Frame 1 carga fuentes + emblema + banner + icono de bioma
+        // Frame 1 carga fuentes + banner + iconos de las 3 tarjetas de calidad
         let out1 = ctx.run(raw_input.clone(), |ctx| {
             let _ = draw_game_ui(ctx, &mut hud, &mut settings, &telemetry);
         });
@@ -502,6 +597,7 @@ mod tests {
         for preset in vox_core::GraphicsPreset::ALL {
             let label = preset_friendly_label(preset);
             assert!(!label.is_empty());
+            assert!(!simple_quality_label(preset).is_empty());
         }
     }
 
@@ -531,10 +627,87 @@ mod tests {
                     });
             });
         }
-        // Modal height at 1440x860 is 764px -> ~605px available for ScrollArea; verify ample room!
         assert!(
             editor_height < 595.0,
-            "Graphics settings editor height ({editor_height:.1}px) risks clipping inside 1440x860 ESC modal"
+            "Graphics settings editor height ({editor_height:.1}px) risks clipping inside 1440x860 modal"
+        );
+    }
+
+    #[test]
+    fn simple_quality_cards_fit_cleanly_at_launcher_and_esc_widths() {
+        let ctx = egui::Context::default();
+        apply_vox_theme(&ctx);
+        let mut graphics = vox_core::GraphicsSettings::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1440.0, 860.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut height = 0.0_f32;
+        for _ in 0..2 {
+            let _ = ctx.run(raw_input.clone(), |ctx| {
+                egui::Area::new(egui::Id::new("measure_quality_cards"))
+                    .fixed_pos(egui::Pos2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.set_width(600.0);
+                        let start_y = ui.cursor().min.y;
+                        let _ = draw_simple_quality_cards(ui, &mut graphics);
+                        height = ui.cursor().min.y - start_y;
+                    });
+            });
+        }
+        assert!(
+            (70.0..=110.0).contains(&height),
+            "Simple quality cards height ({height:.1}px) should be compact and predictable"
+        );
+    }
+
+    #[test]
+    fn simple_settings_collapsed_fits_without_scrollbar_at_1440x860() {
+        let ctx = egui::Context::default();
+        let mut settings = GameSettings::default();
+        let telemetry = UiTelemetry {
+            fps: 210.0,
+            frame_time_ms: 4.76,
+            ..UiTelemetry::default()
+        };
+        let mut hud = HudState {
+            pause_open: true,
+            pause_view: PauseView::Settings,
+            advanced_settings_open: false,
+            ..HudState::default()
+        };
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1440.0, 860.0),
+            )),
+            ..Default::default()
+        };
+
+        // Ejecutar 2 frames para estabilizar tamaños de Grid y Area
+        for _ in 0..2 {
+            let _ = ctx.run(raw_input.clone(), |ctx| {
+                let _ = draw_game_ui(ctx, &mut hud, &mut settings, &telemetry);
+            });
+        }
+
+        let modal_rect = ctx
+            .memory(|mem| mem.area_rect(egui::Id::new("vox_pause_settings_modal")))
+            .expect("vox_pause_settings_modal area rect should be recorded");
+        assert!(
+            modal_rect.height() < 600.0,
+            "Collapsed Simple Settings modal height ({:.1}px) should fit cleanly with zero scrollbar at 1440x860",
+            modal_rect.height()
+        );
+        assert!(
+            modal_rect.top() >= 40.0 && modal_rect.bottom() <= 820.0,
+            "Collapsed Simple Settings modal ({:?}) should be comfortably centered inside 1440x860",
+            modal_rect
         );
     }
 }

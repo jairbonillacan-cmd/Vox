@@ -259,18 +259,18 @@ pub fn build_grass_banner_image() -> ColorImage {
     let h = GRASS_BANNER_HEIGHT;
     let mut pixels = vec![0u8; w * h * 4];
 
-    // Colores ricos de pradera soleada
-    let lime_sun = [148, 226, 94];
-    let grass_hi = [114, 198, 70];
-    let grass_mid = [76, 162, 54];
-    let grass_deep = [45, 114, 36];
-    let grass_shadow = [27, 72, 22];
+    // Colores ricos de pradera boscosa (#54b442 -> #3a8a2e) con tierra cálida de nogal
+    let lime_sun = [146, 224, 102];
+    let grass_hi = [106, 198, 76];
+    let grass_mid = [84, 180, 66];
+    let grass_deep = [58, 138, 46];
+    let grass_shadow = [30, 78, 24];
 
-    let soil_light = [118, 82, 54];
-    let soil_mid = [86, 58, 38];
-    let soil_dark = [54, 36, 24];
-    let root_col = [132, 98, 66];
-    let drop_shadow = [18, 13, 9];
+    let soil_light = [116, 80, 52];
+    let soil_mid = [84, 56, 36];
+    let soil_dark = [52, 34, 22];
+    let root_col = [132, 96, 64];
+    let drop_shadow = [16, 12, 8];
 
     for x in 0..w {
         let xu = x as u32;

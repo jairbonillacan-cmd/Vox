@@ -1,5 +1,6 @@
-//! Inventario artesanal estilo cofre de taller (`E` / `Tab`) con iconos 3D isométricos
-//! reales para los 70 materiales colocables (`VoxelId::ALL_PLACEABLE`).
+//! Cofre de Bloques simplificado (`E` / `Tab`) con iconos 3D isométricos nítidos,
+//! objetivos táctiles amplios, chips rápidos de categoría (`Todos`, `Piedra`, `Madera`,
+//! `Flora`, `Luz`, `Agua`) y búsqueda instantánea para los 70 materiales colocables.
 
 use egui::{Align2, Color32, FontId, Order, Pos2, Rect, Sense, Vec2};
 use vox_voxel::VoxelId;
@@ -10,23 +11,74 @@ use crate::theme::{
 };
 use crate::widgets::{
     draw_grass_crowned_panel, draw_oak_timber_panel, draw_pixel_bevel_box, paint_pixel_sparkle,
-    vox_terracotta_button, vox_wood_button,
+    vox_chip_button, vox_terracotta_button, vox_wood_button,
 };
 use crate::{HudState, InventorySort};
 
+/// Chips rápidos de categoría mostrados en la barra del Cofre de Bloques.
+pub const INVENTORY_CATEGORY_CHIPS: [&str; 6] = [
+    "Todos", "Piedra", "Madera", "Flora", "Luz", "Agua",
+];
+
+/// Comprueba si un material pertenece a uno de los 6 chips rápidos de categoría.
+pub fn material_matches_chip(voxel: VoxelId, chip: &str) -> bool {
+    if chip.is_empty() || chip.eq_ignore_ascii_case("Todos") {
+        return true;
+    }
+    let cat = voxel.visual().category;
+    match chip {
+        "Piedra" => matches!(cat, "Stone" | "Ruin" | "Soil"),
+        "Madera" => cat == "Wood",
+        "Flora" => matches!(cat, "Flora" | "Foliage"),
+        "Luz" => cat == "Emissive" || voxel.is_emissive(),
+        "Agua" => cat == "Water" || voxel.is_water(),
+        other => cat.eq_ignore_ascii_case(other),
+    }
+}
+
+/// Nombre amigable en español para la categoría de un bloque.
+fn friendly_category_label(category: &str) -> &'static str {
+    match category {
+        "Stone" => "Piedra",
+        "Soil" => "Tierra",
+        "Wood" => "Madera",
+        "Foliage" => "Follaje",
+        "Flora" => "Flora",
+        "Water" => "Agua",
+        "Emissive" => "Luz",
+        "Ruin" => "Ruina",
+        _ => "Bloque",
+    }
+}
+
 /// Filtra y ordena el catálogo de 70 materiales colocables según búsqueda y criterio.
 pub fn filtered_materials(query: &str, sort: InventorySort) -> Vec<VoxelId> {
+    filtered_materials_by_chip(query, "", sort)
+}
+
+/// Filtra por chip de categoría + búsqueda instantánea (soporta nombres en inglés y categorías en español).
+pub fn filtered_materials_by_chip(
+    query: &str,
+    category_chip: &str,
+    sort: InventorySort,
+) -> Vec<VoxelId> {
     let q = query.trim().to_ascii_lowercase();
     let mut items: Vec<VoxelId> = VoxelId::ALL_PLACEABLE
         .iter()
         .copied()
-        .filter(|id| {
+        .filter(|&id| {
+            if !material_matches_chip(id, category_chip) {
+                return false;
+            }
             if q.is_empty() {
                 return true;
             }
             let vis = id.visual();
             vis.display_name.to_ascii_lowercase().contains(&q)
                 || vis.category.to_ascii_lowercase().contains(&q)
+                || friendly_category_label(vis.category)
+                    .to_ascii_lowercase()
+                    .contains(&q)
         })
         .collect();
 
@@ -47,13 +99,13 @@ pub fn filtered_materials(query: &str, sort: InventorySort) -> Vec<VoxelId> {
     items
 }
 
-/// Dibuja la ventana modal del cofre de bloques (`E` / `Tab`).
+/// Dibuja la ventana modal simplificada del Cofre de Bloques (`E` / `Tab`).
 pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
     draw_modal_backdrop(ctx, "vox_inventory_backdrop");
 
     let screen = ctx.screen_rect();
-    let modal_w = (screen.width() - 64.0).clamp(500.0, 860.0);
-    let modal_h = (screen.height() - 72.0).clamp(430.0, 620.0);
+    let modal_w = (screen.width() - 64.0).clamp(540.0, 840.0);
+    let modal_h = (screen.height() - 72.0).clamp(450.0, 640.0);
 
     egui::Area::new(egui::Id::new("vox_inventory_modal"))
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -63,10 +115,10 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                 ui.set_width(modal_w);
                 ui.set_height(modal_h);
 
-                // Cabecera estilo cofre de bloques
+                // 1. Cabecera limpia con icono 3D del bloque activo
                 ui.horizontal(|ui| {
                     let (emblem_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
                     draw_pixel_bevel_box(
                         ui.painter(),
                         emblem_rect,
@@ -89,10 +141,10 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                         paint_voxel_icon(ctx, ui.painter(), emblem_rect.shrink(3.0), active_voxel);
                     }
 
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new("Cofre de Bloques")
-                            .size(19.5)
+                            .size(19.0)
                             .strong()
                             .color(VoxPalette::TEXT_PRIMARY),
                     );
@@ -105,7 +157,7 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                     };
                     pill_badge(
                         ui,
-                        &format!("Slot #{active_slot_num} · {active_name}"),
+                        &format!("#{active_slot_num} · {active_name}"),
                         VoxPalette::GOLD_BRIGHT,
                         VoxPalette::ACCENT_AMBER_BG,
                     );
@@ -117,80 +169,105 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                     });
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
-                // Barra de búsqueda y botones de ordenación en madera tallada
-                let materials = filtered_materials(&hud.search_query, hud.sort);
+                // 2. Búsqueda instantánea + ordenación ligera
+                let materials = filtered_materials_by_chip(
+                    &hud.search_query,
+                    &hud.inventory_category,
+                    hud.sort,
+                );
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let search_edit = egui::TextEdit::singleline(&mut hud.search_query)
-                        .hint_text("Buscar entre 70 bloques...")
-                        .desired_width(270.0);
+                        .hint_text("Buscar bloque...")
+                        .desired_width(240.0);
                     ui.add(search_edit);
 
-                    if !hud.search_query.is_empty() && vox_wood_button(ui, "X", false).clicked() {
+                    if !hud.search_query.is_empty() && vox_chip_button(ui, "×", false).clicked() {
                         hud.search_query.clear();
                     }
 
                     ui.add_space(4.0);
-                    if vox_wood_button(ui, "A-Z", hud.sort == InventorySort::NameAZ).clicked() {
+                    if vox_chip_button(ui, "A-Z", hud.sort == InventorySort::NameAZ).clicked() {
                         hud.sort = InventorySort::NameAZ;
                     }
-                    if vox_wood_button(ui, "Categoría", hud.sort == InventorySort::Category)
-                        .clicked()
-                    {
+                    if vox_chip_button(ui, "Tipo", hud.sort == InventorySort::Category).clicked() {
                         hud.sort = InventorySort::Category;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new(format!(
-                                "{} / {} bloques",
-                                materials.len(),
-                                VoxelId::ALL_PLACEABLE.len()
-                            ))
-                            .size(12.0)
-                            .color(VoxPalette::TEXT_SECONDARY),
+                            egui::RichText::new(format!("{} bloques", materials.len()))
+                                .size(12.0)
+                                .color(VoxPalette::TEXT_MUTED),
                         );
                     });
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(7.0);
 
-                // Rejilla desplazable con iconos 3D isométricos reales (cero recorte inferior)
-                let grid_height = (ui.available_height() - 72.0).max(160.0);
+                // 3. Chips rápidos de categoría (Todos, Piedra, Madera, Flora, Luz, Agua)
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                    for chip in INVENTORY_CATEGORY_CHIPS {
+                        let active = if chip == "Todos" {
+                            hud.inventory_category.is_empty()
+                        } else {
+                            hud.inventory_category == chip
+                        };
+                        if vox_chip_button(ui, chip, active).clicked() {
+                            hud.inventory_category = if chip == "Todos" {
+                                String::new()
+                            } else {
+                                chip.to_string()
+                            };
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // 4. Rejilla espaciosa con objetivos grandes e iconos 3D nítidos
+                let grid_height = (ui.available_height() - 74.0).max(160.0);
                 egui::ScrollArea::vertical()
                     .id_salt("vox_inventory_grid_scroll")
                     .max_height(grid_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if materials.is_empty() {
-                            ui.add_space(36.0);
+                            ui.add_space(42.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    egui::RichText::new("Ningún bloque coincide con la búsqueda.")
+                                    egui::RichText::new("Ningún bloque coincide con tu filtro.")
                                         .color(VoxPalette::TEXT_MUTED),
                                 );
                             });
                             return;
                         }
 
-                        let card_w = 152.0;
-                        let card_h = 62.0;
-                        let cols =
-                            ((ui.available_width() / (card_w + 8.0)).floor() as usize).max(2);
+                        let spacing = 10.0;
+                        let card_h = 68.0;
+                        let avail_w = (ui.available_width() - 12.0).max(320.0);
+                        let cols = ((avail_w + spacing) / (158.0 + spacing))
+                            .floor()
+                            .max(2.0) as usize;
+                        let card_w = ((avail_w - spacing * (cols.saturating_sub(1) as f32))
+                            / cols as f32)
+                            .max(140.0);
                         let equipped = hud.selected_voxel();
 
                         egui::Grid::new("vox_inventory_material_grid")
-                            .spacing(Vec2::new(8.0, 8.0))
+                            .spacing(Vec2::new(spacing, spacing))
                             .show(ui, |ui| {
                                 for (idx, voxel) in materials.iter().copied().enumerate() {
                                     let vis = voxel.visual();
                                     let is_equipped = voxel == equipped;
-                                    let (rect, resp) = ui.allocate_exact_size(
+                                    let (rect, mut resp) = ui.allocate_exact_size(
                                         Vec2::new(card_w, card_h),
                                         Sense::click(),
                                     );
+                                    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                     if resp.clicked() {
                                         hud.assign_active_slot(voxel);
                                     }
@@ -213,17 +290,17 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                                     } else {
                                         (
                                             VoxPalette::BG_CARD,
-                                            Color32::from_rgb(82, 68, 52),
+                                            Color32::from_rgb(84, 68, 51),
                                             VoxPalette::BEVEL_DARK,
                                             VoxPalette::OUTLINE_DARK,
                                         )
                                     };
                                     draw_pixel_bevel_box(painter, rect, fill, hi, lo, outer, 1.5);
 
-                                    // Casilla tallada para el icono 3D del bloque
+                                    // Casilla amplia de nogal para el icono 3D del bloque
                                     let slot_well = Rect::from_min_size(
-                                        Pos2::new(rect.min.x + 8.0, rect.center().y - 21.0),
-                                        Vec2::splat(42.0),
+                                        Pos2::new(rect.min.x + 10.0, rect.center().y - 23.0),
+                                        Vec2::splat(46.0),
                                     );
                                     draw_pixel_bevel_box(
                                         painter,
@@ -237,44 +314,41 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                                     paint_voxel_icon(
                                         ctx,
                                         painter,
-                                        slot_well.shrink(3.0),
+                                        slot_well.shrink(4.0),
                                         voxel,
                                     );
 
-                                    // Nombre cálido y categoría
-                                    let text_x = slot_well.max.x + 8.0;
+                                    let text_x = slot_well.max.x + 10.0;
                                     painter.text(
-                                        Pos2::new(text_x, rect.min.y + 13.0),
+                                        Pos2::new(text_x, rect.min.y + 15.0),
                                         Align2::LEFT_TOP,
-                                        truncate_label(vis.display_name, 13),
-                                        FontId::proportional(12.0),
+                                        truncate_label(vis.display_name, 14),
+                                        FontId::proportional(12.5),
                                         VoxPalette::TEXT_PRIMARY,
                                     );
 
                                     let cat_col = material_category_color(vis.category);
                                     painter.text(
-                                        Pos2::new(text_x, rect.min.y + 32.0),
+                                        Pos2::new(text_x, rect.min.y + 36.0),
                                         Align2::LEFT_TOP,
-                                        vis.category,
-                                        FontId::proportional(10.5),
+                                        friendly_category_label(vis.category),
+                                        FontId::proportional(11.0),
                                         cat_col,
                                     );
 
-                                    // Destello pixel-art dorado de 4 puntas para bloques emisivos
                                     if let Some(glow) = voxel_emissive_glow(voxel) {
                                         paint_pixel_sparkle(
                                             painter,
-                                            Pos2::new(rect.max.x - 11.0, rect.max.y - 11.0),
+                                            Pos2::new(rect.max.x - 12.0, rect.max.y - 12.0),
                                             4.5,
                                             VoxPalette::GOLD_BRIGHT.lerp_to_gamma(glow, 0.40),
                                         );
                                     }
 
                                     resp.on_hover_text(format!(
-                                        "{} ({})\nRugosidad: {:.2} · Click para equipar en Slot #{}",
+                                        "{} · {}\nClick para equipar en Slot #{}",
                                         vis.display_name,
-                                        vis.category,
-                                        vis.roughness,
+                                        friendly_category_label(vis.category),
                                         hud.selected_slot + 1
                                     ));
 
@@ -286,9 +360,9 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                         ui.add_space(6.0);
                     });
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
-                // Dock inferior de roble con los 9 espacios de hotbar en iconos 3D reales
+                // 5. Dock inferior limpio de roble con los 9 espacios de hotbar
                 draw_oak_timber_panel(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -303,8 +377,9 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                         for slot_idx in 0..9 {
                             let voxel = hud.hotbar[slot_idx];
                             let selected = hud.selected_slot == slot_idx;
-                            let (rect, resp) =
+                            let (rect, mut resp) =
                                 ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+                            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                             if resp.clicked() {
                                 hud.selected_slot = slot_idx;
                             }
@@ -315,7 +390,7 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                                     rect,
                                     Color32::from_rgb(56, 45, 29),
                                     VoxPalette::GOLD_BRIGHT,
-                                    VoxPalette::GRASS_MID,
+                                    VoxPalette::OAK_DARK,
                                     VoxPalette::GOLD_SUN,
                                     2.0,
                                 );
@@ -330,7 +405,7 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                                     1.0,
                                 );
                             }
-                            paint_voxel_icon(ctx, painter, rect.shrink(5.0), voxel);
+                            paint_voxel_icon(ctx, painter, rect.shrink(4.0), voxel);
                             painter.text(
                                 Pos2::new(rect.min.x + 4.0, rect.min.y + 2.0),
                                 Align2::LEFT_TOP,

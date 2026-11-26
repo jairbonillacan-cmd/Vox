@@ -1,10 +1,10 @@
 //! Sistema de iluminación en tiempo real de Vox:
-//! - Contrato congelado de **GPU Brickmap** (`48 × 16 × 48` bricks de `8³` = `384 × 128 × 384` voxels)
+//! - Contrato congelado de **GPU Brickmap** (`48 × 24 × 48` bricks de `8³` = `384 × 192 × 384` voxels)
 //!   compartido byte-a-byte con `vox_voxel::brickmap` para sombras solares DDA y rebotes RTGI.
 //! - **World-Space Cached Light Probes RTGI** (arquitectura `@jj3maj`):
-//!   grilla 3D deslizante toroidal de `32 × 16 × 32` (`16,384` probes, espaciado `6.0` bloques = `192 × 96 × 192` m),
-//!   con caché persistente (0 rayos/frame en probes limpias), invalidación local `stale` al editar bloques,
-//!   y planificador round-robin priorizado por distancia en Compute Shader (`rtgi_probes.wgsl`).
+//!   grilla 3D deslizante toroidal de `32 × 24 × 32` (`24,576` probes, espaciado `8.0` bloques = `256 × 192 × 256` m),
+//!   cubriendo torres góticas de 150+ m y cañones profundos con caché persistente (0 rayos/frame en probes limpias),
+//!   invalidación local `stale` al editar bloques, y planificador round-robin priorizado por distancia (`rtgi_probes.wgsl`).
 
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Vec3};
@@ -12,9 +12,9 @@ use vox_voxel::VoxelId;
 use wgpu::util::DeviceExt;
 
 pub const BRICKMAP_W: usize = 48;
-pub const BRICKMAP_H: usize = 16;
+pub const BRICKMAP_H: usize = 24;
 pub const BRICKMAP_D: usize = 48;
-pub const BRICKMAP_CELLS: usize = BRICKMAP_W * BRICKMAP_H * BRICKMAP_D; // 36,864
+pub const BRICKMAP_CELLS: usize = BRICKMAP_W * BRICKMAP_H * BRICKMAP_D; // 55,296
 pub const UNIFORM_BRICK_FLAG: u32 = 0x8000_0000;
 pub const MAX_GPU_MATERIALS: usize = 128;
 /// Capacidad mínima pre-asignada en la primera subida real del GPU Brickmap (`32,768` slots = 18 MB VRAM).
@@ -22,10 +22,10 @@ pub const MAX_GPU_MATERIALS: usize = 128;
 pub const MIN_ACTIVE_BRICK_SLOTS: usize = 32_768;
 
 pub const PROBE_GRID_X: u32 = 32;
-pub const PROBE_GRID_Y: u32 = 16;
+pub const PROBE_GRID_Y: u32 = 24;
 pub const PROBE_GRID_Z: u32 = 32;
-pub const PROBE_COUNT: usize = (PROBE_GRID_X * PROBE_GRID_Y * PROBE_GRID_Z) as usize; // 16,384
-pub const PROBE_SPACING: f32 = 6.0;
+pub const PROBE_COUNT: usize = (PROBE_GRID_X * PROBE_GRID_Y * PROBE_GRID_Z) as usize; // 24,576
+pub const PROBE_SPACING: f32 = 8.0;
 pub const MAX_PROBE_UPDATES_PER_FRAME: usize = 512;
 
 /// Cabecera uniforme del GPU Brickmap (32 bytes, alineado con `vox_voxel::brickmap::GpuBrickmapHeader`).
@@ -34,7 +34,7 @@ pub const MAX_PROBE_UPDATES_PER_FRAME: usize = 512;
 pub struct GpuBrickmapHeader {
     /// `[bx0, by0, bz0, valid_flag]` (`valid_flag = 1` cuando hay datos subidos).
     pub origin_bricks: [i32; 4],
-    /// `[48, 16, 48, detailed_brick_count]`.
+    /// `[48, 24, 48, detailed_brick_count]`.
     pub dims_bricks: [u32; 4],
 }
 
@@ -791,10 +791,17 @@ impl LightingSystem {
             self.last_sun_dir = sun_dir;
         }
 
-        // Centro de la ventana deslizante de probes alineado a PROBE_SPACING
+        // Centro de la ventana deslizante de probes alineado a PROBE_SPACING (soporta Y = -256 .. +320!).
+        // En superficie (`y >= 16`): enfoca los 192m verticales hacia terreno, cumbres y torres monumentales (0..+320).
+        // Bajo tierra (`y < 16`): desliza suavemente hacia cavernas abisales y cámaras de magma hasta `y = -256`!
+        let desired_origin_y = if player_pos.y >= 16.0 {
+            ((player_pos.y / PROBE_SPACING).floor() as i32 - (PROBE_GRID_Y as i32 / 3)).max(0)
+        } else {
+            ((player_pos.y / PROBE_SPACING).floor() as i32 - (PROBE_GRID_Y as i32 / 2)).max(-34)
+        };
         let desired_origin = IVec3::new(
             (player_pos.x / PROBE_SPACING).floor() as i32 - (PROBE_GRID_X as i32 / 2),
-            ((player_pos.y / PROBE_SPACING).floor() as i32 - (PROBE_GRID_Y as i32 / 2)).max(-2),
+            desired_origin_y,
             (player_pos.z / PROBE_SPACING).floor() as i32 - (PROBE_GRID_Z as i32 / 2),
         );
 
@@ -860,9 +867,9 @@ impl LightingSystem {
                 let near_quota = (remaining * 3) / 5;
                 let far_quota = remaining - near_quota;
 
-                // Anillo cercano 12 × 8 × 12 centrado en el jugador
+                // Anillo cercano 12 × 12 × 12 centrado en el jugador (cubre torres altas y cuevas cercanas)
                 const NEAR_X: usize = 12;
-                const NEAR_Y: usize = 8;
+                const NEAR_Y: usize = 12;
                 const NEAR_Z: usize = 12;
                 const NEAR_TOTAL: usize = NEAR_X * NEAR_Y * NEAR_Z;
                 let near_origin = IVec3::new(
@@ -1052,8 +1059,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuMaterialEntry>(), 32);
         assert_eq!(std::mem::size_of::<ProbeGridUniforms>(), 48);
         assert_eq!(std::mem::size_of::<GpuLightProbe>(), 112);
-        assert_eq!(BRICKMAP_CELLS, 36_864);
-        assert_eq!(PROBE_COUNT, 16_384);
+        assert_eq!(BRICKMAP_CELLS, 55_296);
+        assert_eq!(PROBE_COUNT, 24_576);
     }
 
     #[test]
@@ -1080,5 +1087,11 @@ mod tests {
         );
         assert_eq!(a, b);
         assert!(a < PROBE_COUNT);
+
+        // Coordenadas subterráneas profundas (`y = -256`, probe gy = -32..-34) deben mapear en rango sin underflow
+        for gy in [-34, -32, -24, -14, -1, 0, 12, 39] {
+            let slot = probe_slot_index(-20, gy, 17);
+            assert!(slot < PROBE_COUNT, "slot {slot} out of bounds for gy={gy}");
+        }
     }
 }
