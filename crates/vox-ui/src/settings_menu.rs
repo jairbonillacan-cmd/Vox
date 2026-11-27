@@ -32,8 +32,8 @@ use crate::theme::{
 use crate::widgets::{
     draw_carved_stone_card, draw_grass_crowned_panel, draw_pixel_bevel_box, vox_back_button,
     vox_chip_button, vox_collapsible_header, vox_grass_button, vox_grass_button_sized,
-    vox_nature_checkbox, vox_nature_slider, vox_nature_slider_u32, vox_section_header,
-    vox_terracotta_button_sized, vox_wood_button, vox_wood_button_sized,
+    vox_nature_checkbox, vox_nature_slider, vox_nature_slider_sized, vox_nature_slider_u32,
+    vox_section_header, vox_terracotta_button_sized, vox_wood_button, vox_wood_button_sized,
 };
 use crate::{HudState, UiAction, UiTelemetry};
 
@@ -244,11 +244,13 @@ pub fn draw_simple_quality_cards(ui: &mut egui::Ui, graphics: &mut GraphicsSetti
                 Pos2::new(rect.center().x, rect.min.y + 60.0),
                 Align2::CENTER_CENTER,
                 sub_text,
-                FontId::proportional(10.5),
+                FontId::proportional(10.8),
                 if is_selected {
-                    VoxPalette::GRASS_HIGHLIGHT
+                    Color32::from_rgb(234, 242, 218)
+                } else if hovered {
+                    VoxPalette::TEXT_PRIMARY
                 } else {
-                    VoxPalette::TEXT_MUTED
+                    VoxPalette::TEXT_SECONDARY
                 },
             );
         }
@@ -733,14 +735,129 @@ fn draw_compact_pause_card(
                     }
                 });
 
-                ui.add_space(8.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        egui::RichText::new("ESC Reanudar  ·  E Cofre  ·  F3 Métricas  ·  F5 Shaders")
-                            .size(10.5)
-                            .color(VoxPalette::TEXT_MUTED),
-                    );
-                });
+                ui.add_space(9.0);
+                draw_pause_controls_legend(ui);
+            });
+        });
+}
+
+/// Referencia rápida de controles reales del cliente en la tarjeta de pausa (`ESC`).
+fn draw_pause_controls_legend(ui: &mut egui::Ui) {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(24, 19, 14, 195))
+        .stroke(Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(9, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(
+                    egui::RichText::new("Controles")
+                        .size(10.5)
+                        .strong()
+                        .color(VoxPalette::GOLD_SUN),
+                );
+                let rows: [&[(&str, &str)]; 4] = [
+                    &[("WASD", "Mover"), ("Espacio", "Saltar"), ("Shift", "Correr")],
+                    &[("LMB/RMB", "Minar/Colocar"), ("E/Tab", "Bloques")],
+                    &[("F", "Gancho"), ("V", "Volar/Caminar"), ("I", "Isométrico")],
+                    &[("F2", "Captura"), ("F3", "Diagnóstico"), ("F5", "Shaders"), ("ESC", "Pausa")],
+                ];
+                for row in rows {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+                        for (idx, (key, action)) in row.iter().enumerate() {
+                            if idx > 0 {
+                                ui.label(
+                                    egui::RichText::new("·")
+                                        .size(9.8)
+                                        .color(VoxPalette::TEXT_MUTED),
+                                );
+                            }
+                            ui.label(
+                                egui::RichText::new(*key)
+                                    .monospace()
+                                    .size(9.6)
+                                    .strong()
+                                    .color(VoxPalette::GOLD_BRIGHT),
+                            );
+                            ui.label(
+                                egui::RichText::new(*action)
+                                    .size(9.8)
+                                    .color(VoxPalette::TEXT_SECONDARY),
+                            );
+                        }
+                    });
+                }
+            });
+        });
+}
+
+/// Referencia compacta de controles reales para la sección de Ajustes Avanzados.
+fn draw_controls_reference_strip(ui: &mut egui::Ui) {
+    const KEYBINDS: [(&str, &str); 12] = [
+        ("WASD", "Mover"),
+        ("Espacio", "Saltar"),
+        ("Shift", "Correr"),
+        ("LMB/RMB", "Minar/Colocar"),
+        ("E/Tab", "Bloques"),
+        ("F", "Gancho"),
+        ("V", "Volar/Caminar"),
+        ("I", "Isométrico"),
+        ("F2", "Captura"),
+        ("F3", "Diagnóstico"),
+        ("F5", "Shaders"),
+        ("ESC", "Pausa"),
+    ];
+
+    egui::Frame::new()
+        .fill(VoxPalette::BG_INPUT)
+        .stroke(Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(
+                    egui::RichText::new("Controles rápidos")
+                        .size(11.5)
+                        .strong()
+                        .color(VoxPalette::GOLD_SUN),
+                );
+                egui::Grid::new("vox_adv_controls_keybinds_grid")
+                    .num_columns(3)
+                    .spacing(Vec2::new(12.0, 4.0))
+                    .show(ui, |ui| {
+                        for (idx, (key, action)) in KEYBINDS.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                egui::Frame::new()
+                                    .fill(VoxPalette::BG_CARD)
+                                    .stroke(Stroke::new(1.0_f32, VoxPalette::BORDER_BRIGHT))
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(egui::Margin::symmetric(5, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(*key)
+                                                .monospace()
+                                                .size(10.0)
+                                                .strong()
+                                                .color(VoxPalette::GOLD_BRIGHT),
+                                        );
+                                    });
+                                ui.label(
+                                    egui::RichText::new(*action)
+                                        .size(11.0)
+                                        .color(VoxPalette::TEXT_PRIMARY),
+                                );
+                            });
+                            if idx % 3 == 2 {
+                                ui.end_row();
+                            }
+                        }
+                    });
             });
         });
 }
@@ -925,7 +1042,7 @@ fn draw_simple_settings_body(
 
     ui.add_space(5.0);
 
-    // 3. Audio esencial (Volumen, Música, Efectos + Silenciar)
+    // 3. Audio completo en rejilla compacta 2×2 (General, Música, Efectos, Ambiente + Silenciar)
     draw_carved_stone_card(ui, |ui| {
         ui.horizontal(|ui| {
             vox_section_header(ui, "Audio");
@@ -935,39 +1052,67 @@ fn draw_simple_settings_body(
                 }
             });
         });
-        ui.add_space(2.0);
+        ui.add_space(3.0);
 
         ui.add_enabled_ui(!settings.audio.muted, |ui| {
-            egui::Grid::new("vox_simple_audio_grid")
+            let col_gap = 16.0_f32;
+            let avail_w = ui.available_width().max(460.0);
+            let col_w = (avail_w - col_gap) * 0.5;
+            let label_w = 64.0_f32;
+            let pill_w = 48.0_f32;
+            let track_w = (col_w - label_w - pill_w - 14.0).clamp(96.0, 178.0);
+
+            egui::Grid::new("vox_simple_audio_grid_2x2")
                 .num_columns(2)
-                .min_col_width(110.0)
-                .spacing(Vec2::new(14.0, 4.0))
+                .min_col_width(col_w)
+                .max_col_width(col_w)
+                .spacing(Vec2::new(col_gap, 5.0))
                 .show(ui, |ui| {
-                    ui.label("Volumen");
-                    if draw_volume_slider(
+                    // Fila 1: General | Música
+                    if draw_compact_audio_cell(
                         ui,
+                        "General",
                         "vox_simple_audio_master",
                         &mut settings.audio.master_volume,
+                        label_w,
+                        track_w,
+                        pill_w,
                     ) {
                         settings_changed = true;
                     }
-                    ui.end_row();
-
-                    ui.label("Música");
-                    if draw_volume_slider(
+                    if draw_compact_audio_cell(
                         ui,
+                        "Música",
                         "vox_simple_audio_music",
                         &mut settings.audio.music_volume,
+                        label_w,
+                        track_w,
+                        pill_w,
                     ) {
                         settings_changed = true;
                     }
                     ui.end_row();
 
-                    ui.label("Efectos");
-                    if draw_volume_slider(
+                    // Fila 2: Efectos | Ambiente
+                    if draw_compact_audio_cell(
                         ui,
+                        "Efectos",
                         "vox_simple_audio_sfx",
                         &mut settings.audio.sfx_volume,
+                        label_w,
+                        track_w,
+                        pill_w,
+                    ) {
+                        settings_changed = true;
+                    }
+                    if draw_compact_audio_cell(
+                        ui,
+                        "Ambiente",
+                        "vox_simple_audio_ambient",
+                        &mut settings.audio.ambient_volume,
+                        label_w,
+                        track_w,
+                        pill_w,
                     ) {
                         settings_changed = true;
                     }
@@ -1069,18 +1214,6 @@ fn draw_simple_settings_body(
                     }
                     ui.end_row();
 
-                    ui.label("Audio Ambiental");
-                    ui.add_enabled_ui(!settings.audio.muted, |ui| {
-                        if draw_volume_slider(
-                            ui,
-                            "vox_adv_audio_ambient",
-                            &mut settings.audio.ambient_volume,
-                        ) {
-                            settings_changed = true;
-                        }
-                    });
-                    ui.end_row();
-
                     ui.label("Modo Cámara");
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -1152,6 +1285,9 @@ fn draw_simple_settings_body(
                     settings_changed = true;
                 }
             });
+
+            ui.add_space(7.0);
+            draw_controls_reference_strip(ui);
         });
 
         ui.add_space(6.0);
@@ -1163,17 +1299,58 @@ fn draw_simple_settings_body(
     settings_changed
 }
 
-fn draw_volume_slider(ui: &mut egui::Ui, id_salt: &str, value: &mut f32) -> bool {
-    let mut pct = (*value * 100.0).clamp(0.0, 100.0);
-    if vox_nature_slider(ui, id_salt, &mut pct, 0.0..=100.0, Some(1.0), |v| {
-        format!("{v:.0}%")
-    })
-    .changed()
-    {
-        *value = (pct / 100.0).clamp(0.0, 1.0);
-        true
-    } else {
-        false
+fn draw_compact_audio_cell(
+    ui: &mut egui::Ui,
+    label: &str,
+    id_salt: &str,
+    value: &mut f32,
+    label_w: f32,
+    track_w: f32,
+    pill_w: f32,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_sized(
+            Vec2::new(label_w, 22.0),
+            egui::Label::new(
+                egui::RichText::new(label)
+                    .size(12.5)
+                    .color(VoxPalette::TEXT_PRIMARY),
+            ),
+        );
+        let mut pct = (*value * 100.0).clamp(0.0, 100.0);
+        if vox_nature_slider_sized(
+            ui,
+            id_salt,
+            &mut pct,
+            0.0..=100.0,
+            Some(1.0),
+            track_w,
+            pill_w,
+            |v| format!("{v:.0}%"),
+        )
+        .changed()
+        {
+            *value = (pct / 100.0).clamp(0.0, 1.0);
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn biome_category_es(category: &str) -> &'static str {
+    match category {
+        "Forest" => "Bosque",
+        "Highland" => "Altiplano",
+        "Arid" => "Árido",
+        "Coastal" => "Costa",
+        "Frozen" => "Helado",
+        "Volcanic" => "Volcánico",
+        "Mystic" => "Místico",
+        "Monumental" => "Monumental",
+        "Subterranean" => "Subterráneo",
+        _ => "Bioma",
     }
 }
 
@@ -1270,6 +1447,9 @@ fn draw_biomes_explorer_view(
                         }
                         biome.display_name().to_ascii_lowercase().contains(&query)
                             || biome.category().to_ascii_lowercase().contains(&query)
+                            || biome_category_es(biome.category())
+                                .to_ascii_lowercase()
+                                .contains(&query)
                             || biome.description().to_ascii_lowercase().contains(&query)
                     })
                     .collect();
@@ -1323,180 +1503,201 @@ fn draw_biomes_explorer_view(
 
                 ui.add_space(8.0);
 
-                // Rejilla visual de 2 columnas con iconos 3D y botón "Viajar" en 1 clic
-                let scroll_h = (ui.available_height() - 52.0).max(160.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("vox_biomes_explorer_scroll")
-                    .max_height(scroll_h)
-                    .auto_shrink([false, false])
+                // Rejilla visual de 2 columnas con iconos 3D, margen limpio y botón "Viajar" en 1 clic
+                let scroll_h = (ui.available_height() - 56.0).max(160.0);
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(24, 19, 14, 150))
+                    .stroke(Stroke::new(1.0_f32, VoxPalette::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
-                        if filtered.is_empty() {
-                            ui.add_space(36.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Ningún bioma coincide con la búsqueda.")
-                                        .color(VoxPalette::TEXT_MUTED),
-                                );
-                            });
-                            return;
-                        }
-
-                        let avail_w = (ui.available_width() - 14.0).max(320.0);
-                        let col_w = ((avail_w - 10.0) * 0.5).floor().max(230.0);
-                        let inner_card_w = (col_w - 22.0).max(180.0);
-
-                        egui::Grid::new("vox_biomes_24_grid")
-                            .num_columns(2)
-                            .min_col_width(col_w)
-                            .max_col_width(col_w)
-                            .spacing(Vec2::new(10.0, 8.0))
+                        egui::ScrollArea::vertical()
+                            .id_salt("vox_biomes_explorer_scroll")
+                            .max_height((scroll_h - 14.0).max(144.0))
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                for (idx, biome) in filtered.iter().copied().enumerate() {
-                                    let is_current = biome == telemetry.current_biome;
-                                    let cat_col = biome_category_color(biome.category());
-                                    let sig_voxel = biome_signature_voxel(biome);
+                                ui.add_space(4.0);
+                                if filtered.is_empty() {
+                                    ui.add_space(36.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Ningún bioma coincide con la búsqueda.",
+                                            )
+                                            .color(VoxPalette::TEXT_SECONDARY),
+                                        );
+                                    });
+                                    return;
+                                }
 
-                                    let card_bg_slot = ui.painter().add(Shape::Noop);
-                                    let card_resp = egui::Frame::new()
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::NONE)
-                                        .inner_margin(egui::Margin {
-                                            left: 12,
-                                            right: 10,
-                                            top: 9,
-                                            bottom: 9,
-                                        })
-                                        .show(ui, |ui| {
-                                            ui.vertical(|ui| {
-                                                ui.set_width(inner_card_w);
-                                                ui.set_max_width(inner_card_w);
+                                let avail_w = (ui.available_width() - 14.0).max(320.0);
+                                let col_w = ((avail_w - 10.0) * 0.5).floor().max(220.0);
+                                let inner_card_w = (col_w - 22.0).max(176.0);
 
-                                                ui.horizontal(|ui| {
-                                                    let (ic_rect, _) = ui.allocate_exact_size(
-                                                        Vec2::splat(36.0),
-                                                        Sense::hover(),
-                                                    );
-                                                    draw_pixel_bevel_box(
-                                                        ui.painter(),
-                                                        ic_rect,
-                                                        VoxPalette::BG_DEEP,
-                                                        VoxPalette::BEVEL_DARK,
-                                                        VoxPalette::BORDER_SUBTLE,
-                                                        VoxPalette::OUTLINE_DARK,
-                                                        1.0,
-                                                    );
-                                                    paint_voxel_icon(
-                                                        ctx,
-                                                        ui.painter(),
-                                                        ic_rect.shrink(3.0),
-                                                        sig_voxel,
-                                                    );
+                                egui::Grid::new("vox_biomes_24_grid")
+                                    .num_columns(2)
+                                    .min_col_width(col_w)
+                                    .max_col_width(col_w)
+                                    .spacing(Vec2::new(10.0, 9.0))
+                                    .show(ui, |ui| {
+                                        for (idx, biome) in filtered.iter().copied().enumerate() {
+                                            let is_current = biome == telemetry.current_biome;
+                                            let cat_col = biome_category_color(biome.category());
+                                            let sig_voxel = biome_signature_voxel(biome);
 
-                                                    let title_w = (inner_card_w - 46.0).max(120.0);
+                                            let card_bg_slot = ui.painter().add(Shape::Noop);
+                                            let card_resp = egui::Frame::new()
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE)
+                                                .inner_margin(egui::Margin {
+                                                    left: 12,
+                                                    right: 10,
+                                                    top: 9,
+                                                    bottom: 9,
+                                                })
+                                                .show(ui, |ui| {
                                                     ui.vertical(|ui| {
-                                                        ui.set_max_width(title_w);
-                                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                                        ui.set_width(inner_card_w);
+                                                        ui.set_max_width(inner_card_w);
+
+                                                        ui.horizontal(|ui| {
+                                                            let (ic_rect, _) = ui
+                                                                .allocate_exact_size(
+                                                                    Vec2::splat(36.0),
+                                                                    Sense::hover(),
+                                                                );
+                                                            draw_pixel_bevel_box(
+                                                                ui.painter(),
+                                                                ic_rect,
+                                                                VoxPalette::BG_DEEP,
+                                                                VoxPalette::BEVEL_DARK,
+                                                                VoxPalette::BORDER_SUBTLE,
+                                                                VoxPalette::OUTLINE_DARK,
+                                                                1.0,
+                                                            );
+                                                            paint_voxel_icon(
+                                                                ctx,
+                                                                ui.painter(),
+                                                                ic_rect.shrink(3.0),
+                                                                sig_voxel,
+                                                            );
+
+                                                            let title_w =
+                                                                (inner_card_w - 46.0).max(120.0);
+                                                            ui.vertical(|ui| {
+                                                                ui.set_max_width(title_w);
+                                                                ui.spacing_mut().item_spacing.y =
+                                                                    2.0;
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            biome.display_name(),
+                                                                        )
+                                                                        .size(13.0)
+                                                                        .strong()
+                                                                        .color(
+                                                                            VoxPalette::TEXT_PRIMARY,
+                                                                        ),
+                                                                    )
+                                                                    .wrap(),
+                                                                );
+                                                                ui.label(
+                                                                    egui::RichText::new(
+                                                                        biome_category_es(
+                                                                            biome.category(),
+                                                                        ),
+                                                                    )
+                                                                    .size(10.5)
+                                                                    .strong()
+                                                                    .color(cat_col),
+                                                                );
+                                                            });
+                                                        });
+
+                                                        ui.add_space(5.0);
                                                         ui.add(
                                                             egui::Label::new(
                                                                 egui::RichText::new(
-                                                                    biome.display_name(),
+                                                                    biome.description(),
                                                                 )
-                                                                .size(13.0)
-                                                                .strong()
-                                                                .color(VoxPalette::TEXT_PRIMARY),
+                                                                .size(11.3)
+                                                                .color(VoxPalette::TEXT_SECONDARY),
                                                             )
                                                             .wrap(),
                                                         );
-                                                        ui.label(
-                                                            egui::RichText::new(biome.category())
-                                                                .size(10.5)
-                                                                .strong()
-                                                                .color(cat_col),
-                                                        );
+                                                        ui.add_space(6.0);
+
+                                                        ui.horizontal(|ui| {
+                                                            ui.set_width(inner_card_w);
+                                                            if is_current {
+                                                                pill_badge(
+                                                                    ui,
+                                                                    "Aquí estás",
+                                                                    VoxPalette::GRASS_HIGHLIGHT,
+                                                                    VoxPalette::MOSS_DARK_BG,
+                                                                );
+                                                            }
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    if vox_grass_button(
+                                                                        ui, "Viajar", false,
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        actions.push(
+                                                                            UiAction::TeleportToBiome(
+                                                                                biome,
+                                                                            ),
+                                                                        );
+                                                                        hud.close_pause();
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
                                                     });
                                                 });
 
-                                                ui.add_space(5.0);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(biome.description())
-                                                            .size(11.3)
-                                                            .color(VoxPalette::TEXT_SECONDARY),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                                ui.add_space(6.0);
+                                            let r = card_resp.response.rect;
+                                            let mut shapes = crate::widgets::pixel_bevel_box_shapes(
+                                                r,
+                                                if is_current {
+                                                    Color32::from_rgb(41, 56, 34)
+                                                } else {
+                                                    VoxPalette::BG_INPUT
+                                                },
+                                                if is_current {
+                                                    VoxPalette::GRASS_BRIGHT
+                                                } else {
+                                                    Color32::from_rgb(76, 62, 48)
+                                                },
+                                                VoxPalette::BEVEL_DARK,
+                                                if is_current {
+                                                    VoxPalette::GOLD_SUN
+                                                } else {
+                                                    VoxPalette::OUTLINE_DARK
+                                                },
+                                                1.5,
+                                            );
+                                            shapes.push(Shape::rect_filled(
+                                                Rect::from_min_size(
+                                                    Pos2::new(r.min.x + 2.0, r.min.y + 3.0),
+                                                    Vec2::new(3.5, (r.height() - 6.0).max(0.0)),
+                                                ),
+                                                CornerRadius::same(1),
+                                                cat_col,
+                                            ));
+                                            ui.painter().set(card_bg_slot, Shape::Vec(shapes));
 
-                                                ui.horizontal(|ui| {
-                                                    ui.set_width(inner_card_w);
-                                                    if is_current {
-                                                        pill_badge(
-                                                            ui,
-                                                            "Aquí estás",
-                                                            VoxPalette::GRASS_HIGHLIGHT,
-                                                            VoxPalette::MOSS_DARK_BG,
-                                                        );
-                                                    }
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            if vox_grass_button(
-                                                                ui, "Viajar", false,
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                actions.push(
-                                                                    UiAction::TeleportToBiome(
-                                                                        biome,
-                                                                    ),
-                                                                );
-                                                                hud.close_pause();
-                                                            }
-                                                        },
-                                                    );
-                                                });
-                                            });
-                                        });
-
-                                    let r = card_resp.response.rect;
-                                    let mut shapes = crate::widgets::pixel_bevel_box_shapes(
-                                        r,
-                                        if is_current {
-                                            Color32::from_rgb(41, 56, 34)
-                                        } else {
-                                            VoxPalette::BG_INPUT
-                                        },
-                                        if is_current {
-                                            VoxPalette::GRASS_BRIGHT
-                                        } else {
-                                            Color32::from_rgb(76, 62, 48)
-                                        },
-                                        VoxPalette::BEVEL_DARK,
-                                        if is_current {
-                                            VoxPalette::GOLD_SUN
-                                        } else {
-                                            VoxPalette::OUTLINE_DARK
-                                        },
-                                        1.5,
-                                    );
-                                    shapes.push(Shape::rect_filled(
-                                        Rect::from_min_size(
-                                            Pos2::new(r.min.x + 2.0, r.min.y + 3.0),
-                                            Vec2::new(3.5, (r.height() - 6.0).max(0.0)),
-                                        ),
-                                        CornerRadius::same(1),
-                                        cat_col,
-                                    ));
-                                    ui.painter().set(card_bg_slot, Shape::Vec(shapes));
-
-                                    if idx % 2 == 1 {
-                                        ui.end_row();
-                                    }
-                                }
+                                            if idx % 2 == 1 {
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                                ui.add_space(10.0);
                             });
-                        ui.add_space(4.0);
                     });
 
                 ui.add_space(6.0);
@@ -1639,20 +1840,49 @@ fn draw_dimension_travel_row(
                 VoxPalette::TEXT_SECONDARY,
             );
 
-            // Insignia "Activo" o pista "Viajar →" en la esquina superior derecha
+            // Insignia "Activo" o píldora legible "Viajar" en la esquina superior derecha
             let tag_text = if is_active { "Activo" } else { "Viajar" };
-            let tag_col = if is_active {
-                VoxPalette::GRASS_HIGHLIGHT
+            let tag_font = FontId::proportional(10.5);
+            let tag_w = p
+                .layout_no_wrap(tag_text.to_string(), tag_font.clone(), Color32::WHITE)
+                .size()
+                .x
+                + 12.0;
+            let tag_rect = Rect::from_min_size(
+                Pos2::new(rect.max.x - 8.0 - tag_w, rect.min.y + 11.0),
+                Vec2::new(tag_w, 17.0),
+            );
+            let (tag_bg, tag_border, tag_col) = if is_active {
+                (
+                    VoxPalette::MOSS_DARK_BG,
+                    VoxPalette::GRASS_BRIGHT,
+                    Color32::from_rgb(188, 246, 148),
+                )
             } else if hovered {
-                VoxPalette::GOLD_BRIGHT
+                (
+                    VoxPalette::ACCENT_AMBER_BG,
+                    VoxPalette::GOLD_SUN,
+                    VoxPalette::GOLD_BRIGHT,
+                )
             } else {
-                VoxPalette::TEXT_MUTED
+                (
+                    Color32::from_rgb(52, 42, 32),
+                    VoxPalette::BORDER_BRIGHT,
+                    Color32::from_rgb(228, 214, 188),
+                )
             };
+            p.rect_filled(tag_rect, CornerRadius::same(3), tag_bg);
+            p.rect_stroke(
+                tag_rect,
+                CornerRadius::same(3),
+                Stroke::new(0.9_f32, tag_border),
+                egui::StrokeKind::Inside,
+            );
             p.text(
-                Pos2::new(rect.max.x - 9.0, rect.min.y + 14.0),
-                Align2::RIGHT_TOP,
+                tag_rect.center(),
+                Align2::CENTER_CENTER,
                 tag_text,
-                FontId::proportional(10.0),
+                tag_font,
                 tag_col,
             );
         }

@@ -223,7 +223,7 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
             let hit_sky = select(1.0, smoothstep(-28.0, 4.0, hit_pos.y), atm.dim_id == DIM_OVERWORLD);
             let raw_ndl = dot(hit.normal, eff_sun);
             let ndl = max(raw_ndl, 0.0);
-            if light_energy > 0.01 && hit_sky > 0.005 {
+            if atm.direct_sun_energy > 0.01 && hit_sky > 0.005 {
                 if ndl > 0.01 {
                     let shadow_hit = trace_brickmap_gi(hit_pos, eff_sun, 42, 60.0);
                     if !shadow_hit.hit {
@@ -237,11 +237,18 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
                         rad += bounce_albedo * sun_color * trans * 0.72 * hit_sky;
                     }
                 }
-
+            }
+            if (light_energy > 0.01 || atm.moon_energy > 0.02) && hit_sky > 0.005 {
+                if atm.moon_energy > 0.02 {
+                    let moon_ndl = max(dot(hit.normal, atm.moon_dir), 0.0);
+                    if moon_ndl > 0.01 {
+                        rad += bounce_albedo * atm.moon_color * moon_ndl * 0.65 * hit_sky;
+                    }
+                }
                 if hit.normal.y > 0.25 {
                     let up_hit = trace_brickmap_gi(hit_pos, vec3<f32>(0.0, 1.0, 0.0), 20, 26.0);
                     if !up_hit.hit {
-                        rad += base_albedo * sky_bounce_col * light_energy * 0.36 * hit_sky;
+                        rad += base_albedo * sky_bounce_col * max(light_energy, atm.moon_energy * 0.5) * 0.36 * hit_sky;
                     }
                 }
             }

@@ -1,9 +1,11 @@
-//! Modos automatizados de verificación en GPU real (Vulkan) para **Vox Engine v4**:
-//! - `--capture-shots <dir>`: genera las **15 capturas PNG `1280×720`** de QA visual v4 cubriendo
+//! Modos automatizados de verificación en GPU real (Vulkan) para **Vox Engine v4.1**:
+//! - `--capture-shots <dir>`: genera las **18 capturas PNG `1280×720`** de QA visual v4.1 cubriendo
 //!   Overworld (Ciudadela, Outpost+Mobs, Portales, Lluvia, Tormenta, Nieve Alpina, Tormenta de Arena,
 //!   Cáusticas de Agua + Peces), **Aetherium** (Islas Flotantes + Templo del Sol + Gólem),
 //!   **Umbra** (Catedral Volcánica + AbyssDrifters), HUD con Viewmodel 3D + Grietas de minado + Debris,
-//!   ESC Dimensiones+Biomas, ESC Ajustes v4 sin scroll y F3 Profiler CPU/GPU + Toast F5.
+//!   ESC Dimensiones+Biomas, ESC Ajustes v4 sin scroll, F3 Profiler CPU/GPU + Toast F5,
+//!   **Noche con Luz Lunar + Emisivos RTGI (16)**, **Cámara Submarina + Ventana de Snell (17)** y
+//!   **Cofre Creativo de 105 Bloques (18)**.
 //! - `--benchmark <frames>`: vuela suavemente en streaming infinito 3D y reporta boot ms, FPS, p50/p95/p99.
 
 use std::path::Path;
@@ -20,9 +22,9 @@ use vox_render::{
     CameraMode, ViewmodelState,
     camera::{DualCamera, sun_direction_from_time_of_day},
     egui_wgpu::ScreenDescriptor,
-    renderer::{EguiRenderPayload, VoxRenderer},
+    renderer::{EguiRenderPayload, LineVertex, VoxRenderer},
 };
-use vox_ui::{HudState, PauseView, UiTelemetry, apply_vox_theme, draw_game_ui};
+use vox_ui::{HudState, InventorySort, PauseView, UiTelemetry, apply_vox_theme, draw_game_ui};
 use vox_voxel::VoxelId;
 use vox_worldgen::{
     SEA_LEVEL, WORLD_MAX_Y,
@@ -54,6 +56,7 @@ enum ShotOverlay {
     EscDimensionsBiomes,
     EscSettingsV4,
     F3DiagnosticsProfiler,
+    CreativeInventory105,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +82,8 @@ enum ShotTarget {
     AetheriumTempleGolem,
     UmbraVolcanicCathedral,
     HudViewmodelGameplay,
+    NightMoonlightEmissives,
+    UnderwaterReefSnell,
 }
 
 struct ShotSpec {
@@ -281,9 +286,36 @@ const QA_SHOTS: &[ShotSpec] = &[
         overlay: ShotOverlay::F3DiagnosticsProfiler,
         target: ShotTarget::OverworldCitadelClear,
     },
+    ShotSpec {
+        filename: "16_night_moonlight_emissives.png",
+        label: "Midnight Moonlight, Stars, Explorer's Outpost Campfire/Lanterns & Glowing Aetherium Portal RTGI",
+        dimension: DimensionId::Overworld,
+        weather: WEATHER_CLEAR,
+        time_of_day: 23.0,
+        overlay: ShotOverlay::None,
+        target: ShotTarget::NightMoonlightEmissives,
+    },
+    ShotSpec {
+        filename: "17_underwater_reef_snell.png",
+        label: "Submerged Turquoise Lagoon: Beer-Lambert Fog, Caustics, ReefFish & Overhead Snell's Window",
+        dimension: DimensionId::Overworld,
+        weather: WEATHER_CLEAR,
+        time_of_day: 12.2,
+        overlay: ShotOverlay::None,
+        target: ShotTarget::UnderwaterReefSnell,
+    },
+    ShotSpec {
+        filename: "18_creative_inventory_105.png",
+        label: "Creative Block Inventory (105 Blocks: Stained Glass & Portals Readable, Warm Oak Scrollbar & Hotbar)",
+        dimension: DimensionId::Overworld,
+        weather: WEATHER_CLEAR,
+        time_of_day: 16.75,
+        overlay: ShotOverlay::CreativeInventory105,
+        target: ShotTarget::OverworldCitadelClear,
+    },
 ];
 
-/// Ejecuta la suite completa v4 de 15 capturas PNG `1280×720` en GPU Vulkan real.
+/// Ejecuta la suite completa v4.1 de 18 capturas PNG `1280×720` en GPU Vulkan real.
 pub fn run_capture_shots_suite(
     out_dir: &Path,
     world: &mut WorldSession,
@@ -379,6 +411,9 @@ pub fn run_capture_shots_suite(
         renderer.set_viewmodel(None);
         renderer.set_break_progress(None);
         renderer.clear_debug_lines();
+        renderer.set_underwater_state(0, 0.0);
+        renderer.set_gpu_profiling_enabled(shot.overlay == ShotOverlay::F3DiagnosticsProfiler);
+        let mut underwater_state: (u8, f32) = (0, 0.0);
 
         let (cam_pos, yaw, pitch, focus_biome, bm_focus_override) = match shot.target {
             ShotTarget::OverworldCitadelClear | ShotTarget::OverworldThunderstorm => {
@@ -511,7 +546,7 @@ pub fn run_capture_shots_suite(
                     reloaded_world = true;
                 }
                 let (pos, y, p, reef_target) = frame_water_caustics_with_fish(world, bx, bz, sun_dir);
-                spawn_reef_fish_school(&mut mobs, world, reef_target);
+                spawn_reef_fish_school(&mut mobs, world, pos, y, p, reef_target);
                 (pos, y, p, BiomeId::TurquoiseCoralAtoll, Some(reef_target))
             }
             ShotTarget::AetheriumFloatingIslands => {
@@ -598,6 +633,60 @@ pub fn run_capture_shots_suite(
                 mobs.populate_showcase_for_dimension(DimensionId::Overworld, pos, world);
                 (pos, y, p, BiomeId::BirchWhisperForest, None)
             }
+            ShotTarget::NightMoonlightEmissives => {
+                if loaded_scene != LoadedScene::OverworldSpawn {
+                    world.switch_dimension_for_qa(
+                        DimensionId::Overworld,
+                        spawn_anchor,
+                        full_r,
+                        lod2_r,
+                        lod4_r,
+                        renderer,
+                    );
+                    loaded_scene = LoadedScene::OverworldSpawn;
+                    reloaded_world = true;
+                }
+                let (pos, y, p, night_focus, portal_center) =
+                    frame_night_moonlight_emissives(world);
+                particles.spawn_portal_burst(portal_center, DimensionId::Aetherium);
+                // Ambient fireflies dancing near the moonlit Outpost campfire patio
+                for &(dx, dy, dz, fyaw) in &[
+                    (-4.0_f32, 2.2_f32, -6.0_f32, 0.4_f32),
+                    (2.5, 2.8, -8.0, 1.8),
+                    (-8.0, 3.2, -12.0, 2.6),
+                    (-1.5, 3.8, -14.0, 0.9),
+                ] {
+                    mobs.spawn_mob_in_dimension(
+                        MobKind::Firefly,
+                        night_focus + Vec3::new(dx, dy, dz),
+                        fyaw,
+                        DimensionId::Overworld,
+                    );
+                }
+                (pos, y, p, BiomeId::BirchWhisperForest, Some(night_focus))
+            }
+            ShotTarget::UnderwaterReefSnell => {
+                let target_scene = LoadedScene::Biome(BiomeId::TurquoiseCoralAtoll);
+                let [bx, bz] = locate_biome(world.seed, [0, 0], BiomeId::TurquoiseCoralAtoll);
+                if loaded_scene != target_scene {
+                    let anchor = Vec3::new(bx as f32 + 0.5, SEA_LEVEL as f32 + 12.0, bz as f32 + 0.5);
+                    world.switch_dimension_for_qa(
+                        DimensionId::Overworld,
+                        anchor,
+                        full_r,
+                        lod2_r,
+                        lod4_r,
+                        renderer,
+                    );
+                    loaded_scene = target_scene;
+                    reloaded_world = true;
+                }
+                let (pos, y, p, eye_depth, reef_anchor) =
+                    frame_underwater_reef_snell(world, bx, bz, sun_dir);
+                underwater_state = (1, eye_depth);
+                spawn_underwater_snell_fish(&mut mobs, world, pos, y);
+                (pos, y, p, BiomeId::TurquoiseCoralAtoll, Some(reef_anchor))
+            }
         };
 
         camera.mode = CameraMode::FirstPerson;
@@ -607,10 +696,16 @@ pub fn run_capture_shots_suite(
 
         renderer.set_dimension(shot.dimension);
         renderer.set_weather(shot.weather);
+        renderer.set_underwater_state(underwater_state.0, underwater_state.1);
 
         // Settle mobs gently on terrain & animate limbs/wings/tentacles deterministically
-        let settle_ticks = if shot.target == ShotTarget::OverworldMobsOutpost {
-            4
+        let settle_ticks = if matches!(
+            shot.target,
+            ShotTarget::OverworldMobsOutpost
+                | ShotTarget::OverworldWaterCaustics
+                | ShotTarget::UnderwaterReefSnell
+        ) {
+            2
         } else {
             12
         };
@@ -624,7 +719,7 @@ pub fn run_capture_shots_suite(
         let mut live_target_voxel = Some(VoxelId::BIRCH_LOG);
         if shot.overlay == ShotOverlay::LiveHudViewmodel {
             let look_dir = camera.forward_fps();
-            if let Some(hit) = raycast_voxels(cam_pos, look_dir, 14.0, world) {
+            if let Some(hit) = raycast_voxels(cam_pos, look_dir, 8.0, world) {
                 live_target_voxel = Some(hit.voxel_id);
                 let wp = hit.voxel_pos;
                 let n = Vec3::new(
@@ -632,22 +727,28 @@ pub fn run_capture_shots_suite(
                     hit.face_normal[1] as f32,
                     hit.face_normal[2] as f32,
                 );
-                renderer.set_break_progress(Some(([wp.x as i32, wp.y as i32, wp.z as i32], 0.62)));
+                let outline = LineVertex::block_outline(
+                    wp.as_vec3() - Vec3::splat(0.005),
+                    wp.as_vec3() + Vec3::ONE + Vec3::splat(0.005),
+                    [0.95, 0.99, 1.0, 0.92],
+                );
+                renderer.set_debug_lines(&outline);
+                renderer.set_break_progress(Some(([wp.x as i32, wp.y as i32, wp.z as i32], 0.68)));
                 let burst_pos = wp.as_vec3() + Vec3::splat(0.5) + n * 0.62;
-                particles.spawn_block_break_burst(burst_pos, hit.voxel_id.visual().albedo_rgb, 24);
+                particles.spawn_block_break_burst(burst_pos, hit.voxel_id.visual().albedo_rgb, 26);
             } else {
-                let fallback_pos = cam_pos + look_dir * 4.5 + Vec3::new(0.0, -1.2, 0.0);
+                let fallback_pos = cam_pos + look_dir * 4.2 + Vec3::new(0.0, -0.8, 0.0);
                 let bx = fallback_pos.x.floor() as i64;
                 let bz = fallback_pos.z.floor() as i64;
                 let by = find_surface_solid_y(world, bx, bz).unwrap_or(SEA_LEVEL + 2);
                 let v = world.get_voxel_world(bx, by, bz);
                 let chosen = if v.is_air() { VoxelId::STONE_BRICKS } else { v };
                 live_target_voxel = Some(chosen);
-                renderer.set_break_progress(Some(([bx as i32, by as i32, bz as i32], 0.62)));
+                renderer.set_break_progress(Some(([bx as i32, by as i32, bz as i32], 0.68)));
                 particles.spawn_block_break_burst(
                     Vec3::new(bx as f32 + 0.5, by as f32 + 1.15, bz as f32 + 0.5),
                     chosen.visual().albedo_rgb,
-                    24,
+                    26,
                 );
             }
             renderer.set_viewmodel(Some(ViewmodelState {
@@ -750,6 +851,25 @@ pub fn run_capture_shots_suite(
                 ShotOverlay::F3DiagnosticsProfiler => {
                     hud.push_toast("Shaders recargados (14 módulos)", false, 3.0);
                 }
+                ShotOverlay::CreativeInventory105 => {
+                    hud.inventory_open = true;
+                    hud.pause_open = false;
+                    hud.inventory_category.clear();
+                    hud.search_query.clear();
+                    hud.sort = InventorySort::Category;
+                    hud.hotbar = [
+                        VoxelId::OAK_PLANKS,
+                        VoxelId::STAINED_GLASS_CYAN,
+                        VoxelId::STAINED_GLASS_AMBER,
+                        VoxelId::STAINED_GLASS_VIOLET,
+                        VoxelId::PORTAL_AETHER_FRAME,
+                        VoxelId::PORTAL_AETHER_CORE,
+                        VoxelId::PORTAL_UMBRA_FRAME,
+                        VoxelId::LANTERN_WARM,
+                        VoxelId::CAMPFIRE,
+                    ];
+                    hud.selected_slot = 1;
+                }
                 ShotOverlay::LiveHudViewmodel | ShotOverlay::None => {}
             }
             apply_vox_theme(egui_ctx);
@@ -785,7 +905,7 @@ pub fn run_capture_shots_suite(
             };
 
             let (sw, sh) = renderer.surface_size();
-            let raw_input = egui::RawInput {
+            let base_raw_input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::Vec2::new(sw as f32, sh as f32),
@@ -793,7 +913,8 @@ pub fn run_capture_shots_suite(
                 ..Default::default()
             };
 
-            let first_output = egui_ctx.run(raw_input.clone(), |ctx| {
+            // Warm up egui layout & icons on frame 1 (and scroll Creative Inventory to Glass + Metal + Portal rows!)
+            let first_output = egui_ctx.run(base_raw_input.clone(), |ctx| {
                 let _ = draw_game_ui(ctx, &mut hud, &mut ui_settings, &telemetry);
             });
             let first_jobs = egui_ctx.tessellate(first_output.shapes, 1.0);
@@ -807,7 +928,41 @@ pub fn run_capture_shots_suite(
             };
             let _ = renderer.render_frame(&camera, sun_dir, time_sec, fog_range, Some(first_payload));
 
-            let full_output = egui_ctx.run(raw_input, |ctx| {
+            if shot.overlay == ShotOverlay::CreativeInventory105 {
+                let center = egui::pos2(sw as f32 * 0.5, sh as f32 * 0.50);
+                // Scroll smoothly across 3 frames so Glass (Stained Glass Amber/Cyan/Violet), Metal,
+                // and Portal (Portal Aether/Umbra Core/Frame) sit dead-center in the 105-block grid!
+                for _ in 0..3 {
+                    let mut scroll_input = base_raw_input.clone();
+                    scroll_input.events.push(egui::Event::PointerMoved(center));
+                    scroll_input.events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -340.0),
+                        modifiers: egui::Modifiers::default(),
+                    });
+                    let scroll_output = egui_ctx.run(scroll_input, |ctx| {
+                        let _ = draw_game_ui(ctx, &mut hud, &mut ui_settings, &telemetry);
+                    });
+                    let scroll_jobs = egui_ctx.tessellate(scroll_output.shapes, 1.0);
+                    let scroll_payload = EguiRenderPayload {
+                        paint_jobs: &scroll_jobs,
+                        textures_delta: &scroll_output.textures_delta,
+                        screen_descriptor: ScreenDescriptor {
+                            size_in_pixels: [sw, sh],
+                            pixels_per_point: 1.0,
+                        },
+                    };
+                    let _ = renderer.render_frame(
+                        &camera,
+                        sun_dir,
+                        time_sec,
+                        fog_range,
+                        Some(scroll_payload),
+                    );
+                }
+            }
+
+            let full_output = egui_ctx.run(base_raw_input, |ctx| {
                 let _ = draw_game_ui(ctx, &mut hud, &mut ui_settings, &telemetry);
             });
             let paint_jobs = egui_ctx.tessellate(full_output.shapes, 1.0);
@@ -866,43 +1021,52 @@ pub fn run_capture_shots_suite(
     Ok(())
 }
 
-/// Shot 02: Explorer's Outpost (`[-18, 26]`) framed cleanly across its cleared 14-block grassy meadow
-/// from SE 3/4 view showing front door, bookshelves, glass, amber watchtower, outdoor campfire patio,
-/// and grazing MeadowSheep + ForestStag clearly silhouetted in the sunlit foreground!
+/// Shot 02: Explorer's Outpost (`[-18, 26]`) framed cleanly from a SE meadow vantage (`~17-20m` from
+/// center, `~10-12m` from the sunlit front-east patio) so the ENTIRE pitched timber roof & signal
+/// lantern fit inside frame with sky margin, the sunlit outdoor `CAMPFIRE` / `WOOD_CRATE` / `BOOKSHELF`
+/// patio and clear `GLASS` windows shine cleanly, and 3 `MeadowSheep` + 2 `ForestStag` stand on clear
+/// grass facing 3/4 toward the camera!
 fn frame_explorers_outpost_with_mobs(world: &WorldSession) -> (Vec3, f32, f32, Vec3) {
     let cx = SPAWN_OUTPOST_POS[0];
     let cz = SPAWN_OUTPOST_POS[1];
     let ground = world.generator.surface_height(cx, cz).max(SEA_LEVEL + 2) as f32;
-    let outpost_aim = Vec3::new(cx as f32 + 1.5, ground + 4.0, cz as f32 + 1.5);
+    let outpost_aim = Vec3::new(cx as f32 + 1.8, ground + 6.5, cz as f32 + 2.0);
+    let roof_apex = Vec3::new(cx as f32 + 0.5, ground + 16.0, cz as f32 + 0.5);
+    let roof_clearance_pt = Vec3::new(cx as f32 + 0.5, ground + 16.8, cz as f32 + 0.5);
+    let campfire_pt = Vec3::new(cx as f32 + 5.5, ground + 2.2, cz as f32 + 6.5);
+    let doorway_pt = Vec3::new(cx as f32 + 0.5, ground + 2.5, cz as f32 + 5.2);
 
     let mut best_cam = nudge_into_clear_air(
         world,
-        Vec3::new(cx as f32 + 10.5, ground + 3.6, cz as f32 + 12.5),
+        Vec3::new(cx as f32 + 8.5, ground + 5.2, cz as f32 + 12.5),
     );
     let mut best_score = f32::NEG_INFINITY;
 
-    // Scan cozy eye-level / gentle terrace vantage points inside the cleared 16-block Outpost meadow
-    // (`ground + 2.4 .. ground + 5.2`) favoring the SE quadrant so BOTH front doorway (+Z) and campfire patio (+X) shine!
-    for angle_step in 0..16 {
-        let ang = -0.25 + (angle_step as f32) * (3.65 / 15.0);
-        for &radius in &[11.0_f32, 12.8, 14.2] {
-            let ox = ang.cos() * radius;
+    let half_vfov = 35.0_f32.to_radians();
+
+    // Scan full sunlit South / SE cleared meadow arc (`ang 0.05..2.15 rad`, `radius 13.0..17.0m`)
+    // keeping strictly on the flat meadow side so the ENTIRE pitched roof + crowning signal lantern
+    // fit comfortably inside frame with >= 6° blue sky above, alongside the campfire patio & grazing mobs!
+    for angle_step in 0..28 {
+        let ang = 0.05 + (angle_step as f32) * (2.10 / 27.0);
+        for &radius in &[13.0_f32, 14.2, 15.4, 16.6] {
+            let ox = 2.0 + ang.cos() * radius;
             let oz = ang.sin() * radius;
             let wx = cx + ox.round() as i64;
             let wz = cz + oz.round() as i64;
             let local_g = find_surface_solid_y(world, wx, wz).unwrap_or(ground as i64) as f32;
-            // Avoid steep hillside spots way above or below the Outpost lawn
-            if (local_g - ground).abs() > 3.5 {
+            if (local_g - ground).abs() > 5.0 {
                 continue;
             }
-            for &elev in &[2.6_f32, 3.4, 4.2] {
-                let raw_y = (local_g + elev).clamp(ground + 2.4, ground + 5.4);
+            for &target_h in &[3.6_f32, 4.6, 5.6] {
+                let raw_y = (ground + target_h).max(local_g + 2.4).clamp(ground + 3.4, ground + 6.2);
                 let cand = Vec3::new(cx as f32 + ox, raw_y, cz as f32 + oz);
                 let dir = (outpost_aim - cand).normalize_or_zero();
+                let fwd_xz = Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
                 let right = dir.cross(Vec3::Y).normalize_or_zero();
                 let up = right.cross(dir).normalize_or_zero();
 
-                // Verify camera capsule (`[-1..=1]`) is 100% open air (no tree/leaf/wall clipping!)
+                // Verify camera capsule (`[-1..=1]`) is 100% open air
                 let mut blocked = false;
                 'cam_check: for dy in -1..=1 {
                     for dz in -1..=1 {
@@ -923,50 +1087,86 @@ fn frame_explorers_outpost_with_mobs(world: &WorldSession) -> (Vec3, f32, f32, V
                     continue;
                 }
 
-                // Verify 0.5..8.5m forward viewing cone above meadow grass (`y > ground + 1.0`) is 100% obstacle-free!
-                let mut cone_hits = 0i32;
-                for step_half in 1..=17 {
-                    let t = step_half as f32 * 0.5;
-                    for &(rx, ry) in &[
-                        (0.0_f32, 0.0_f32),
-                        (-0.85, 0.0),
-                        (0.85, 0.0),
-                        (-0.65, 0.42),
-                        (0.65, 0.42),
-                        (0.0, 0.42),
-                        (0.0, -0.20),
-                    ] {
-                        let p = cand + dir * t + right * (rx * t) + up * (ry * t);
-                        if p.y <= ground + 1.1 {
-                            continue;
-                        }
-                        if world
-                            .get_voxel_world(
-                                p.x.floor() as i64,
-                                p.y.floor() as i64,
-                                p.z.floor() as i64,
-                            )
-                            .is_opaque()
-                        {
-                            cone_hits += 1;
-                        }
-                    }
-                }
-                if cone_hits > 0 {
+                // Reject vantage points separated from the Outpost by the deep eastern creek (`fg_y < ground - 3.5`)
+                let fx = (cand.x + fwd_xz.x * 6.5).round() as i64;
+                let fz = (cand.z + fwd_xz.z * 6.5).round() as i64;
+                let fg_y = find_surface_solid_y(world, fx, fz).unwrap_or(ground as i64) as f32;
+                if fg_y < ground - 3.5 {
                     continue;
                 }
 
+                // Mathematically guarantee open blue sky ABOVE the roof apex + crowning lantern!
+                let (_, aim_pitch) = look_angles(cand, outpost_aim);
+                let clamped_aim_pitch = aim_pitch.clamp(0.03, 0.24);
+                let (_, apex_pitch) = look_angles(cand, roof_apex);
+                let roof_headroom = (clamped_aim_pitch + half_vfov) - apex_pitch;
+                if roof_headroom < 0.08 {
+                    continue;
+                }
+
+                // Strictly verify central forward ray/cone (`t = 0.5..8.0m`) has ZERO blocking trees/hills!
+                let mut center_hits = 0i32;
+                let mut periph_hits = 0i32;
+                for step_half in 1..=16 {
+                    let t = step_half as f32 * 0.5;
+                    for &(rx, ry, is_center) in &[
+                        (0.0_f32, 0.0_f32, true),
+                        (-0.26, 0.0, true),
+                        (0.26, 0.0, true),
+                        (0.0, 0.26, true),
+                        (-0.65, 0.0, false),
+                        (0.65, 0.0, false),
+                        (-0.48, 0.34, false),
+                        (0.48, 0.34, false),
+                    ] {
+                        let p = cand + dir * t + right * (rx * t) + up * (ry * t);
+                        if p.y <= ground + 1.2 {
+                            continue;
+                        }
+                        let px = p.x.floor() as i64;
+                        let py = p.y.floor() as i64;
+                        let pz = p.z.floor() as i64;
+                        let in_cabin = (px - cx).abs() <= 5 && (pz - cz).abs() <= 5;
+                        let in_outpost_zone = (px - cx).abs() <= 9 && (pz - cz).abs() <= 9;
+                        if !in_cabin && world.get_voxel_world(px, py, pz).is_opaque() {
+                            if is_center && (!in_outpost_zone || rx == 0.0) {
+                                center_hits += 1;
+                            } else if !in_outpost_zone {
+                                periph_hits += 1;
+                            }
+                        }
+                    }
+                }
+                if center_hits > 0 {
+                    continue;
+                }
+
+                let campfire_clear = segment_is_clear_of_opaque(world, cand, campfire_pt, 0.85);
+                let doorway_clear = segment_is_clear_of_opaque(world, cand, doorway_pt, 0.85);
+                let apex_clear = segment_is_clear_of_opaque(world, cand, roof_clearance_pt, 0.92);
+
                 let dist = (outpost_aim - cand).length();
-                let se_bonus = if ox > 4.0 && oz > 5.0 {
-                    28.0
-                } else if oz > 5.0 {
-                    14.0
+                let se_bonus = if ox > 7.5 && oz > 9.0 {
+                    52.0
+                } else if ox > 4.0 && oz > 8.5 {
+                    32.0
                 } else {
                     0.0
                 };
-                let dist_bonus = (15.0 - (dist - 13.0).abs()).max(0.0);
-                let eye_bonus = (5.0 - (cand.y - (ground + 3.4)).abs()).max(0.0) * 3.0;
-                let score = se_bonus + dist_bonus + eye_bonus;
+                let campfire_bonus = if campfire_clear { 42.0 } else { -24.0 };
+                let doorway_bonus = if doorway_clear { 26.0 } else { -10.0 };
+                let apex_bonus = if apex_clear { 26.0 } else { -30.0 };
+                let dist_bonus = (22.0 - (dist - 17.5).abs() * 1.5).max(0.0);
+                let headroom_bonus = (roof_headroom * 65.0).min(24.0);
+                let eye_bonus = (4.0 - (cand.y - (ground + 4.6)).abs()).max(0.0) * 3.0;
+                let score = se_bonus
+                    + campfire_bonus
+                    + doorway_bonus
+                    + apex_bonus
+                    + dist_bonus
+                    + headroom_bonus
+                    + eye_bonus
+                    - (periph_hits as f32) * 8.0;
                 if score > best_score {
                     best_score = score;
                     best_cam = cand;
@@ -976,9 +1176,9 @@ fn frame_explorers_outpost_with_mobs(world: &WorldSession) -> (Vec3, f32, f32, V
     }
 
     let (yaw, pitch) = look_angles(best_cam, outpost_aim);
-    let clamped_pitch = pitch.clamp(-0.22, 0.16);
+    let clamped_pitch = pitch.clamp(0.03, 0.24);
     let fwd = Vec3::new(yaw.cos(), 0.0, yaw.sin()).normalize_or_zero();
-    let flock_center = best_cam + fwd * 7.2;
+    let flock_center = best_cam + fwd * 9.8;
     (best_cam, yaw, clamped_pitch, flock_center)
 }
 
@@ -988,54 +1188,215 @@ fn spawn_outpost_showcase_mobs(
     flock_center: Vec3,
     cam_pos: Vec3,
 ) {
-    // Orient mob formation strictly relative to camera view ray (`5.5..9.2m` directly ahead in frame!)
+    let cx = SPAWN_OUTPOST_POS[0];
+    let cz = SPAWN_OUTPOST_POS[1];
+    let ground = world.generator.surface_height(cx, cz).max(SEA_LEVEL + 2) as f32;
     let to_flock = Vec3::new(flock_center.x - cam_pos.x, 0.0, flock_center.z - cam_pos.z);
     let fwd = to_flock.normalize_or_zero();
     let right = Vec3::new(-fwd.z, 0.0, fwd.x);
-    let cam_yaw = fwd.z.atan2(fwd.x);
 
-    // 3 MeadowSheep in crisp sunlit foreground + 2 proud ForestStags flanking midground left/right
+    // 3 MeadowSheep + 2 ForestStags on the sunlit front terrace/patio (`9.8..11.6m` ahead so ALL 5
+    // stand FULL-BODY above the bottom border of the camera frustum while staying strictly at ground
+    // level, NEVER on the cabin roof, and facing 3/4 TOWARD the camera!)
     let placements = [
-        (MobKind::MeadowSheep, 5.8_f32, -1.6_f32, cam_yaw + 1.15_f32),
-        (MobKind::MeadowSheep, 6.8, 0.6, cam_yaw - 1.35),
-        (MobKind::MeadowSheep, 7.6, 2.3, cam_yaw + 2.10),
-        (MobKind::ForestStag, 8.6, -2.9, cam_yaw + 0.85),
-        (MobKind::ForestStag, 9.2, 2.9, cam_yaw - 0.95),
+        (MobKind::MeadowSheep, 10.0_f32, -1.6_f32, 0.58_f32),
+        (MobKind::MeadowSheep, 10.8, 0.8, -0.54),
+        (MobKind::MeadowSheep, 10.6, 2.8, -0.66),
+        (MobKind::ForestStag, 10.4, -3.6, 0.55),
+        (MobKind::ForestStag, 11.4, 4.2, -0.58),
     ];
-    for (kind, forward_dist, side_off, mob_yaw) in placements {
-        let target_xz = cam_pos + fwd * forward_dist + right * side_off;
-        let wx = target_xz.x.round() as i64;
-        let wz = target_xz.z.round() as i64;
-        // Find clear open grass/stone ground (not inside leaves or porch roof!)
-        let mut best_y = None;
-        for dy_scan in (SEA_LEVEL..=(SEA_LEVEL + 48)).rev() {
-            let g = world.get_voxel_world(wx, dy_scan, wz);
-            let a1 = world.get_voxel_world(wx, dy_scan + 1, wz);
-            let a2 = world.get_voxel_world(wx, dy_scan + 2, wz);
-            let a3 = world.get_voxel_world(wx, dy_scan + 3, wz);
-            if !g.is_passable()
-                && !g.is_foliage()
-                && !g.is_water()
-                && a1.is_passable()
-                && a2.is_passable()
-                && a3.is_passable()
-            {
-                best_y = Some(dy_scan);
-                break;
+
+    let mut used_spots: Vec<(i64, i64)> = Vec::new();
+    for (kind, forward_dist, side_off, face_turn_rad) in placements {
+        let ideal = cam_pos + fwd * forward_dist + right * side_off;
+        let base_x = ideal.x.round() as i64;
+        let base_z = ideal.z.round() as i64;
+
+        let mut chosen_spot: Option<(i64, i64, i64, f32)> = None;
+        for rz in -3i64..=3 {
+            for rx in -3i64..=3 {
+                let wx = base_x + rx;
+                let wz = base_z + rz;
+                // Keep strictly outside cabin footprint (`-5..=5, -5..=5`), porch lanterns, and campfire hearth
+                let rel_cx = wx - cx;
+                let rel_cz = wz - cz;
+                if (-5..=5).contains(&rel_cx) && (-5..=5).contains(&rel_cz) {
+                    continue;
+                }
+                if (wx - (cx + 5)).abs() <= 1 && (wz - (cz + 6)).abs() <= 1 {
+                    continue;
+                }
+                if used_spots
+                    .iter()
+                    .any(|&(ux, uz)| (ux - wx).abs() <= 1 && (uz - wz).abs() <= 1)
+                {
+                    continue;
+                }
+                let to_mob_vec = Vec3::new(
+                    wx as f32 + 0.5 - cam_pos.x,
+                    0.0,
+                    wz as f32 + 0.5 - cam_pos.z,
+                );
+                let horiz_dist = to_mob_vec.length();
+                if !(9.4..=14.8).contains(&horiz_dist) {
+                    continue;
+                }
+                let to_mob_xz = to_mob_vec / horiz_dist;
+                if to_mob_xz.dot(fwd) < 0.78 {
+                    continue;
+                }
+
+                // Scan strictly at meadow/patio ground height (`ground - 3 ..= ground + 2`), NEVER the cabin roof!
+                let g_min = (ground as i64 - 3).max(SEA_LEVEL);
+                let g_max = ground as i64 + 2;
+                let mut found_y = None;
+                for dy_scan in (g_min..=g_max).rev() {
+                    let g = world.get_voxel_world(wx, dy_scan, wz);
+                    let a1 = world.get_voxel_world(wx, dy_scan + 1, wz);
+                    let a2 = world.get_voxel_world(wx, dy_scan + 2, wz);
+                    let a3 = world.get_voxel_world(wx, dy_scan + 3, wz);
+                    if !g.is_passable()
+                        && !g.is_foliage()
+                        && !g.is_water()
+                        && a1.is_passable()
+                        && a2.is_passable()
+                        && a3.is_passable()
+                    {
+                        found_y = Some((dy_scan, g, a1));
+                        break;
+                    }
+                }
+                let Some((gy, g, a1)) = found_y else {
+                    continue;
+                };
+
+                // Strongly prefer clear open grass/stone with ZERO tall grass/flowers at feet OR in front!
+                let mut sc = 36.0
+                    - ((rx * rx + rz * rz) as f32) * 2.2
+                    - (gy as f32 - ground).abs() * 6.0;
+                if a1 == VoxelId::AIR {
+                    sc += 48.0;
+                } else if a1.is_cross_flora() {
+                    sc -= 60.0;
+                }
+                if matches!(
+                    g,
+                    VoxelId::GRASS | VoxelId::GRASS_AUTUMN | VoxelId::COBBLESTONE | VoxelId::STONE_BRICKS
+                ) {
+                    sc += 10.0;
+                }
+                for step in 1..=3 {
+                    let fx = (wx as f32 - fwd.x * step as f32).round() as i64;
+                    let fz = (wz as f32 - fwd.z * step as f32).round() as i64;
+                    let fv = world.get_voxel_world(fx, gy + 1, fz);
+                    if fv == VoxelId::AIR {
+                        sc += 14.0;
+                    } else if fv.is_cross_flora() {
+                        sc -= 22.0;
+                    }
+                }
+                if chosen_spot.is_none_or(|(_, _, _, best)| sc > best) {
+                    chosen_spot = Some((wx, gy, wz, sc));
+                }
             }
         }
-        let gy = best_y
-            .or_else(|| find_surface_solid_y(world, wx, wz))
-            .unwrap_or_else(|| world.generator.spawn_height(wx, wz));
+
+        let (wx, gy, wz) = if let Some((x, y, z, _)) = chosen_spot {
+            (x, y, z)
+        } else {
+            // Safe lawn fallback directly on front-south apron (guaranteed at ground level, NEVER on cabin roof!)
+            let fx = cx + (side_off.round() as i64).clamp(-4, 7);
+            let fz = cz + 7;
+            let gy = world.generator.surface_height(fx, fz).clamp(ground as i64 - 2, ground as i64 + 1);
+            (fx, gy, fz)
+        };
+        used_spots.push((wx, wz));
         let pos = Vec3::new(wx as f32 + 0.5, gy as f32 + 1.02, wz as f32 + 0.5);
-        mobs.spawn_mob_in_dimension(kind, pos, mob_yaw, DimensionId::Overworld);
+        let to_cam_yaw = (cam_pos.z - pos.z).atan2(cam_pos.x - pos.x);
+        mobs.spawn_mob_in_dimension(kind, pos, to_cam_yaw + face_turn_rad, DimensionId::Overworld);
     }
     mobs.spawn_mob_in_dimension(
         MobKind::SkyBird,
-        flock_center + Vec3::new(-4.0, 18.0, -10.0),
+        flock_center + Vec3::new(-4.0, 20.0, -10.0),
         0.6,
         DimensionId::Overworld,
     );
+}
+
+/// Shot 16: Midnight (`time_of_day = 23.0`) looking across the Explorer's Outpost campfire/lanterns
+/// (left-center) AND the glowing Aetherium Portal Shrine (right-center) under silver-blue moonlight & stars!
+fn frame_night_moonlight_emissives(world: &WorldSession) -> (Vec3, f32, f32, Vec3, Vec3) {
+    let ox_base = SPAWN_OUTPOST_POS[0];
+    let oz_base = SPAWN_OUTPOST_POS[1];
+    let px_base = SPAWN_AETHER_PORTAL_POS[0];
+    let pz_base = SPAWN_AETHER_PORTAL_POS[1];
+
+    let g_out = world.generator.surface_height(ox_base, oz_base).max(SEA_LEVEL + 2) as f32;
+    let g_port = world.generator.surface_height(px_base, pz_base).max(SEA_LEVEL + 3) as f32;
+
+    let campfire_pt = Vec3::new(ox_base as f32 + 5.5, g_out + 1.8, oz_base as f32 + 6.5);
+    let outpost_tower = Vec3::new(ox_base as f32 + 0.5, g_out + 9.0, oz_base as f32 + 0.5);
+    let portal_center = Vec3::new(px_base as f32 + 0.5, g_port + 5.8, pz_base as f32 + 0.5);
+
+    let mut best_cam = nudge_into_clear_air(
+        world,
+        Vec3::new(ox_base as f32 + 19.0, g_out + 12.0, oz_base as f32 + 17.0),
+    );
+    let mut best_aim = campfire_pt.lerp(portal_center, 0.34) + Vec3::new(0.0, 4.5, 0.0);
+    let mut best_score = f32::NEG_INFINITY;
+
+    for dx in (10..=28).step_by(3) {
+        for dz in (10..=28).step_by(3) {
+            let wx = ox_base + dx;
+            let wz = oz_base + dz;
+            let local_g = find_surface_solid_y(world, wx, wz).unwrap_or(g_out as i64) as f32;
+            for &elev in &[6.0_f32, 9.5, 13.0] {
+                let raw_y = (local_g + elev).max(g_out + 6.0).clamp(g_out + 5.0, g_out + 20.0);
+                let cand = nudge_into_clear_air(world, Vec3::new(wx as f32 + 0.5, raw_y, wz as f32 + 0.5));
+
+                let yaw_out = (outpost_tower.z - cand.z).atan2(outpost_tower.x - cand.x);
+                let yaw_port = (portal_center.z - cand.z).atan2(portal_center.x - cand.x);
+                let sep = angle_diff_rad(yaw_out, yaw_port).abs();
+                // Keep both landmarks cleanly separated inside horizontal FOV (~14°..42°)
+                if !(0.22..=0.72).contains(&sep) {
+                    continue;
+                }
+
+                let aim = outpost_tower.lerp(portal_center, 0.35) + Vec3::new(0.0, 2.5, 0.0);
+                let dir = (aim - cand).normalize_or_zero();
+                if count_frustum_edge_hits(world, cand, dir, 12) > 0 {
+                    continue;
+                }
+                if !segment_is_clear_of_opaque(world, cand, campfire_pt, 0.90) {
+                    continue;
+                }
+                if !segment_is_clear_of_opaque(world, cand, outpost_tower, 0.90) {
+                    continue;
+                }
+                let portal_clear = segment_is_clear_of_opaque(world, cand, portal_center, 0.92);
+
+                let dist_out = (outpost_tower - cand).length();
+                let dist_score = (24.0 - (dist_out - 24.0).abs()).max(0.0);
+                let sep_score = (26.0 - (sep - 0.38).abs() * 60.0).max(0.0);
+                let portal_score = if portal_clear { 55.0 } else { -40.0 };
+                let score = dist_score + sep_score + portal_score;
+                if score > best_score {
+                    best_score = score;
+                    best_cam = cand;
+                    best_aim = aim;
+                }
+            }
+        }
+    }
+
+    let (yaw, pitch) = look_angles(best_cam, best_aim);
+    let clamped_pitch = pitch.clamp(-0.08, 0.14);
+    let night_focus = Vec3::new(
+        (ox_base + px_base) as f32 * 0.5,
+        g_out.max(g_port) + 8.0,
+        (oz_base + pz_base) as f32 * 0.5,
+    );
+    (best_cam, yaw, clamped_pitch, night_focus, portal_center)
 }
 
 /// Shot 03: Aetherium Marble-Gold Portal Shrine (`[-36, -22]`) facing the `5×6` `PORTAL_AETHER_CORE` arch.
@@ -1086,255 +1447,558 @@ fn frame_aether_portal_shrine(world: &WorldSession) -> (Vec3, f32, f32, Vec3) {
     (best_cam, yaw, pitch.clamp(-0.24, 0.20), portal_center)
 }
 
-/// Shot 06: AlpineSnowPeaks dramatic snow-capped alpine ridges, glacial slopes & pines under snowfall.
+/// Shot 06: AlpineSnowPeaks panoramic snowy pine valley & broad snow-capped peaks with open winter sky
+/// across the upper frame (strictly rejecting close sheer cliff walls that block sky/horizon!).
 fn frame_alpine_snow_peaks(
     world: &WorldSession,
     center_x: i64,
     center_z: i64,
     sun_dir: Vec3,
 ) -> (Vec3, f32, f32) {
-    // Score genuine snow-blanketed alpine ridges/slopes instead of sheer bare dark cliff walls!
-    let mut best_target = fallback_surface_target(world, center_x, center_z);
-    let mut best_target_score = f32::NEG_INFINITY;
-
-    for dz in (-120..=120).step_by(8) {
-        for dx in (-120..=120).step_by(8) {
-            let wx = center_x + dx;
-            let wz = center_z + dz;
-            if !matches!(
-                world.generator.sample_biome(wx, wz),
-                BiomeId::AlpineSnowPeaks | BiomeId::FrozenIceSpires
-            ) {
-                continue;
-            }
-            let Some(gy) = find_surface_solid_y(world, wx, wz) else {
-                continue;
-            };
-            if gy < SEA_LEVEL + 24 {
-                continue;
-            }
-            let mut snow_cover = 0.0_f32;
-            let mut pine_cover = 0.0_f32;
-            for oz in (-24..=24).step_by(6) {
-                for ox in (-24..=24).step_by(6) {
-                    if let Some(sy) = find_surface_solid_y(world, wx + ox, wz + oz) {
-                        let v = world.get_voxel_world(wx + ox, sy, wz + oz);
-                        if matches!(
-                            v,
-                            VoxelId::SNOW
-                                | VoxelId::SNOW_CAP
-                                | VoxelId::PACKED_ICE
-                                | VoxelId::GLACIER_ICE
-                        ) {
-                            snow_cover += 3.0;
-                        }
-                        if world.get_voxel_world(wx + ox, sy + 4, wz + oz) == VoxelId::LEAVES_PINE {
-                            pine_cover += 1.5;
-                        }
-                    }
-                }
-            }
-            let h1 = world.generator.surface_height(wx + 16, wz);
-            let h2 = world.generator.surface_height(wx, wz + 16);
-            // Reward scenic dramatic ridges without rewarding vertical featureless cliffs
-            let relief = (gy - h1).abs().max((gy - h2).abs()).min(36) as f32;
-            let elev_bonus = ((gy - SEA_LEVEL) as f32 * 0.25).min(38.0);
-            let sc = snow_cover + pine_cover.min(18.0) + relief * 0.7 + elev_bonus;
-            if sc > best_target_score {
-                best_target_score = sc;
-                best_target = Vec3::new(wx as f32 + 0.5, gy as f32 + 2.0, wz as f32 + 0.5);
-            }
-        }
-    }
-
     let sun_xz = Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize_or_zero();
-    let mut best_cam = nudge_into_clear_air(world, best_target + Vec3::new(-54.0, 26.0, 54.0));
+    let mut best_cam = Vec3::new(center_x as f32 + 0.5, 195.0, center_z as f32 + 0.5);
+    let mut best_yaw = 0.0_f32;
+    let mut best_pitch = -0.16_f32;
     let mut best_score = f32::NEG_INFINITY;
 
-    for i in 0..20 {
-        let ang = (i as f32) * (std::f32::consts::TAU / 20.0);
-        for &dist in &[48.0_f32, 68.0, 88.0] {
-            let cx = best_target.x + ang.cos() * dist;
-            let cz = best_target.z + ang.sin() * dist;
-            let local_g = world
-                .generator
-                .surface_height(cx.round() as i64, cz.round() as i64) as f32;
-            let cam_y = (best_target.y + 20.0).max(local_g + 22.0).clamp(92.0, 252.0);
-            let cand = nudge_into_clear_air(world, Vec3::new(cx, cam_y, cz));
-            let dir = (best_target - cand).normalize_or_zero();
-            if count_frustum_edge_hits(world, cand, dir, 16) > 0 {
+    // Directly score elevated alpine ridge overlooks (`cam_y = 185..268`) looking out over broad
+    // snowy pine valleys & snow-capped mountain silhouettes under wide open winter sky!
+    for dz in (-132..=132).step_by(24) {
+        for dx in (-132..=132).step_by(24) {
+            let wx = center_x + dx;
+            let wz = center_z + dz;
+            let Some(local_g) = find_surface_solid_y(world, wx, wz) else {
                 continue;
-            }
-            let fwd_xz = Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
-            let right_xz = Vec3::new(-dir.z, 0.0, dir.x).normalize_or_zero();
-            let mut visible_snow = 0.0_f32;
-            for &d in &[20.0_f32, 40.0, 62.0, 86.0] {
-                for &s in &[-20.0_f32, 0.0, 20.0] {
-                    let sx = (cand.x + fwd_xz.x * d + right_xz.x * s).round() as i64;
-                    let sz = (cand.z + fwd_xz.z * d + right_xz.z * s).round() as i64;
-                    if let Some(sy) = find_surface_solid_y(world, sx, sz) {
-                        let v = world.get_voxel_world(sx, sy, sz);
-                        if matches!(
-                            v,
-                            VoxelId::SNOW
-                                | VoxelId::SNOW_CAP
-                                | VoxelId::PACKED_ICE
-                                | VoxelId::GLACIER_ICE
-                        ) {
-                            visible_snow += 7.5;
+            };
+            for &elev in &[44.0_f32, 68.0, 96.0] {
+                let cam_y = (local_g as f32 + elev).clamp(180.0, 268.0);
+                let cand = nudge_into_clear_air(
+                    world,
+                    Vec3::new(wx as f32 + 0.5, cam_y, wz as f32 + 0.5),
+                );
+                for dir_idx in 0..12 {
+                    let yaw = (dir_idx as f32) * (std::f32::consts::TAU / 12.0);
+                    let pitch = -0.18_f32;
+                    let fwd_xz = Vec3::new(yaw.cos(), 0.0, yaw.sin());
+                    let right_xz = Vec3::new(-fwd_xz.z, 0.0, fwd_xz.x);
+                    let dir = Vec3::new(fwd_xz.x * pitch.cos(), pitch.sin(), fwd_xz.z * pitch.cos())
+                        .normalize();
+
+                    if count_frustum_edge_hits(world, cand, dir, 22) > 0 {
+                        continue;
+                    }
+
+                    // 1. STRICT SKY HORIZON CHECK: upper third of frame (`+0.06 rad` above horizontal)
+                    //    must remain wide-open winter sky across left, center, and right (ZERO close cliff walls!)
+                    let mut sky_blocked = 0i32;
+                    for &d in &[20.0_f32, 38.0, 60.0, 86.0, 114.0] {
+                        for &sf in &[-0.50_f32, -0.25, 0.0, 0.25, 0.50] {
+                            let sx = (cand.x + fwd_xz.x * d + right_xz.x * (sf * d)).round() as i64;
+                            let sz = (cand.z + fwd_xz.z * d + right_xz.z * (sf * d)).round() as i64;
+                            let sy = find_surface_solid_y(world, sx, sz)
+                                .unwrap_or_else(|| world.generator.surface_height(sx, sz))
+                                as f32;
+                            if sy > cand.y + d * 0.06 {
+                                sky_blocked += 1;
+                            }
                         }
                     }
+                    if sky_blocked > 1 {
+                        continue;
+                    }
+
+                    // 2. Score snowy pine valley in foreground/midground + snow-capped peaks across horizon
+                    let mut left_snow = 0.0_f32;
+                    let mut right_snow = 0.0_f32;
+                    let mut pine_hits = 0.0_f32;
+                    let mut peaks_silhouette = 0.0_f32;
+                    let mut rock_wall_pen = 0.0_f32;
+
+                    for &d in &[24.0_f32, 42.0, 64.0, 90.0, 120.0] {
+                        for &sf in &[-0.48_f32, -0.24, 0.0, 0.24, 0.48] {
+                            let sx = (cand.x + fwd_xz.x * d + right_xz.x * (sf * d)).round() as i64;
+                            let sz = (cand.z + fwd_xz.z * d + right_xz.z * (sf * d)).round() as i64;
+                            let Some(sy) = find_surface_solid_y(world, sx, sz) else {
+                                continue;
+                            };
+                            let sy_f = sy as f32;
+                            let v = world.get_voxel_world(sx, sy, sz);
+
+                            // Reject close dark vertical walls looming near camera height
+                            if d <= 52.0 && sy_f >= cand.y - 8.0 {
+                                rock_wall_pen += 42.0;
+                            }
+
+                            if matches!(
+                                v,
+                                VoxelId::SNOW
+                                    | VoxelId::SNOW_CAP
+                                    | VoxelId::PACKED_ICE
+                                    | VoxelId::GLACIER_ICE
+                            ) {
+                                if sf < 0.0 {
+                                    left_snow += 5.5;
+                                } else if sf > 0.0 {
+                                    right_snow += 5.5;
+                                } else {
+                                    left_snow += 3.0;
+                                    right_snow += 3.0;
+                                }
+                                // Distant snow-capped peaks rising near horizon level (`cand.y - 30 .. cand.y + 10`)!
+                                if d >= 64.0 && sy_f >= cand.y - 34.0 && sy_f <= cand.y + 12.0 {
+                                    peaks_silhouette += 5.0;
+                                }
+                            } else if matches!(v, VoxelId::STONE | VoxelId::SLATE | VoxelId::BASALT)
+                                && d <= 75.0
+                            {
+                                rock_wall_pen += 12.0;
+                            }
+
+                            // Snowy pine trees in foreground/midground valley below camera!
+                            if d <= 80.0
+                                && sy_f < cand.y - 10.0
+                                && (1..=8).any(|h| {
+                                    world.get_voxel_world(sx, sy + h, sz) == VoxelId::LEAVES_PINE
+                                })
+                            {
+                                pine_hits += 6.0;
+                            }
+                        }
+                    }
+
+                    let balanced_snow = left_snow.min(right_snow) * 2.4 + (left_snow + right_snow) * 0.4;
+                    let sky_bonus = (25 - sky_blocked) as f32 * 2.2;
+                    let light = (1.0 - (fwd_xz.dot(sun_xz) - 0.15).abs()).max(0.0) * 16.0;
+                    let score = balanced_snow
+                        + pine_hits.min(44.0)
+                        + peaks_silhouette.min(44.0)
+                        + sky_bonus
+                        + light
+                        - rock_wall_pen;
+                    if score > best_score {
+                        best_score = score;
+                        best_cam = cand;
+                        best_yaw = yaw;
+                        best_pitch = pitch;
+                    }
                 }
-            }
-            let light = (1.0 - (fwd_xz.dot(sun_xz) - 0.1).abs()).max(0.0) * 18.0;
-            let score = visible_snow + light;
-            if score > best_score {
-                best_score = score;
-                best_cam = cand;
             }
         }
     }
 
-    let (yaw, pitch) = look_angles(best_cam, best_target);
-    (best_cam, yaw, pitch.clamp(-0.42, 0.10))
+    (best_cam, best_yaw, best_pitch)
 }
 
-/// Shot 08: Clear shallow turquoise coral lagoon looking down across underwater sun caustics & ReefFish
-/// (strictly avoiding murky SWAMP_WATER borders so the entire lagoon stays bright turquoise!).
+/// Shot 08: Sunlit open turquoise coral/sand lagoon with sky horizon visible at top, crisp horizontal
+/// seabed Voronoi caustics (no wall smearing), and 7 vibrant enlarged `ReefFish` in the clear foreground!
 fn frame_water_caustics_with_fish(
     world: &WorldSession,
     center_x: i64,
     center_z: i64,
     sun_dir: Vec3,
 ) -> (Vec3, f32, f32, Vec3) {
-    let mut best_target = Vec3::new(center_x as f32 + 0.5, SEA_LEVEL as f32 - 2.0, center_z as f32 + 0.5);
-    let mut best_target_score = f32::NEG_INFINITY;
+    let sun_xz = Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize_or_zero();
+    // Guaranteed open-water fallback anchored directly over our verified turquoise lagoon pool!
+    let (uw_pos, uw_yaw, _, _, _) = frame_underwater_reef_snell(world, center_x, center_z, sun_dir);
+    let mut best_cam = Vec3::new(uw_pos.x, SEA_LEVEL as f32 + 3.0, uw_pos.z);
+    let mut best_yaw = uw_yaw;
+    let mut best_target = Vec3::new(
+        best_cam.x + best_yaw.cos() * 5.5,
+        SEA_LEVEL as f32 - 1.5,
+        best_cam.z + best_yaw.sin() * 5.5,
+    );
+    let mut best_score = f32::NEG_INFINITY;
+
+    // Directly place camera STRICTLY OVER OPEN WATER (`±3m` clear water around camera, ZERO sand/rock within 4m!)
+    // looking out across wide shallow sunlit coral-sand lagoon toward an open blue sky horizon!
+    for dz in (-120..=120).step_by(6) {
+        for dx in (-120..=120).step_by(6) {
+            let wx = center_x + dx;
+            let wz = center_z + dz;
+            let Some((depth_here, _)) = probe_clear_lagoon_column(world, wx, wz) else {
+                continue;
+            };
+            if depth_here < 2 {
+                continue;
+            }
+
+            // HARD GUARD: every column within ±3m of camera MUST be open WATER with zero blocks above SEA_LEVEL!
+            let mut cam_area_open = true;
+            'cam_water: for oz in (-3..=3).step_by(2) {
+                for ox in (-3..=3).step_by(2) {
+                    if world.get_voxel_world(wx + ox, SEA_LEVEL, wz + oz) != VoxelId::WATER {
+                        cam_area_open = false;
+                        break 'cam_water;
+                    }
+                    for dy in 1..=6 {
+                        if world.get_voxel_world(wx + ox, SEA_LEVEL + dy, wz + oz).is_opaque() {
+                            cam_area_open = false;
+                            break 'cam_water;
+                        }
+                    }
+                }
+            }
+            if !cam_area_open {
+                continue;
+            }
+
+            let cand = Vec3::new(wx as f32 + 0.5, SEA_LEVEL as f32 + 3.0, wz as f32 + 0.5);
+            for dir_idx in 0..12 {
+                let yaw = (dir_idx as f32) * (std::f32::consts::TAU / 12.0);
+                let fwd_xz = Vec3::new(yaw.cos(), 0.0, yaw.sin());
+                let right_xz = Vec3::new(-fwd_xz.z, 0.0, fwd_xz.x);
+                let pitch = -0.28_f32;
+                let dir = Vec3::new(fwd_xz.x * pitch.cos(), pitch.sin(), fwd_xz.z * pitch.cos())
+                    .normalize();
+
+                if count_frustum_edge_hits(world, cand, dir, 12) > 0 {
+                    continue;
+                }
+
+                // Foreground (`2.5..12m` ahead) MUST stay open clear turquoise water along center ray (no sand wall!)
+                let mut fg_score = 0.0_f32;
+                let mut fg_blocked = false;
+                for &d in &[3.0_f32, 5.0, 7.0, 9.5, 12.0] {
+                    for &s in &[-2.5_f32, 0.0, 2.5] {
+                        let sx = (cand.x + fwd_xz.x * d + right_xz.x * s).round() as i64;
+                        let sz = (cand.z + fwd_xz.z * d + right_xz.z * s).round() as i64;
+                        if let Some((d_col, has_sand)) = probe_clear_lagoon_column(world, sx, sz) {
+                            fg_score += if has_sand { 7.5 } else { 3.5 };
+                            if (2..=6).contains(&d_col) {
+                                fg_score += 3.5;
+                            }
+                        } else if d <= 8.5 && s.abs() < 1.5 {
+                            fg_blocked = true;
+                            break;
+                        } else {
+                            fg_score -= 12.0;
+                        }
+                    }
+                    if fg_blocked {
+                        break;
+                    }
+                }
+                if fg_blocked {
+                    continue;
+                }
+
+                // Mid/Far horizon (`18..92m`): open turquoise sea & low sandy islands (NEVER tall cliffs blocking sky!)
+                let mut horizon_score = 0.0_f32;
+                for &d in &[18.0_f32, 32.0, 50.0, 72.0, 92.0] {
+                    for &sf in &[-0.38_f32, 0.0, 0.38] {
+                        let sx = (cand.x + fwd_xz.x * d + right_xz.x * (sf * d)).round() as i64;
+                        let sz = (cand.z + fwd_xz.z * d + right_xz.z * (sf * d)).round() as i64;
+                        let v = world.get_voxel_world(sx, SEA_LEVEL, sz);
+                        if v == VoxelId::SWAMP_WATER
+                            || world.generator.sample_biome(sx, sz) == BiomeId::SunkenCypressSwamp
+                        {
+                            horizon_score -= 60.0;
+                        } else if v == VoxelId::WATER {
+                            horizon_score += 5.5;
+                        } else if let Some(top_y) = find_surface_solid_y(world, sx, sz) {
+                            let above = (top_y - SEA_LEVEL) as f32;
+                            if above > 4.0 {
+                                horizon_score -= above * (if d <= 42.0 { 6.5 } else { 2.5 });
+                            } else {
+                                horizon_score += 2.0;
+                            }
+                        }
+                    }
+                }
+
+                let light = (1.0 - (fwd_xz.dot(sun_xz) - 0.25).abs()).max(0.0) * 16.0;
+                let sc = fg_score + horizon_score + light;
+                if sc > best_score {
+                    best_score = sc;
+                    best_cam = cand;
+                    best_yaw = yaw;
+                    best_target = Vec3::new(
+                        cand.x + fwd_xz.x * 5.5,
+                        SEA_LEVEL as f32 - 1.5,
+                        cand.z + fwd_xz.z * 5.5,
+                    );
+                }
+            }
+        }
+    }
+
+    (best_cam, best_yaw, -0.28_f32, best_target)
+}
+
+fn spawn_reef_fish_school(
+    mobs: &mut MobWorld,
+    world: &WorldSession,
+    cam_pos: Vec3,
+    cam_yaw: f32,
+    _cam_pitch: f32,
+    reef_center: Vec3,
+) {
+    let fwd = Vec3::new(cam_yaw.cos(), 0.0, cam_yaw.sin()).normalize_or_zero();
+    let right = Vec3::new(-fwd.z, 0.0, fwd.x);
+
+    // 7 vibrant enlarged ReefFish swimming unmistakably right in the clear foreground water column (`2.8..6.4m`)!
+    let school = [
+        (3.1_f32, -1.0_f32, -0.95_f32, 1.15_f32),
+        (3.6, 0.85, -1.25, -1.20),
+        (4.2, -0.15, -1.05, 1.35),
+        (4.8, -1.65, -1.45, 0.95),
+        (5.1, 1.45, -1.15, -1.05),
+        (5.7, 0.35, -1.60, 1.25),
+        (6.3, -0.85, -1.35, -1.30),
+    ];
+
+    for (fwd_dist, side_off, water_dy, rel_yaw) in school {
+        let ideal = Vec3::new(
+            cam_pos.x + fwd.x * fwd_dist + right.x * side_off,
+            (SEA_LEVEL as f32 + water_dy).min(SEA_LEVEL as f32 - 0.75),
+            cam_pos.z + fwd.z * fwd_dist + right.z * side_off,
+        );
+        let pos = find_nearby_water_spot(world, ideal).unwrap_or_else(|| {
+            Vec3::new(
+                reef_center.x + side_off * 0.5,
+                (SEA_LEVEL as f32 - 1.2).max(reef_center.y),
+                reef_center.z,
+            )
+        });
+        mobs.spawn_mob_in_dimension(
+            MobKind::ReefFish,
+            pos,
+            cam_yaw + rel_yaw,
+            DimensionId::Overworld,
+        );
+    }
+}
+
+/// Shot 17: Camera submerged `~2.5m` beneath a sunlit turquoise lagoon looking diagonally upward
+/// (`pitch ≈ +0.34..+0.40`) showcasing underwater Beer-Lambert teal fog, seabed caustics, `ReefFish`,
+/// and the bright circular **Snell's Window** sky portal overhead!
+fn frame_underwater_reef_snell(
+    world: &WorldSession,
+    center_x: i64,
+    center_z: i64,
+    sun_dir: Vec3,
+) -> (Vec3, f32, f32, f32, Vec3) {
+    let sun_xz = Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize_or_zero();
+    let mut best_cam = Vec3::new(center_x as f32 + 0.5, SEA_LEVEL as f32 - 2.4, center_z as f32 + 0.5);
+    let mut best_yaw = sun_xz.z.atan2(sun_xz.x);
+    let mut best_depth = 2.5_f32;
+    let mut best_score = f32::NEG_INFINITY;
 
     for dz in (-120..=120).step_by(6) {
         for dx in (-120..=120).step_by(6) {
             let wx = center_x + dx;
             let wz = center_z + dz;
-            if world.get_voxel_world(wx, SEA_LEVEL, wz) != VoxelId::WATER {
+            let Some((depth, has_sand_or_coral)) = probe_clear_lagoon_column(world, wx, wz) else {
+                continue;
+            };
+            // Need enough water depth (`4..=8m`) to submerge ~2.5m cleanly above bright sandy seabed
+            if !(4..=8).contains(&depth) {
                 continue;
             }
-            let mut depth = 0i64;
-            let mut has_sand_or_coral = false;
-            for d in 1..=10 {
-                let v = world.get_voxel_world(wx, SEA_LEVEL - d, wz);
-                if v == VoxelId::WATER {
-                    depth = d;
-                } else {
-                    if matches!(
-                        v,
-                        VoxelId::WHITE_SAND
-                            | VoxelId::SAND
-                            | VoxelId::CORAL_BLUE
-                            | VoxelId::CORAL_PINK
-                            | VoxelId::CORAL_GOLD
-                    ) {
-                        has_sand_or_coral = true;
-                    }
-                    break;
-                }
-            }
-            if !(2..=6).contains(&depth) {
+            // Verify clear open sky directly overhead so Snell's Window glows cleanly!
+            if (1..=14).any(|h| world.get_voxel_world(wx, SEA_LEVEL + h, wz).is_opaque()) {
                 continue;
             }
-            let mut clean_water = 0.0_f32;
-            let mut swamp_penalty = 0.0_f32;
-            for oz in (-32..=32).step_by(8) {
-                for ox in (-32..=32).step_by(8) {
+            let eye_depth = ((depth as f32 * 0.54).clamp(2.2, 2.9)).min(depth as f32 - 1.3);
+            let cam_y = SEA_LEVEL as f32 + 0.9 - eye_depth;
+            let cand = Vec3::new(wx as f32 + 0.5, cam_y, wz as f32 + 0.5);
+            if world.get_voxel_world(wx, cam_y.floor() as i64, wz) != VoxelId::WATER {
+                continue;
+            }
+
+            // Verify surrounding 3×3 water clearance & zero swamp nearby
+            let mut open_pool = 0.0_f32;
+            let mut swamp_pen = 0.0_f32;
+            for oz in (-16..=16).step_by(4) {
+                for ox in (-16..=16).step_by(4) {
                     let v = world.get_voxel_world(wx + ox, SEA_LEVEL, wz + oz);
                     if v == VoxelId::WATER {
-                        clean_water += 1.2;
+                        open_pool += 1.2;
                     } else if v == VoxelId::SWAMP_WATER {
-                        swamp_penalty += 25.0;
-                    }
-                    if world.generator.sample_biome(wx + ox, wz + oz) == BiomeId::SunkenCypressSwamp
-                    {
-                        swamp_penalty += 30.0;
+                        swamp_pen += 40.0;
                     }
                 }
             }
-            let sc = clean_water
-                + if has_sand_or_coral { 24.0 } else { 0.0 }
-                - (depth as f32 - 3.8).abs() * 3.0
-                - swamp_penalty;
-            if sc > best_target_score {
-                best_target_score = sc;
-                best_target = Vec3::new(
-                    wx as f32 + 0.5,
-                    (SEA_LEVEL - (depth / 2).max(1)) as f32,
-                    wz as f32 + 0.5,
-                );
+            if swamp_pen > 0.0 || open_pool < 42.0 {
+                continue;
+            }
+
+            for dir_idx in 0..8 {
+                let yaw = (dir_idx as f32) * (std::f32::consts::TAU / 8.0);
+                let fwd_xz = Vec3::new(yaw.cos(), 0.0, yaw.sin());
+                let right_xz = Vec3::new(-fwd_xz.z, 0.0, fwd_xz.x);
+
+                // Ensure forward swim corridor (`2..10m`) stays strictly open water (no sand cliff in face!)
+                let mut corridor_clear = true;
+                let mut seabed_vis = 0.0_f32;
+                let mut sky_overhead_clear = 0.0_f32;
+                for &d in &[2.5_f32, 4.5, 7.0, 10.0] {
+                    for &s in &[-2.0_f32, 0.0, 2.0] {
+                        let sx = (cand.x + fwd_xz.x * d + right_xz.x * s).round() as i64;
+                        let sz = (cand.z + fwd_xz.z * d + right_xz.z * s).round() as i64;
+                        let v_eye = world.get_voxel_world(sx, cam_y.floor() as i64, sz);
+                        if d <= 7.0 && s.abs() <= 1.0 && v_eye != VoxelId::WATER {
+                            corridor_clear = false;
+                            break;
+                        }
+                        if let Some((d_col, sand)) = probe_clear_lagoon_column(world, sx, sz)
+                            && d_col >= 3
+                        {
+                            seabed_vis += if sand { 3.5 } else { 1.5 };
+                        }
+                        if !world.get_voxel_world(sx, SEA_LEVEL + 4, sz).is_opaque() {
+                            sky_overhead_clear += 1.0;
+                        }
+                    }
+                    if !corridor_clear {
+                        break;
+                    }
+                }
+                if !corridor_clear {
+                    continue;
+                }
+
+                let sun_bonus = (fwd_xz.dot(sun_xz) * 0.5 + 0.5) * 16.0;
+                let sc = open_pool
+                    + seabed_vis
+                    + sky_overhead_clear
+                    + sun_bonus
+                    + if has_sand_or_coral { 22.0 } else { 0.0 }
+                    - (depth as f32 - 5.2).abs() * 3.0;
+                if sc > best_score {
+                    best_score = sc;
+                    best_cam = cand;
+                    best_yaw = yaw;
+                    best_depth = eye_depth;
+                }
             }
         }
     }
 
-    let sun_xz = Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize_or_zero();
-    let mut best_cam = Vec3::new(best_target.x - 11.0, SEA_LEVEL as f32 + 6.5, best_target.z + 11.0);
-    let mut best_cam_score = f32::NEG_INFINITY;
-    for i in 0..16 {
-        let ang = (i as f32) * (std::f32::consts::TAU / 16.0);
-        let cand = nudge_into_clear_air(
-            world,
-            Vec3::new(
-                best_target.x + ang.cos() * 12.5,
-                SEA_LEVEL as f32 + 6.6,
-                best_target.z + ang.sin() * 12.5,
-            ),
-        );
-        let dir = (best_target - cand).normalize_or_zero();
-        if count_frustum_edge_hits(world, cand, dir, 8) > 0 {
-            continue;
-        }
-        let fwd_xz = Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
-        let mut bg_clean = 0.0_f32;
-        for &d in &[16.0_f32, 32.0, 56.0, 84.0] {
-            let sx = (cand.x + fwd_xz.x * d).round() as i64;
-            let sz = (cand.z + fwd_xz.z * d).round() as i64;
-            let v = world.get_voxel_world(sx, SEA_LEVEL, sz);
-            if v == VoxelId::SWAMP_WATER
-                || world.generator.sample_biome(sx, sz) == BiomeId::SunkenCypressSwamp
-            {
-                bg_clean -= 40.0;
-            } else if v == VoxelId::WATER {
-                bg_clean += 4.5;
-            }
-        }
-        let sc = bg_clean + (1.0 - (fwd_xz.dot(sun_xz) - 0.3).abs()).max(0.0) * 15.0;
-        if sc > best_cam_score {
-            best_cam_score = sc;
-            best_cam = cand;
-        }
-    }
-
-    let (yaw, pitch) = look_angles(best_cam, best_target);
-    (best_cam, yaw, pitch.clamp(-0.62, -0.32), best_target)
+    let pitch = 0.36_f32; // Looking diagonally upward (~20.6°) -> Snell's Window fills top-center while seabed & fish fill lower frame!
+    let anchor = Vec3::new(best_cam.x, SEA_LEVEL as f32, best_cam.z);
+    (best_cam, best_yaw, pitch, best_depth, anchor)
 }
 
-fn spawn_reef_fish_school(mobs: &mut MobWorld, world: &WorldSession, reef_center: Vec3) {
+fn spawn_underwater_snell_fish(
+    mobs: &mut MobWorld,
+    world: &WorldSession,
+    cam_pos: Vec3,
+    cam_yaw: f32,
+) {
+    let fwd = Vec3::new(cam_yaw.cos(), 0.0, cam_yaw.sin()).normalize_or_zero();
+    let right = Vec3::new(-fwd.z, 0.0, fwd.x);
+    // 7 vibrant ReefFish swimming across the mid-water column (`3.2..7.2m` ahead), framed against Snell's Window & sandy seabed!
     let offsets = [
-        (-2.2_f32, -1.2_f32, -1.4_f32, 0.3_f32),
-        (-0.8, -1.6, 0.5, 0.5),
-        (0.9, -1.3, -0.6, 0.2),
-        (2.1, -1.8, 1.1, 0.4),
-        (0.2, -2.1, 2.2, 0.6),
-        (-1.6, -1.5, 1.9, 0.1),
+        (3.4_f32, -1.2_f32, 0.35_f32, 1.25_f32),
+        (4.1, 1.05, 0.55, -1.15),
+        (4.7, -0.25, 0.85, 1.40),
+        (5.4, -1.85, 0.10, 1.05),
+        (5.8, 1.65, 0.95, -1.30),
+        (6.4, 0.45, 0.20, 1.20),
+        (7.1, -0.95, 1.15, -1.10),
     ];
-    for (dx, dy, dz, yaw) in offsets {
-        let p = Vec3::new(
-            reef_center.x + dx,
-            (SEA_LEVEL as f32 + dy).min(SEA_LEVEL as f32 - 0.8),
-            reef_center.z + dz,
+    for (d, s, dy, rel_yaw) in offsets {
+        let ideal = Vec3::new(
+            cam_pos.x + fwd.x * d + right.x * s,
+            (cam_pos.y + dy).clamp(SEA_LEVEL as f32 - 4.0, SEA_LEVEL as f32 - 0.65),
+            cam_pos.z + fwd.z * d + right.z * s,
         );
-        if world
-            .get_voxel_world(p.x.floor() as i64, p.y.floor() as i64, p.z.floor() as i64)
-            .is_water()
-        {
-            mobs.spawn_mob_in_dimension(MobKind::ReefFish, p, yaw, DimensionId::Overworld);
+        if let Some(pos) = find_nearby_water_spot(world, ideal) {
+            mobs.spawn_mob_in_dimension(
+                MobKind::ReefFish,
+                pos,
+                cam_yaw + rel_yaw,
+                DimensionId::Overworld,
+            );
         }
     }
+}
+
+fn probe_clear_lagoon_column(world: &WorldSession, wx: i64, wz: i64) -> Option<(i64, bool)> {
+    if world.get_voxel_world(wx, SEA_LEVEL, wz) != VoxelId::WATER {
+        return None;
+    }
+    if world.get_voxel_world(wx, SEA_LEVEL + 1, wz).is_opaque() {
+        return None;
+    }
+    let mut depth = 0i64;
+    let mut has_sand_or_coral = false;
+    for d in 1..=10 {
+        let v = world.get_voxel_world(wx, SEA_LEVEL - d, wz);
+        if v == VoxelId::WATER {
+            depth = d;
+        } else {
+            if matches!(
+                v,
+                VoxelId::WHITE_SAND
+                    | VoxelId::SAND
+                    | VoxelId::CORAL_BLUE
+                    | VoxelId::CORAL_PINK
+                    | VoxelId::CORAL_GOLD
+            ) {
+                has_sand_or_coral = true;
+            }
+            break;
+        }
+    }
+    Some((depth, has_sand_or_coral))
+}
+
+fn find_nearby_water_spot(world: &WorldSession, ideal: Vec3) -> Option<Vec3> {
+    let bx = ideal.x.floor() as i64;
+    let by = ideal.y.floor() as i64;
+    let bz = ideal.z.floor() as i64;
+    if world.get_voxel_world(bx, by, bz) == VoxelId::WATER {
+        return Some(ideal);
+    }
+    for r in 1i64..=3 {
+        for dy in [0i64, -1, 1] {
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    let x = bx + dx;
+                    let y = (by + dy).min(SEA_LEVEL - 1);
+                    let z = bz + dz;
+                    if world.get_voxel_world(x, y, z) == VoxelId::WATER {
+                        return Some(Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn segment_is_clear_of_opaque(world: &WorldSession, from: Vec3, to: Vec3, end_frac: f32) -> bool {
+    let delta = to - from;
+    let len = delta.length();
+    if len < 0.5 {
+        return true;
+    }
+    let steps = (len * 2.0).ceil().clamp(6.0, 96.0) as i32;
+    let max_step = ((steps as f32) * end_frac).floor() as i32;
+    for s in 2..=max_step {
+        let t = s as f32 / steps as f32;
+        let p = from + delta * t;
+        if world
+            .get_voxel_world(p.x.floor() as i64, p.y.floor() as i64, p.z.floor() as i64)
+            .is_opaque()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn angle_diff_rad(a: f32, b: f32) -> f32 {
+    let mut d = (a - b) % std::f32::consts::TAU;
+    if d > std::f32::consts::PI {
+        d -= std::f32::consts::TAU;
+    } else if d < -std::f32::consts::PI {
+        d += std::f32::consts::TAU;
+    }
+    d
 }
 
 /// Shot 09: Aetherium panoramic vista framing floating sky islands, waterfalls, cloud sea & Sun-Temple!
@@ -1913,182 +2577,171 @@ fn frame_terraced_red_badlands(
     (best_cam, yaw, pitch.clamp(-0.56, -0.24))
 }
 
-fn is_open_walkable_clearing(world: &WorldSession, wx: i64, gy: i64, wz: i64) -> bool {
-    if gy <= SEA_LEVEL + 1 || gy >= WORLD_MAX_Y - 12 {
-        return false;
-    }
-    let ground = world.get_voxel_world(wx, gy, wz);
-    if !matches!(
-        ground,
-        VoxelId::GRASS
-            | VoxelId::GRASS_AUTUMN
-            | VoxelId::GRASS_SAVANNA
-            | VoxelId::GRASS_LAVENDER
-            | VoxelId::DIRT
-            | VoxelId::MOSS_STONE
-    ) {
-        return false;
-    }
-    for dy in 1..=4 {
-        for dz in -2..=2 {
-            for dx in -2..=2 {
-                let v = world.get_voxel_world(wx + dx, gy + dy, wz + dz);
-                if v.is_opaque() || v.is_water() {
-                    return false;
-                }
-            }
-        }
-    }
-    true
-}
-
-/// Shot 12: Vista en primera persona a nivel de ojos con bloque cercano apuntable para mostrar grietas + debris + viewmodel!
+/// Shot 12: Vista en primera persona apuntando DIRECTAMENTE a una cara sólida iluminada por el sol
+/// (`3.2..4.8m` frente a la mira) para mostrar simultáneamente grietas de minado, burst de escombros
+/// 3D, contorno del bloque y viewmodel 3D (`0.118`) iluminado por el mundo!
 fn frame_birch_gameplay_shot(world: &WorldSession, sun_dir: Vec3) -> (Vec3, f32, f32) {
-    let cx = SPAWN_CITADEL_POS[0];
-    let cz = SPAWN_CITADEL_POS[1];
-    let (ground, top_y) = find_citadel_spire_bounds(world);
-    let citadel_aim = Vec3::new(
-        cx as f32 + 0.5,
-        ground as f32 * 0.55 + top_y as f32 * 0.45,
-        cz as f32 + 0.5,
-    );
-
-    let sun_xz = Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize_or_zero();
-    let search_cx = cx - 44;
-    let search_cz = cz + 36;
+    let cx = SPAWN_OUTPOST_POS[0];
+    let cz = SPAWN_OUTPOST_POS[1];
+    let ground = world.generator.surface_height(cx, cz).max(SEA_LEVEL + 2);
 
     let mut best_cam = nudge_into_clear_air(
         world,
-        Vec3::new(
-            search_cx as f32 + 0.5,
-            (ground + 6) as f32,
-            search_cz as f32 + 0.5,
-        ),
+        Vec3::new((cx + 8) as f32 + 0.5, (ground + 2) as f32 + 0.65, (cz + 8) as f32 + 0.5),
     );
-    let mut best_target = citadel_aim;
+    let mut best_dir = Vec3::new(-1.0, -0.04, -1.0).normalize();
     let mut best_score = f32::NEG_INFINITY;
 
-    for dz in (-96..=96).step_by(4) {
-        for dx in (-96..=96).step_by(4) {
-            let wx = search_cx + dx;
-            let wz = search_cz + dz;
-            let biome = world.generator.sample_biome(wx, wz);
-            if !matches!(
-                biome,
-                BiomeId::BirchWhisperForest
-                    | BiomeId::GoldenAutumnWoodland
-                    | BiomeId::LavenderHighlandMeadows
-                    | BiomeId::CherryBlossomSanctuary
-            ) {
-                continue;
-            }
+    // 1. Scan sunlit solid wood/stone blocks across the Explorer's Outpost & surrounding birch meadow
+    //    so the crosshair hits a crisp sunlit face at `3.2..4.8m` with open forest/sky visible around it!
+    for dz in (-42..=42).step_by(2) {
+        for dx in (-42..=42).step_by(2) {
+            let wx = cx + dx;
+            let wz = cz + dz;
             let Some(gy) = find_surface_solid_y(world, wx, wz) else {
                 continue;
             };
-            if !is_open_walkable_clearing(world, wx, gy, wz) {
+            if gy <= SEA_LEVEL + 1 || gy >= WORLD_MAX_Y - 12 {
                 continue;
             }
+            let eye = Vec3::new(wx as f32 + 0.5, gy as f32 + 2.60, wz as f32 + 0.5);
 
-            let eye = Vec3::new(wx as f32 + 0.5, gy as f32 + 2.65, wz as f32 + 0.5);
-
-            let mut look_dirs: Vec<Vec3> = Vec::with_capacity(9);
-            let to_citadel = (citadel_aim - eye).normalize_or_zero();
-            if to_citadel.length_squared() > 0.5 {
-                look_dirs.push(Vec3::new(to_citadel.x, 0.04, to_citadel.z).normalize());
-            }
-            for k in 0..8 {
-                let ang = (k as f32) * (std::f32::consts::TAU / 8.0);
-                look_dirs.push(Vec3::new(ang.cos(), -0.02, ang.sin()).normalize());
-            }
-
-            for dir in look_dirs {
-                if count_frustum_edge_hits(world, eye, dir, 6) > 0 {
-                    continue;
-                }
-
-                let right_xz = Vec3::new(-dir.z, 0.0, dir.x).normalize_or_zero();
-                let fwd_xz = Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
-                let mut birch_hits = 0.0_f32;
-                let mut gold_hits = 0.0_f32;
-                let mut flora_hits = 0.0_f32;
-                let mut sky_open = 0.0_f32;
-
-                for &d in &[8.0_f32, 16.0, 26.0, 38.0] {
-                    for &s in &[-10.0_f32, -4.0, 0.0, 4.0, 10.0] {
-                        let sx = (eye.x + fwd_xz.x * d + right_xz.x * s).floor() as i64;
-                        let sz = (eye.z + fwd_xz.z * d + right_xz.z * s).floor() as i64;
-                        for dy in [1i64, 2, 4, 8, 12] {
-                            let v = world.get_voxel_world(sx, gy + dy, sz);
-                            match v {
-                                VoxelId::BIRCH_LOG => birch_hits += 3.5,
-                                VoxelId::LEAVES_BIRCH => birch_hits += 1.6,
-                                VoxelId::LEAVES_GOLD | VoxelId::LEAVES_CRIMSON => gold_hits += 2.2,
-                                VoxelId::TALL_GRASS
-                                | VoxelId::WILDFLOWER_GOLD
-                                | VoxelId::WILDFLOWER_BLUE
-                                | VoxelId::FERN => flora_hits += 2.4,
-                                _ => {}
-                            }
-                        }
-                        if !world.get_voxel_world(sx, gy + 16, sz).is_opaque() {
-                            sky_open += 0.4;
+            // Ensure player standing capsule has open air
+            let mut stand_blocked = false;
+            'stand: for dy in 1..=3 {
+                for sz in -1..=1 {
+                    for sx in -1..=1 {
+                        let v = world.get_voxel_world(wx + sx, gy + dy, wz + sz);
+                        if v.is_opaque() || v.is_water() {
+                            stand_blocked = true;
+                            break 'stand;
                         }
                     }
                 }
+            }
+            if stand_blocked {
+                continue;
+            }
 
-                let hit_bonus = if let Some(hit) = raycast_voxels(eye, dir, 8.5, world) {
+            for k in 0..16 {
+                let ang = (k as f32) * (std::f32::consts::TAU / 16.0);
+                for &pitch_y in &[-0.08_f32, -0.02, 0.05] {
+                    let dir = Vec3::new(ang.cos(), pitch_y, ang.sin()).normalize();
+                    let Some(hit) = raycast_voxels(eye, dir, 5.0, world) else {
+                        continue;
+                    };
+                    if !(3.2..=4.8).contains(&hit.distance) {
+                        continue;
+                    }
+                    let good_mat = matches!(
+                        hit.voxel_id,
+                        VoxelId::BIRCH_LOG
+                            | VoxelId::OAK_LOG
+                            | VoxelId::OAK_PLANKS
+                            | VoxelId::BIRCH_PLANKS
+                            | VoxelId::STONE_BRICKS
+                            | VoxelId::COBBLESTONE
+                            | VoxelId::STONE
+                            | VoxelId::MOSS_STONE
+                            | VoxelId::LIMESTONE
+                            | VoxelId::RUIN_BRICK
+                            | VoxelId::ANCIENT_PILLAR
+                            | VoxelId::WOOD_CRATE
+                    );
+                    if !good_mat {
+                        continue;
+                    }
                     let face_n = Vec3::new(
                         hit.face_normal[0] as f32,
                         hit.face_normal[1] as f32,
                         hit.face_normal[2] as f32,
                     );
+                    // Require a brightly sunlit block face (prefer vertical side face for crisp cracks!)
                     let sun_lit = face_n.dot(sun_dir);
-                    let good_mat = matches!(
-                        hit.voxel_id,
-                        VoxelId::BIRCH_LOG
-                            | VoxelId::STONE
-                            | VoxelId::MOSS_STONE
-                            | VoxelId::LIMESTONE
-                            | VoxelId::GRASS
-                            | VoxelId::OAK_PLANKS
-                            | VoxelId::STONE_BRICKS
-                            | VoxelId::RUIN_BRICK
-                    );
-                    if (3.2..=7.2).contains(&hit.distance) && sun_lit > 0.25 && good_mat {
-                        48.0 + sun_lit * 16.0
-                    } else if (3.0..=8.0).contains(&hit.distance) && sun_lit > 0.15 && !hit.voxel_id.is_foliage() {
-                        22.0
-                    } else {
-                        -8.0
+                    if sun_lit < 0.22 {
+                        continue;
                     }
-                } else {
-                    0.0
-                };
-                let sun_align = fwd_xz.dot(sun_xz);
-                let cross_light = (1.0 - (sun_align - 0.15).abs()).max(0.0) * 14.0;
-                let citadel_align =
-                    fwd_xz.dot(Vec3::new(to_citadel.x, 0.0, to_citadel.z).normalize_or_zero());
-                let citadel_bonus = if citadel_align > 0.78 { 18.0 } else { 0.0 };
+                    // Verify no obstacle right in front of the camera (`0.5..2.5m`)
+                    let right = dir.cross(Vec3::Y).normalize_or_zero();
+                    let mut near_blocked = false;
+                    for &t in &[1.0_f32, 2.0] {
+                        for &rx in &[-0.55_f32, 0.0, 0.55] {
+                            let p = eye + dir * t + right * (rx * t);
+                            if world
+                                .get_voxel_world(
+                                    p.x.floor() as i64,
+                                    p.y.floor() as i64,
+                                    p.z.floor() as i64,
+                                )
+                                .is_opaque()
+                            {
+                                near_blocked = true;
+                                break;
+                            }
+                        }
+                        if near_blocked {
+                            break;
+                        }
+                    }
+                    if near_blocked {
+                        continue;
+                    }
 
-                let score = birch_hits.min(48.0)
-                    + gold_hits.min(30.0)
-                    + flora_hits.min(28.0)
-                    + sky_open.min(18.0)
-                    + cross_light
-                    + citadel_bonus
-                    + hit_bonus;
-
-                if score > best_score {
-                    best_score = score;
-                    best_cam = eye;
-                    best_target = eye + dir * 32.0;
+                    // Reward open sunlit sky/forest beside & above the targeted block (avoid cramped walls!)
+                    let mut side_open = 0.0_f32;
+                    for &side in &[-2.8_f32, 2.8] {
+                        for &d_check in &[4.5_f32, 9.0, 15.0] {
+                            let p = eye + dir * d_check + right * side + Vec3::new(0.0, 1.0, 0.0);
+                            if !world
+                                .get_voxel_world(
+                                    p.x.floor() as i64,
+                                    p.y.floor() as i64,
+                                    p.z.floor() as i64,
+                                )
+                                .is_opaque()
+                            {
+                                side_open += 3.2;
+                            }
+                        }
+                    }
+                    let sky_above = if !world
+                        .get_voxel_world(
+                            hit.voxel_pos.x,
+                            hit.voxel_pos.y + 8,
+                            hit.voxel_pos.z,
+                        )
+                        .is_opaque()
+                    {
+                        12.0
+                    } else {
+                        0.0
+                    };
+                    let vertical_face_bonus = if hit.face_normal[1] == 0 { 16.0 } else { 4.0 };
+                    let dist_bonus = (12.0 - (hit.distance - 3.9).abs() * 8.0).max(0.0);
+                    let mat_bonus = match hit.voxel_id {
+                        VoxelId::BIRCH_LOG | VoxelId::STONE_BRICKS | VoxelId::OAK_PLANKS => 18.0,
+                        VoxelId::COBBLESTONE | VoxelId::OAK_LOG | VoxelId::BIRCH_PLANKS => 14.0,
+                        _ => 8.0,
+                    };
+                    let score = sun_lit * 42.0
+                        + side_open
+                        + sky_above
+                        + vertical_face_bonus
+                        + dist_bonus
+                        + mat_bonus;
+                    if score > best_score {
+                        best_score = score;
+                        best_cam = eye;
+                        best_dir = dir;
+                    }
                 }
             }
         }
     }
 
-    let (yaw, pitch) = look_angles(best_cam, best_target);
-    (best_cam, yaw, pitch.clamp(-0.18, 0.20))
+    let yaw = best_dir.z.atan2(best_dir.x);
+    let pitch = best_dir.y.asin().clamp(-0.20, 0.20);
+    (best_cam, yaw, pitch)
 }
 
 fn count_frustum_edge_hits(world: &WorldSession, origin: Vec3, dir: Vec3, max_dist: i32) -> i32 {
@@ -2281,8 +2934,8 @@ mod tests {
     use vox_worldgen::{WORLD_MAX_CHUNK_Y, WorldGenerator};
 
     #[test]
-    fn qa_capture_suite_contains_all_15_v4_shots() {
-        assert_eq!(QA_SHOTS.len(), 15);
+    fn qa_capture_suite_contains_all_18_v41_shots() {
+        assert_eq!(QA_SHOTS.len(), 18);
         let names: Vec<&str> = QA_SHOTS.iter().map(|s| s.filename).collect();
         assert_eq!(
             names,
@@ -2302,6 +2955,9 @@ mod tests {
                 "13_esc_dimensions_biomes.png",
                 "14_esc_settings_v4.png",
                 "15_f3_diagnostics_profiler.png",
+                "16_night_moonlight_emissives.png",
+                "17_underwater_reef_snell.png",
+                "18_creative_inventory_105.png",
             ]
         );
         assert_eq!(QA_SHOTS[8].dimension, DimensionId::Aetherium);
@@ -2311,6 +2967,9 @@ mod tests {
         assert_eq!(QA_SHOTS[12].overlay, ShotOverlay::EscDimensionsBiomes);
         assert_eq!(QA_SHOTS[13].overlay, ShotOverlay::EscSettingsV4);
         assert_eq!(QA_SHOTS[14].overlay, ShotOverlay::F3DiagnosticsProfiler);
+        assert_eq!(QA_SHOTS[15].target, ShotTarget::NightMoonlightEmissives);
+        assert_eq!(QA_SHOTS[16].target, ShotTarget::UnderwaterReefSnell);
+        assert_eq!(QA_SHOTS[17].overlay, ShotOverlay::CreativeInventory105);
     }
 
     #[test]
@@ -2356,7 +3015,7 @@ mod tests {
         let (cam01, yaw01, pitch01) = frame_citadel_spire_valley(&world, sun_01);
         assert_eq!((cam01, yaw01, pitch01), frame_citadel_spire_valley(&world, sun_01));
 
-        // Shot 02 Outpost + Mobs deterministic, eye-level unobstructed meadow, and sheep/stags strictly in foreground view
+        // Shot 02 Outpost + Mobs deterministic, pitched roof unclipped, and sheep/stags cleanly in foreground view
         let (cam02, yaw02, pitch02, flock) = frame_explorers_outpost_with_mobs(&world);
         assert!(cam02.is_finite() && flock.is_finite() && yaw02.is_finite() && pitch02.is_finite());
         let outpost_g = world
@@ -2364,8 +3023,8 @@ mod tests {
             .surface_height(SPAWN_OUTPOST_POS[0], SPAWN_OUTPOST_POS[1])
             .max(SEA_LEVEL + 2) as f32;
         assert!(
-            cam02.y >= outpost_g + 2.0 && cam02.y <= outpost_g + 6.5,
-            "Shot 02 camera must sit at cozy meadow eye-level (cam={cam02:?}, ground={outpost_g})"
+            cam02.y >= outpost_g + 2.0 && cam02.y <= outpost_g + 7.5,
+            "Shot 02 camera must sit at cozy meadow vantage (cam={cam02:?}, ground={outpost_g})"
         );
         let dir02 = Vec3::new(
             yaw02.cos() * pitch02.cos(),
@@ -2373,13 +3032,13 @@ mod tests {
             yaw02.sin() * pitch02.cos(),
         )
         .normalize();
-        for step in 1..=14 {
+        for step in 1..=16 {
             let p = cam02 + dir02 * (step as f32 * 0.5);
             assert!(
                 !world
                     .get_voxel_world(p.x.floor() as i64, p.y.floor() as i64, p.z.floor() as i64)
                     .is_opaque(),
-                "Shot 02 center ray must be unobstructed out to 7m (hit at {p:?})"
+                "Shot 02 center ray must be unobstructed out to 8m (hit at {p:?})"
             );
         }
         let mut outpost_mobs = MobWorld::with_seed(2026);
@@ -2391,10 +3050,11 @@ mod tests {
             .into_iter()
             .chain(outpost_mobs.positions_of_kind(MobKind::ForestStag))
         {
-            let rel = p - cam02;
+            let body_center = p + Vec3::new(0.0, 0.8, 0.0);
+            let rel = body_center - cam02;
             let dist = rel.length();
             assert!(
-                (4.0..=11.5).contains(&dist) && rel.normalize_or_zero().dot(dir02) > 0.72,
+                (4.0..=14.0).contains(&dist) && rel.normalize_or_zero().dot(dir02) > 0.68,
                 "Showcase mob must sit cleanly in foreground view frustum (pos={p:?}, cam={cam02:?}, dist={dist:.1}, dot={:.2})",
                 rel.normalize_or_zero().dot(dir02)
             );
@@ -2414,6 +3074,34 @@ mod tests {
         )
         .normalize();
         assert_eq!(count_frustum_edge_hits(&world, cam04, dir04, 10), 0);
+
+        // Shot 12 Gameplay HUD + Break Crack: crosshair MUST hit a sunlit solid block at 3.0..5.0m!
+        let sun_12 = sun_direction_from_time_of_day(QA_SHOTS[11].time_of_day);
+        let (cam12, yaw12, pitch12) = frame_birch_gameplay_shot(&world, sun_12);
+        let dir12 = Vec3::new(
+            yaw12.cos() * pitch12.cos(),
+            pitch12.sin(),
+            yaw12.sin() * pitch12.cos(),
+        )
+        .normalize();
+        let hit12 = raycast_voxels(cam12, dir12, 5.2, &world)
+            .expect("Shot 12 crosshair must directly hit a solid block within 5.2m");
+        assert!(
+            (3.0..=5.0).contains(&hit12.distance) && !hit12.voxel_id.is_foliage(),
+            "Shot 12 hit must be a solid block at 3.0..5.0m (got {:?} at {:.2}m)",
+            hit12.voxel_id,
+            hit12.distance
+        );
+
+        // Shot 16 Night Moonlight Emissives deterministic & finite
+        let (cam16, yaw16, pitch16, focus16, portal16) = frame_night_moonlight_emissives(&world);
+        assert!(
+            cam16.is_finite()
+                && yaw16.is_finite()
+                && pitch16.is_finite()
+                && focus16.is_finite()
+                && portal16.is_finite()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

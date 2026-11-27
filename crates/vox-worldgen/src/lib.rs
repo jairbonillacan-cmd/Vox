@@ -2882,4 +2882,103 @@ mod tests {
             "Wave 3 audit verified: aetherium_sky_cy3={ae_sky_ms:.3} ms | umbra_cy_m2={um_deep_ms:.2} ms | outpost_leaves={outpost_encroaching_leaves} | alpine_snow={alpine_snow} (granite={alpine_granite})"
         );
     }
+
+    #[test]
+    fn umbra_portal_shrine_central_walkway_unblocked_and_outpost_front_patio_visible() {
+        for &seed in &[2026u64, 42u64] {
+            let generator = BaselineGenerator::new(seed);
+            let sample_world = |wx: i64, wy: i64, wz: i64| -> VoxelId {
+                let chx = wx.div_euclid(CHUNK_SIZE as i64) as i32;
+                let chy = wy.div_euclid(CHUNK_SIZE as i64) as i32;
+                let chz = wz.div_euclid(CHUNK_SIZE as i64) as i32;
+                let chunk = generator.generate_chunk(ChunkPos::new(chx, chy, chz));
+                chunk.get(
+                    (wx - chx as i64 * CHUNK_SIZE as i64) as usize,
+                    (wy - chy as i64 * CHUNK_SIZE as i64) as usize,
+                    (wz - chz as i64 * CHUNK_SIZE as i64) as usize,
+                )
+            };
+
+            // 1. Overworld Umbra Portal Shrine: central `dx = 0` cyan-rune walkway straight into PORTAL_UMBRA_CORE is clear!
+            let ux = structures::SPAWN_UMBRA_PORTAL_POS[0];
+            let uz = structures::SPAWN_UMBRA_PORTAL_POS[1];
+            let u_ground = biomes::evaluate_surface_height(seed, ux, uz).max(SEA_LEVEL + 3);
+
+            // Central portal core exists at `dx = 0, dz = 0`
+            assert_eq!(sample_world(ux, u_ground + 2, uz), VoxelId::PORTAL_UMBRA_CORE);
+            assert_eq!(sample_world(ux, u_ground + 3, uz), VoxelId::PORTAL_UMBRA_CORE);
+
+            // Both north (`dz = -7..=-1`) and south (`dz = 1..=7`) approaches along `dx = 0` have 100% unobstructed headroom
+            for dz in (-7i64..=-1).chain(1i64..=7) {
+                let clear_start_y = if dz.abs() >= 6 { u_ground + 2 } else { u_ground + 1 };
+                for wy in clear_start_y..=(u_ground + 5) {
+                    let v = sample_world(ux, wy, uz + dz);
+                    assert_eq!(
+                        v,
+                        VoxelId::AIR,
+                        "seed {seed}: Umbra Portal Shrine approach blocked at (dx=0, dy={}, dz={dz}) by {v:?}",
+                        wy - u_ground
+                    );
+                }
+            }
+            // Off-axis crystal pillars cleanly flank the entryways at `(±3, ±6)` and `(±6, 0)`
+            for &(qx, qz) in &[(-6, 0), (6, 0), (-3, -6), (3, -6), (-3, 6), (3, 6)] {
+                assert_eq!(
+                    sample_world(ux + qx, u_ground + 2, uz + qz),
+                    VoxelId::UMBRA_CRYSTAL,
+                    "seed {seed}: expected UMBRA_CRYSTAL spike at ({qx}, {qz})"
+                );
+                assert_eq!(
+                    sample_world(ux + qx, u_ground + 3, uz + qz),
+                    VoxelId::UMBRA_CRYSTAL
+                );
+            }
+
+            // 2. Explorer's Outpost: outdoor CAMPFIRE, WOOD_CRATE, BOOKSHELF & seating clearly sit on the sunlit front meadow edge!
+            let ox = structures::SPAWN_OUTPOST_POS[0];
+            let oz = structures::SPAWN_OUTPOST_POS[1];
+            let o_ground = biomes::evaluate_surface_height(seed, ox, oz).max(SEA_LEVEL + 2);
+
+            // Campfire sits on the sunlit front-east meadow patio (`dz = +6`, well in front of the `dz = +4` south facade)
+            let fire_x = ox + 5;
+            let fire_z = oz + 6;
+            assert_eq!(sample_world(fire_x, o_ground + 1, fire_z), VoxelId::CAMPFIRE);
+            assert!(
+                matches!(
+                    sample_world(fire_x, o_ground, fire_z),
+                    VoxelId::COBBLESTONE | VoxelId::STONE_BRICKS
+                ),
+                "Outpost campfire must rest solidly on the front stone patio"
+            );
+
+            // Direct sunlit sky column above campfire & outdoor seating (no roof overhang or buried slope!)
+            for wy in (o_ground + 2)..=(o_ground + 14) {
+                assert_eq!(
+                    sample_world(fire_x, wy, fire_z),
+                    VoxelId::AIR,
+                    "seed {seed}: Outpost campfire sky column obstructed at y={wy}"
+                );
+            }
+
+            // Seating (`OAK_LOG`), outdoor `WOOD_CRATE` & sheltered `BOOKSHELF` are present on the patio
+            assert_eq!(sample_world(ox + 6, o_ground + 1, oz + 4), VoxelId::OAK_LOG);
+            assert_eq!(sample_world(ox + 7, o_ground + 1, oz + 4), VoxelId::OAK_LOG);
+            assert_eq!(sample_world(ox + 3, o_ground + 1, oz + 6), VoxelId::OAK_LOG);
+            assert_eq!(sample_world(ox + 6, o_ground + 1, oz + 2), VoxelId::WOOD_CRATE);
+            assert_eq!(sample_world(ox - 3, o_ground + 1, oz + 5), VoxelId::WOOD_CRATE);
+            assert_eq!(sample_world(ox + 5, o_ground + 1, oz + 3), VoxelId::BOOKSHELF);
+
+            // Front & SE meadow edge immediately facing the campfire (`dx = 4..=8, dz = 7..=9`) MUST NOT be buried in a slope or wall!
+            for dz in 7i64..=9 {
+                for dx in 4i64..=8 {
+                    let v = sample_world(ox + dx, o_ground + 1, oz + dz);
+                    assert!(
+                        v.is_passable(),
+                        "seed {seed}: front meadow sightline to Outpost campfire blocked at (dx={dx}, dz={dz}, y={}) by {v:?}",
+                        o_ground + 1
+                    );
+                }
+            }
+        }
+    }
 }

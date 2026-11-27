@@ -1,7 +1,7 @@
 //! Escaneo, creación y eliminación segura de mundos guardados en `.vox-data/saves/`
 //! sin acoplar `vox-launcher` a `vox-storage`, con validación endurecida para Windows.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -67,7 +67,8 @@ pub struct WorldMeta {
     #[allow(dead_code)]
     pub modified_chunks: usize,
     pub start_biome: Option<BiomeId>,
-    pub start_dimension: DimensionId,
+    #[serde(default, alias = "start_dimension")]
+    pub active_dimension: DimensionId,
 }
 
 impl Default for WorldMeta {
@@ -82,7 +83,7 @@ impl Default for WorldMeta {
             walk_mode: true,
             modified_chunks: 0,
             start_biome: None,
-            start_dimension: DimensionId::Overworld,
+            active_dimension: DimensionId::Overworld,
         }
     }
 }
@@ -254,12 +255,13 @@ pub fn scan_worlds(saves_dir: &Path) -> Vec<SavedWorldEntry> {
 }
 
 /// Crea un nuevo mundo inicializando `.vox-data/saves/<nombre>/world.toml` con validación estricta.
+/// Rechaza sobrescribir un mundo existente para evitar pérdida silenciosa de partidas.
 pub fn create_world(
     saves_dir: &Path,
     display_name: &str,
     seed: u64,
     start_biome: Option<BiomeId>,
-    start_dimension: DimensionId,
+    active_dimension: DimensionId,
 ) -> io::Result<SavedWorldEntry> {
     // Rechazar intentos explícitos de inyección de flags, path traversal, caracteres de control o nombres reservados
     let raw_trimmed = display_name.trim();
@@ -303,6 +305,13 @@ pub fn create_world(
             "Se rechazó escribir dentro de un enlace simbólico o NTFS junction.",
         ));
     }
+    // Nunca sobrescribir silenciosamente un mundo ya existente
+    if std::fs::symlink_metadata(&toml_path).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("Ya existe un mundo llamado '{folder_name}'. Elige otro nombre."),
+        ));
+    }
 
     std::fs::create_dir_all(&chunks_dir)?;
     let canon_world = std::fs::canonicalize(&world_dir)?;
@@ -325,12 +334,17 @@ pub fn create_world(
         },
         seed,
         start_biome,
-        start_dimension,
+        active_dimension,
         ..WorldMeta::default()
     };
 
     let serialized = toml::to_string_pretty(&meta).map_err(io::Error::other)?;
-    std::fs::write(&toml_path, serialized)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&toml_path)?;
+    file.write_all(serialized.as_bytes())?;
+    file.sync_all()?;
 
     let (_, size_bytes, _) = measure_dir(&world_dir);
     Ok(SavedWorldEntry {
@@ -389,22 +403,47 @@ pub fn delete_world(saves_dir: &Path, folder_name: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn count_chunk_files(world_dir: &Path) -> usize {
+fn count_regular_files_with_ext(dir: &Path, allowed_exts: &[&str]) -> usize {
+    if is_symlink_or_reparse_point(dir) {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| {
+            let path = e.path();
+            let ext_ok = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| allowed_exts.iter().any(|a| ext.eq_ignore_ascii_case(a)));
+            ext_ok
+                && std::fs::symlink_metadata(&path)
+                    .map(|m| !meta_is_symlink_or_reparse_point(&m) && m.is_file())
+                    .unwrap_or(false)
+        })
+        .count()
+}
+
+pub fn count_chunk_files(world_dir: &Path) -> usize {
     let mut count = 0usize;
-    for sub in ["chunks", "regions"] {
-        let dir = world_dir.join(sub);
-        if is_symlink_or_reparse_point(&dir) {
-            continue;
-        }
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            count += rd
-                .flatten()
-                .filter(|e| {
-                    std::fs::symlink_metadata(e.path())
-                        .map(|m| !meta_is_symlink_or_reparse_point(&m) && m.is_file())
-                        .unwrap_or(false)
-                })
-                .count();
+    // Formatos legados: chunks/*.voxc y regions/*.voxr
+    count += count_regular_files_with_ext(&world_dir.join("chunks"), &["voxc"]);
+    count += count_regular_files_with_ext(&world_dir.join("regions"), &["voxr"]);
+
+    // Formato v4 multi-dimensión: dimensions/<dim>/regions/*.voxr
+    let dims_dir = world_dir.join("dimensions");
+    if !is_symlink_or_reparse_point(&dims_dir)
+        && let Ok(rd) = std::fs::read_dir(&dims_dir)
+    {
+        for entry in rd.flatten() {
+            let dim_path = entry.path();
+            let is_real_dir = std::fs::symlink_metadata(&dim_path)
+                .map(|m| !meta_is_symlink_or_reparse_point(&m) && m.is_dir())
+                .unwrap_or(false);
+            if is_real_dir {
+                count += count_regular_files_with_ext(&dim_path.join("regions"), &["voxr"]);
+            }
         }
     }
     count

@@ -38,7 +38,134 @@ pub fn draw_hud(
     draw_minimal_biome_pill(ctx, hud, settings, telemetry);
     draw_dimension_arrival_banner(ctx, hud);
     draw_toast_overlay(ctx, hud, hud.dimension_banner.is_some());
+    draw_portal_charge_bar(ctx, hud);
     draw_compact_oak_hotbar(ctx, hud);
+}
+
+/// Barra de progreso sutil y luminosa centrada sobre la hotbar mientras el jugador carga un portal.
+fn draw_portal_charge_bar(ctx: &egui::Context, hud: &HudState) {
+    if !hud.portal_charge.is_finite() || hud.portal_charge <= 0.02 {
+        return;
+    }
+    let progress = hud.portal_charge.clamp(0.0, 1.0);
+    let accent = match hud.active_dimension {
+        DimensionId::Overworld => Color32::from_rgb(174, 140, 242),
+        DimensionId::Aetherium => Color32::from_rgb(122, 224, 218),
+        DimensionId::Umbra => VoxPalette::GOLD_SUN,
+    };
+
+    egui::Area::new(egui::Id::new("vox_hud_portal_charge"))
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -110.0))
+        .order(Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let bg_slot = ui.painter().add(Shape::Noop);
+            let resp = egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
+                .inner_margin(egui::Margin::symmetric(14, 7))
+                .show(ui, |ui| {
+                    ui.set_width(232.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.horizontal(|ui| {
+                            let (pip_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            paint_pixel_sparkle(ui.painter(), pip_rect.center(), 4.2, accent);
+                            ui.label(
+                                egui::RichText::new("Viajando por el portal...")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(VoxPalette::TEXT_PRIMARY),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{:.0}%",
+                                            progress * 100.0
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .strong()
+                                        .color(VoxPalette::GOLD_BRIGHT),
+                                    );
+                                },
+                            );
+                        });
+
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(232.0, 7.0), Sense::hover());
+                        let p = ui.painter();
+                        p.rect_filled(bar_rect, CornerRadius::same(3), VoxPalette::BG_DEEP);
+                        p.rect_stroke(
+                            bar_rect,
+                            CornerRadius::same(3),
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(116, 94, 70, 145),
+                            ),
+                            StrokeKind::Inside,
+                        );
+                        let inner = bar_rect.shrink(1.5);
+                        let fill_w = (inner.width() * progress).max(3.0).min(inner.width());
+                        let fill_rect = Rect::from_min_size(
+                            inner.min,
+                            Vec2::new(fill_w, inner.height()),
+                        );
+                        p.rect_filled(
+                            fill_rect.expand(1.5),
+                            CornerRadius::same(3),
+                            Color32::from_rgba_unmultiplied(
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
+                                68,
+                            ),
+                        );
+                        p.rect_filled(fill_rect, CornerRadius::same(2), accent);
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                fill_rect.min,
+                                Vec2::new(fill_rect.width(), 1.6),
+                            ),
+                            CornerRadius::same(1),
+                            Color32::from_rgba_unmultiplied(255, 250, 236, 185),
+                        );
+                    });
+                });
+
+            let rect = resp.response.rect;
+            let glow_alpha = (46.0 + progress * 48.0).round() as u8;
+            let shapes = vec![
+                Shape::rect_filled(
+                    rect.translate(Vec2::new(0.0, 2.5)).expand(1.5),
+                    CornerRadius::same(7),
+                    Color32::from_black_alpha(105),
+                ),
+                Shape::rect_filled(
+                    rect.expand(1.5),
+                    CornerRadius::same(7),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), glow_alpha),
+                ),
+                Shape::rect_filled(
+                    rect,
+                    CornerRadius::same(6),
+                    Color32::from_rgba_unmultiplied(26, 20, 15, 224),
+                ),
+                Shape::rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    Stroke::new(
+                        1.2_f32,
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 196),
+                    ),
+                    StrokeKind::Inside,
+                ),
+            ];
+            ui.painter().set(bg_slot, Shape::Vec(shapes));
+        });
 }
 
 fn draw_crosshair(ctx: &egui::Context, has_target: bool) {
@@ -529,10 +656,10 @@ fn draw_f3_debug_card(ui: &mut egui::Ui, hud: &HudState, telemetry: &UiTelemetry
     };
 
     egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(16, 13, 10, 236))
+        .fill(Color32::from_rgba_unmultiplied(15, 12, 9, 244))
         .stroke(Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(118, 96, 72, 148),
+            1.1_f32,
+            Color32::from_rgba_unmultiplied(138, 112, 82, 178),
         ))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(10, 8))
@@ -558,7 +685,7 @@ fn draw_f3_debug_card(ui: &mut egui::Ui, hud: &HudState, telemetry: &UiTelemetry
                     ))
                     .monospace()
                     .size(11.0)
-                    .color(VoxPalette::TEXT_SECONDARY),
+                    .color(Color32::from_rgb(234, 226, 212)),
                 );
             });
             let [px, py, pz] = telemetry.player_pos;
@@ -574,7 +701,7 @@ fn draw_f3_debug_card(ui: &mut egui::Ui, hud: &HudState, telemetry: &UiTelemetry
                 ))
                 .monospace()
                 .size(10.5)
-                .color(Color32::from_rgb(224, 214, 198)),
+                .color(Color32::from_rgb(236, 228, 214)),
             );
             ui.label(
                 egui::RichText::new(format!(
@@ -586,7 +713,7 @@ fn draw_f3_debug_card(ui: &mut egui::Ui, hud: &HudState, telemetry: &UiTelemetry
                 ))
                 .monospace()
                 .size(10.5)
-                .color(VoxPalette::TEXT_SECONDARY),
+                .color(Color32::from_rgb(232, 222, 204)),
             );
 
             ui.add_space(3.0);
@@ -656,35 +783,52 @@ pub(crate) fn draw_stage_timing_bars(ui: &mut egui::Ui, t: &FrameStageTimings) {
             format_micros(gpu_total)
         ))
         .monospace()
-        .size(9.5)
-        .color(Color32::from_rgb(224, 214, 198)),
+        .size(10.0)
+        .strong()
+        .color(Color32::from_rgb(242, 234, 218)),
     );
 }
 
 fn paint_mini_timing_bar(ui: &mut egui::Ui, label: &str, us: u32, max_us: f32, color: Color32) {
-    let row_w = 186.0_f32;
-    let row_h = 12.0_f32;
+    let row_w = 194.0_f32;
+    let row_h = 13.0_f32;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
     let p = ui.painter();
 
+    // Punto indicador del color de etapa + etiqueta luminosa de alto contraste sobre cielo brillante
+    p.circle_filled(Pos2::new(rect.min.x + 3.0, rect.center().y), 2.3, color);
+    let label_pos = Pos2::new(rect.min.x + 8.5, rect.center().y);
     p.text(
-        Pos2::new(rect.min.x, rect.center().y),
+        label_pos + Vec2::new(0.0, 0.8),
         Align2::LEFT_CENTER,
         label,
-        FontId::monospace(9.5),
-        VoxPalette::TEXT_SECONDARY,
+        FontId::monospace(10.0),
+        Color32::from_black_alpha(190),
+    );
+    p.text(
+        label_pos,
+        Align2::LEFT_CENTER,
+        label,
+        FontId::monospace(10.0),
+        Color32::from_rgb(246, 239, 226),
     );
 
-    let bar_x0 = rect.min.x + 76.0;
-    let bar_w = 62.0;
+    let bar_x0 = rect.min.x + 86.0;
+    let bar_w = 60.0;
     let bar_rect = Rect::from_center_size(
         Pos2::new(bar_x0 + bar_w * 0.5, rect.center().y),
-        Vec2::new(bar_w, 6.0),
+        Vec2::new(bar_w, 6.5),
     );
-    p.rect_filled(bar_rect, CornerRadius::same(2), VoxPalette::BG_INPUT);
+    p.rect_filled(bar_rect, CornerRadius::same(2), Color32::from_rgb(36, 30, 23));
+    p.rect_stroke(
+        bar_rect,
+        CornerRadius::same(2),
+        Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(98, 82, 62, 130)),
+        StrokeKind::Inside,
+    );
     let frac = (us as f32 / max_us).clamp(0.0, 1.0);
     if frac > 0.01 {
-        let fill_w = (bar_w * frac).max(2.0);
+        let fill_w = (bar_w * frac).max(2.5);
         p.rect_filled(
             Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
             CornerRadius::same(2),
@@ -696,8 +840,8 @@ fn paint_mini_timing_bar(ui: &mut egui::Ui, label: &str, us: u32, max_us: f32, c
         Pos2::new(rect.max.x, rect.center().y),
         Align2::RIGHT_CENTER,
         format_micros(us),
-        FontId::monospace(9.5),
-        VoxPalette::TEXT_PRIMARY,
+        FontId::monospace(10.0),
+        Color32::from_rgb(252, 246, 236),
     );
 }
 

@@ -366,7 +366,17 @@ impl MobWorld {
 
             match id.kind {
                 MobKind::MeadowSheep | MobKind::ForestStag | MobKind::StoneGolem => {
-                    step_ground_mob(id.kind, tr, vel, ai, anim, dt, world, &mut local_rng);
+                    step_ground_mob(
+                        id.kind,
+                        id.dimension,
+                        tr,
+                        vel,
+                        ai,
+                        anim,
+                        dt,
+                        world,
+                        &mut local_rng,
+                    );
                 }
                 MobKind::SkyBird => {
                     step_sky_bird(tr, vel, ai, anim, dt, player_pos, world, &mut local_rng);
@@ -798,6 +808,7 @@ impl MobWorld {
 #[allow(clippy::too_many_arguments)]
 fn step_ground_mob<W: VoxelQuery>(
     kind: MobKind,
+    dimension: DimensionId,
     tr: &mut Transform,
     vel: &mut Velocity,
     ai: &mut MobAi,
@@ -865,7 +876,44 @@ fn step_ground_mob<W: VoxelQuery>(
     let pz = probe.z.floor() as i64;
 
     // Evaluate terrain ahead: same level, 1-block step-up, or 1-block step-down.
-    let target_step_y = evaluate_ground_step(px, pz, cur_floor_y, headroom, world);
+    let mut target_step_y = evaluate_ground_step(px, pz, cur_floor_y, headroom, world);
+
+    // Extra Aetherium floating-island void guard: check solid ground `y-1..=y-3` on both the
+    // immediate next tile and ahead/shoulder ledges so ground mobs NEVER walk off islands!
+    if dimension == DimensionId::Aetherium
+        && let Some(step_y) = target_step_y
+    {
+        let move_step = fwd * (ai.speed * dt);
+        let next_pos = tr.position + move_step;
+        let next_x = next_pos.x.floor() as i64;
+        let next_z = next_pos.z.floor() as i64;
+        let far_probe = tr.position + fwd * (probe_dist + 0.85);
+        let far_x = far_probe.x.floor() as i64;
+        let far_z = far_probe.z.floor() as i64;
+        let right = flat_right(ai.yaw);
+        let left_shoulder = probe - right * 0.38;
+        let right_shoulder = probe + right * 0.38;
+
+        let safe_aether_ground = has_solid_ground_within(next_x, step_y, next_z, 3, world)
+            && has_solid_ground_within(far_x, step_y, far_z, 3, world)
+            && has_solid_ground_within(
+                left_shoulder.x.floor() as i64,
+                step_y,
+                left_shoulder.z.floor() as i64,
+                3,
+                world,
+            )
+            && has_solid_ground_within(
+                right_shoulder.x.floor() as i64,
+                step_y,
+                right_shoulder.z.floor() as i64,
+                3,
+                world,
+            );
+        if !safe_aether_ground {
+            target_step_y = None;
+        }
+    }
 
     if let Some(step_y) = target_step_y {
         let move_step = fwd * (ai.speed * dt);
@@ -891,9 +939,18 @@ fn step_ground_mob<W: VoxelQuery>(
         anim.walk_phase = (anim.walk_phase + dt * gait_freq).rem_euclid(TAU);
         anim.walk_amp += (1.0 - anim.walk_amp) * (dt * 7.5).min(1.0);
     } else {
-        // Blocked by 2+ block wall, water, lava, or steep cliff: steer smoothly away!
-        let turn_sign = if (xorshift64(rng) & 1) == 0 { 1.0 } else { -1.0 };
-        ai.target_yaw = wrap_angle(ai.yaw + turn_sign * (1.2 + rand_f32(rng) * 1.4));
+        // Blocked by 2+ block wall, water, lava, or steep/void cliff: steer smoothly away!
+        if dimension == DimensionId::Aetherium {
+            let to_home = ai.home - tr.position;
+            if to_home.x.hypot(to_home.z) > 1.0 {
+                ai.target_yaw = wrap_angle(to_home.z.atan2(to_home.x) + (rand_f32(rng) - 0.5) * 0.7);
+            } else {
+                ai.target_yaw = wrap_angle(ai.yaw + PI * 0.85);
+            }
+        } else {
+            let turn_sign = if (xorshift64(rng) & 1) == 0 { 1.0 } else { -1.0 };
+            ai.target_yaw = wrap_angle(ai.yaw + turn_sign * (1.2 + rand_f32(rng) * 1.4));
+        }
         ai.wander_timer = 1.4 + rand_f32(rng) * 2.0;
         vel.0 = Vec3::ZERO;
         anim.walk_amp += (0.0 - anim.walk_amp) * (dt * 9.0).min(1.0);
@@ -1713,32 +1770,77 @@ fn emit_reef_fish(
 ) {
     let yaw = ai.yaw;
     let s = id.scale;
+    // Vivid coral-gold & turquoise reef palettes so schooling fish pop crisply underwater.
     let (body_col, stripe_col, fin_col) = match id.variant {
-        0 => ([0.16, 0.78, 0.88], [0.96, 0.94, 0.86], [0.96, 0.76, 0.22]), // Turquoise tang
-        1 => ([0.96, 0.46, 0.24], [0.98, 0.97, 0.95], [0.96, 0.34, 0.18]), // Coral clownfish
-        _ => ([0.95, 0.76, 0.20], [0.16, 0.34, 0.62], [0.98, 0.86, 0.38]), // Amber reef fish
+        0 => ([0.10, 0.86, 0.94], [0.98, 0.94, 0.78], [1.0, 0.74, 0.14]), // Electric turquoise & gold tang
+        1 => ([0.99, 0.44, 0.16], [0.99, 0.98, 0.94], [1.0, 0.78, 0.20]), // Vivid coral-gold clownfish
+        _ => ([0.98, 0.78, 0.14], [0.10, 0.62, 0.88], [0.16, 0.90, 0.94]), // Sunlit reef gold & turquoise
     };
     let pitch = ai.climb_pitch;
 
-    // Streamlined body, stripe, dorsal fin & dark eyes.
-    emit_part(out, pos, yaw, s, [0.0, 0.0, 0.0], [0.24, 0.13, 0.075], pitch, body_col, 0.0);
-    emit_part(out, pos, yaw, s, [0.02, 0.0, 0.0], [0.075, 0.138, 0.082], pitch, stripe_col, 0.0);
-    emit_part(out, pos, yaw, s, [-0.02, 0.16, 0.0], [0.13, 0.065, 0.02], pitch, fin_col, 0.0);
-    emit_part(out, pos, yaw, s, [0.15, 0.03, 0.0], [0.03, 0.032, 0.084], pitch, [0.06, 0.06, 0.07], 0.0);
-
-    // Swishing articulated tail fin.
-    let tail_swish = anim.walk_phase.sin() * 0.46;
-    let tail_yaw = wrap_angle(yaw + tail_swish);
-    let tail_pivot = pos + flat_forward(yaw) * (-0.23 * s);
-    let tail_center = tail_pivot + flat_forward(tail_yaw) * (-0.11 * s);
-    out.push(MobBoxInstance {
-        center: tail_center.to_array(),
-        yaw: tail_yaw,
-        half_extents: [0.11 * s, 0.11 * s, 0.022 * s],
+    // Larger readable streamlined body (~0.47-0.54m body length), bold contrast band & alert dark eyes.
+    emit_part(out, pos, yaw, s, [0.0, 0.0, 0.0], [0.25, 0.15, 0.085], pitch, body_col, 0.0);
+    emit_part(out, pos, yaw, s, [0.02, 0.0, 0.0], [0.085, 0.158, 0.092], pitch, stripe_col, 0.0);
+    emit_part(
+        out,
+        pos,
+        yaw,
+        s,
+        [0.16, 0.035, 0.0],
+        [0.034, 0.036, 0.092],
         pitch,
-        color_rgb: fin_col,
-        emissive: 0.0,
-    });
+        [0.05, 0.05, 0.06],
+        0.0,
+    );
+
+    // Articulated sweeping dorsal fin (undulates gently with swimming phase).
+    let dorsal_wave = (anim.walk_phase * 0.8).sin() * 0.08;
+    emit_pivoted_part(
+        out,
+        pos,
+        yaw,
+        s,
+        [0.04, 0.14, 0.0],
+        [-0.08, 0.06, 0.0],
+        [0.16, 0.082, 0.022],
+        pitch - 0.18 + dorsal_wave,
+        fin_col,
+        0.0,
+    );
+
+    // Pair of fluttering pectoral side fins for unmistakable underwater fish silhouette.
+    let pec_flutter = (anim.walk_phase * 1.4).cos() * 0.22;
+    for side in [-1.0f32, 1.0] {
+        emit_pivoted_part(
+            out,
+            pos,
+            yaw,
+            s,
+            [0.06, -0.04, side * 0.088],
+            [-0.04, -0.02, side * 0.04],
+            [0.075, 0.032, 0.042],
+            pitch - 0.15 + pec_flutter * side,
+            fin_col,
+            0.0,
+        );
+    }
+
+    // Articulated forked / fanned swishing tail fin (upper & lower lobes).
+    let tail_swish = anim.walk_phase.sin() * 0.48;
+    let tail_yaw = wrap_angle(yaw + tail_swish);
+    let tail_pivot = pos + flat_forward(yaw) * (-0.24 * s);
+    let tail_fwd = flat_forward(tail_yaw);
+    for lobe_sign in [-1.0f32, 1.0] {
+        let lobe_center = tail_pivot + tail_fwd * (-0.12 * s) + Vec3::Y * (lobe_sign * 0.068 * s);
+        out.push(MobBoxInstance {
+            center: lobe_center.to_array(),
+            yaw: tail_yaw,
+            half_extents: [0.125 * s, 0.068 * s, 0.022 * s],
+            pitch: pitch + lobe_sign * 0.34,
+            color_rgb: fin_col,
+            emissive: 0.0,
+        });
+    }
 }
 
 fn emit_stone_golem(
@@ -1771,7 +1873,9 @@ fn emit_stone_golem(
         ),
     };
 
-    let pulse = 2.6 + 1.2 * (anim.idle_phase * 1.4).sin().abs();
+    // Calibrated so `emissive * 2.85` in `mobs.wgsl` lands around ~1.4-1.8 HDR (mean ~1.6),
+    // preserving rich golden/cyan rune hue without clipping to pure white #FFFFFF.
+    let pulse = 0.50 + 0.14 * (anim.idle_phase * 1.4).sin().abs();
     let stomp_bob = (anim.walk_phase * 2.0).sin().abs() * 0.06 * anim.walk_amp;
     let leg_swing = anim.walk_phase.sin() * 0.34 * anim.walk_amp;
     let arm_swing = -anim.walk_phase.sin() * 0.44 * anim.walk_amp;
@@ -2061,6 +2165,24 @@ fn has_nearby_tree_canopy<W: VoxelQuery>(wx: i64, surface_y: i64, wz: i64, world
                     return true;
                 }
             }
+        }
+    }
+    false
+}
+
+/// Returns `true` if any solid, non-hazard voxel exists in `(wx, feet_y - max_drop ..= feet_y - 1, wz)`.
+/// Used to keep ground mobs on Aetherium floating islands from stepping off ledges into the void.
+fn has_solid_ground_within<W: VoxelQuery>(
+    wx: i64,
+    feet_y: i64,
+    wz: i64,
+    max_drop: i64,
+    world: &W,
+) -> bool {
+    for depth in 1..=max_drop {
+        let v = world.get_voxel(wx, feet_y - depth, wz);
+        if !v.is_passable() && !is_hazard_voxel(v) {
+            return true;
         }
     }
     false

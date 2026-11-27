@@ -13,7 +13,6 @@
 }
 #import vox::brickmap_dda::{
     trace_brickmap_shadow,
-    sample_air_sky_visibility,
     sample_rtgi_probes,
     probe_grid,
 }
@@ -104,7 +103,7 @@ fn vs_main(v: VsIn) -> VsOut {
         world_pos.y += cos(phase1 * 0.8) * 0.008 * dist_fade;
     }
 
-    var ao_curve = array<f32, 4>(0.42, 0.65, 0.85, 1.0);
+    var ao_curve = array<f32, 4>(0.54, 0.72, 0.88, 1.0);
 
     var out: VsOut;
     out.clip_pos = frame.view_proj * vec4<f32>(world_pos, 1.0);
@@ -169,8 +168,9 @@ fn eval_emissive_hdr(
             let tint = mix(vec3<f32>(0.24, 0.08, 0.48), vec3<f32>(0.58, 0.44, 1.12), is_spot);
             return tint * emissive_mask * form * pulse;
         }
-        case 73u: { // AMETHYST_CRYSTAL
-            return vec3<f32>(1.42, 0.46, 2.48) * emissive_mask * pulse;
+        case 73u: { // AMETHYST_CRYSTAL (3D faceted shading instead of flat pastel sticker)
+            let form = 0.55 + 0.45 * shade_mod;
+            return vec3<f32>(1.42, 0.46, 2.48) * emissive_mask * form * pulse;
         }
         case 77u: { // LANTERN_WARM
             let flicker = 0.95 + 0.05 * sin(t * 5.2 + world_pos.x * 1.9);
@@ -197,8 +197,9 @@ fn eval_emissive_hdr(
         case 116u: { // UMBRA_MOSS
             return vec3<f32>(0.10, 0.86, 0.72) * emissive_mask * pulse;
         }
-        case 117u: { // UMBRA_CRYSTAL
-            return vec3<f32>(2.35, 0.42, 2.95) * emissive_mask * pulse;
+        case 117u: { // UMBRA_CRYSTAL (3D faceted shading instead of flat pastel sticker)
+            let form = 0.55 + 0.45 * shade_mod;
+            return vec3<f32>(2.35, 0.42, 2.95) * emissive_mask * form * pulse;
         }
         case 118u: { // PORTAL_AETHER_FRAME keystone shimmer
             return vec3<f32>(0.55, 1.85, 2.15) * emissive_mask * pulse;
@@ -284,7 +285,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var shadow = 1.0;
     var cloud_vis = 1.0;
 
-    if ndl_geom > 0.005 && light_energy > 0.01 && surface_sun_mask > 0.005 {
+    if ndl_geom > 0.005 && atm.direct_sun_energy > 0.01 && surface_sun_mask > 0.005 {
         if frame.render_flags.z > 0.5 && fog_strength < 0.96 {
             cloud_vis = eval_cloud_shadow_factor(
                 in.world_pos,
@@ -330,17 +331,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var indirect = fallback_ambient;
     var canopy_sky_vis = 0.72 * surface_sun_mask;
+    var fog_air_open = 1.0;
     let rtgi_enabled = frame.render_flags.w > 0.5 && probe_grid.origin_probes.w != 0;
     if rtgi_enabled {
         let rtgi = sample_rtgi_probes(in.world_pos, geom_n, frame.render_flags.w);
-        let cool_sky_tint = atm.sky_hemi * rtgi.sky_vis * surface_sun_mask * (0.10 + 0.08 * max(geom_n.y, 0.0));
-        let rtgi_indirect = rtgi.irradiance * 0.76 + cool_sky_tint + vec3<f32>(0.003, 0.005, 0.010);
+        let cool_sky_tint = atm.sky_hemi * rtgi.sky_vis * surface_sun_mask * (0.12 + 0.08 * max(geom_n.y, 0.0));
+        let shaded_floor = vec3<f32>(0.014, 0.018, 0.026)
+            * max(light_energy, 0.16 + atm.moon_energy * 0.25)
+            * surface_sun_mask
+            + vec3<f32>(0.004, 0.006, 0.010);
+        let rtgi_indirect = rtgi.irradiance * 0.92 + cool_sky_tint + shaded_floor;
         indirect = mix(fallback_ambient, rtgi_indirect, rtgi.confidence);
         canopy_sky_vis = mix(0.72 * surface_sun_mask, rtgi.sky_vis, rtgi.confidence);
+        fog_air_open = mix(1.0, clamp(rtgi.sky_vis * 1.15, 0.0, 1.0), rtgi.confidence);
     } else {
         // Zero-cost Low preset ambient wrap (0 RTGI, 0 DDA)
-        let low_sky = mix(vec3<f32>(0.036, 0.052, 0.096), atm.sky_hemi * 1.22, max(light_energy, 0.25));
-        let low_ground = mix(vec3<f32>(0.026, 0.030, 0.044), atm.ground_bounce * 1.38, max(light_energy, 0.25));
+        let low_sky = mix(vec3<f32>(0.032, 0.048, 0.092), atm.sky_hemi * 1.22, max(light_energy, 0.25));
+        let low_ground = mix(vec3<f32>(0.022, 0.028, 0.044), atm.ground_bounce * 1.38, max(light_energy, 0.25));
         let half_lambert = ndl_geom * 0.5 + 0.5;
         let warm_wrap = sun_color * (0.14 * half_lambert) * (0.55 + 0.45 * cloud_vis);
         let surface_low = mix(low_ground, low_sky, hemi_t) + warm_wrap;
@@ -348,7 +355,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         indirect = mix(cave_low, surface_low, surface_sun_mask);
     }
 
-    // Subtle sky sheen reflection on rain-slick puddles
+    // Subtle sky sheen + electric wet lightning rim reflection on rain-slick puddles
     var wet_env_spec = vec3<f32>(0.0);
     if wet_glint_factor > 0.01 && dist < 130.0 {
         let ndv = max(dot(n, v_to_cam), 0.0);
@@ -363,7 +370,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             false,
         );
         let wet_fade = 1.0 - smoothstep(45.0, 130.0, dist);
-        wet_env_spec = sky_r * fres * wet_glint_factor * 0.36 * wet_fade * max(canopy_sky_vis, 0.20);
+        let storm_rim = vec3<f32>(0.55, 0.72, 1.18) * atm.lightning_flash * fres * wet_glint_factor * 0.52 * wet_fade * max(canopy_sky_vis, 0.22);
+        wet_env_spec = sky_r * fres * wet_glint_factor * 0.36 * wet_fade * max(canopy_sky_vis, 0.20) + storm_rim;
     }
 
     let dir_shade = 0.85 + 0.15 * abs(geom_n.y) + 0.05 * max(geom_n.x, 0.0);
@@ -372,8 +380,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let direct_diffuse = albedo * sun_color * ndl * terminator * shadow * 1.14;
     let direct_spec = sun_color * spec * 1.20;
 
+    // Subtle cool silver-blue directional moonlight for readable nighttime 3D terrain relief
+    var moon_diffuse = vec3<f32>(0.0);
+    var moon_spec = vec3<f32>(0.0);
+    if atm.moon_energy > 0.01 && surface_sun_mask > 0.005 {
+        let moon_ndl = max(dot(n, atm.moon_dir), 0.0);
+        let moon_vis_mask = mix(0.28, 1.0, canopy_sky_vis) * surface_sun_mask;
+        moon_diffuse = albedo * atm.moon_color * (0.14 + 0.86 * moon_ndl) * moon_vis_mask;
+        let mh_raw = atm.moon_dir + v_to_cam;
+        let mh_len = length(mh_raw);
+        let mh_vec = select(vec3<f32>(0.0, 1.0, 0.0), mh_raw / mh_len, mh_len > 1e-4);
+        moon_spec = atm.moon_color * pow(max(dot(n, mh_vec), 0.0), spec_pow) * spec_f0 * (1.0 - roughness * 0.75) * 0.65 * moon_ndl * moon_vis_mask;
+    }
+
     var foliage_sss = vec3<f32>(0.0);
-    if is_foliage && light_energy > 0.01 {
+    if is_foliage && atm.direct_sun_energy > 0.01 {
         let v_dot_sun = max(dot(view_dir, eff_sun), 0.0);
         let is_conifer = in.tex_layer == 63u || in.tex_layer == 64u;
         let conifer_scale = select(1.0, 0.40, is_conifer);
@@ -388,16 +409,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         foliage_sss = sss_tint * sun_color * (forward_glow * 0.42 + back_wrap * 0.22) * canopy_pass * conifer_scale;
     }
 
-    var lit = (direct_diffuse + albedo * indirect * dir_shade + foliage_sss) * combined_ao + direct_spec + wet_env_spec;
+    var lit = (direct_diffuse + moon_diffuse + albedo * indirect * dir_shade + foliage_sss) * combined_ao + direct_spec + moon_spec + wet_env_spec;
 
-    // Low water Beer-Lambert underwater tint (Overworld coastal waters only)
+    // Low water Beer-Lambert underwater tint (Overworld coastal waters when camera is above surface)
     let sea_level = frame.volumetric_params.z;
     let cam_surface = smoothstep(-8.0, 12.0, frame.camera_pos.y);
-    if atm.dim_id == DIM_OVERWORLD && frame.fog_params.w < 0.5 && cam_surface > 0.01 && in.world_pos.y < sea_level && in.world_pos.y > sea_level - 26.0 {
+    if frame.underwater_params.x < 0.5 && atm.dim_id == DIM_OVERWORLD && frame.fog_params.w < 0.5 && cam_surface > 0.01 && in.world_pos.y < sea_level && in.world_pos.y > sea_level - 26.0 {
         let sub_depth = clamp(sea_level - in.world_pos.y, 0.0, 22.0);
         let low_beer = exp(-sub_depth * vec3<f32>(0.38, 0.12, 0.06));
         let shallow_mask = smoothstep(sea_level - 22.0, sea_level - 0.5, in.world_pos.y) * cam_surface;
-        let low_scatter = vec3<f32>(0.022, 0.19, 0.29) * (0.14 + 0.86 * light_energy);
+        let low_water_lit = clamp(light_energy + atm.moon_energy * 0.06, 0.0, 1.0);
+        let low_scatter = vec3<f32>(0.022, 0.19, 0.29) * (0.016 + 0.984 * low_water_lit);
         let tinted = lit * low_beer + low_scatter * (vec3<f32>(1.0) - low_beer) * 0.42;
         lit = mix(lit, tinted, shallow_mask);
     }
@@ -411,12 +433,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         combined_ao * dir_shade,
     );
 
-    var air_open = 1.0;
-    if rtgi_enabled && !is_iso && dist > 22.0 {
-        let p1 = frame.camera_pos.xyz + view_dir * min(dist * 0.35, 32.0);
-        let p2 = frame.camera_pos.xyz + view_dir * min(dist * 0.72, 74.0);
-        air_open = (sample_air_sky_visibility(p1) + sample_air_sky_visibility(p2)) * 0.5;
-    }
+    // Reuse already-sampled `canopy_sky_vis` (`fog_air_open`) instead of extra probe buffer lookups!
+    let air_open = select(1.0, fog_air_open, rtgi_enabled && !is_iso);
+    let caustic_up = smoothstep(0.18, 0.72, max(geom_n.y, 0.0));
 
     let final_hdr = apply_unified_fog(
         lit,
@@ -429,6 +448,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         frame.volumetric_params,
         frame.weather_params,
         frame.env_params,
+        frame.underwater_params,
+        frame.camera_pos.w,
+        caustic_up,
         air_open,
         is_iso,
     );
@@ -476,7 +498,7 @@ fn fs_flora(in: VsOut) -> @location(0) vec4<f32> {
 
     var shadow = 1.0;
     var cloud_vis = 1.0;
-    if light_energy > 0.01 && surface_sun_mask > 0.005 {
+    if atm.direct_sun_energy > 0.01 && surface_sun_mask > 0.005 {
         if frame.render_flags.z > 0.5 {
             cloud_vis = eval_cloud_shadow_factor(
                 in.world_pos,
@@ -503,22 +525,34 @@ fn fs_flora(in: VsOut) -> @location(0) vec4<f32> {
     let fallback_ambient = mix(atm.ground_bounce, atm.sky_hemi, 0.75) * 0.66;
     var indirect = fallback_ambient;
     var canopy_sky_vis = 0.75;
+    var fog_air_open = 1.0;
     let rtgi_enabled = frame.render_flags.w > 0.5 && probe_grid.origin_probes.w != 0;
     if rtgi_enabled {
         let rtgi = sample_rtgi_probes(in.world_pos + vec3<f32>(0.0, 0.25, 0.0), up_n, frame.render_flags.w);
         let cool_sky_tint = atm.sky_hemi * rtgi.sky_vis * 0.18;
-        let rtgi_indirect = rtgi.irradiance * 0.80 + cool_sky_tint + vec3<f32>(0.004, 0.006, 0.012);
+        let shaded_floor = vec3<f32>(0.012, 0.016, 0.024)
+            * max(light_energy, 0.16 + atm.moon_energy * 0.25)
+            * surface_sun_mask
+            + vec3<f32>(0.004, 0.006, 0.010);
+        let rtgi_indirect = rtgi.irradiance * 0.90 + cool_sky_tint + shaded_floor;
         indirect = mix(fallback_ambient, rtgi_indirect, rtgi.confidence);
         canopy_sky_vis = mix(0.75, rtgi.sky_vis, rtgi.confidence);
+        fog_air_open = mix(1.0, clamp(rtgi.sky_vis * 1.15, 0.0, 1.0), rtgi.confidence);
     } else {
-        let low_sky = mix(vec3<f32>(0.038, 0.054, 0.098), atm.sky_hemi * 1.24, max(light_energy, 0.25));
-        let low_ground = mix(vec3<f32>(0.028, 0.032, 0.046), atm.ground_bounce * 1.38, max(light_energy, 0.25));
+        let low_sky = mix(vec3<f32>(0.034, 0.050, 0.094), atm.sky_hemi * 1.24, max(light_energy, 0.25));
+        let low_ground = mix(vec3<f32>(0.024, 0.030, 0.046), atm.ground_bounce * 1.38, max(light_energy, 0.25));
         let warm_wrap = sun_color * 0.13 * (0.55 + 0.45 * cloud_vis);
         indirect = mix(low_ground, low_sky, 0.74) + warm_wrap;
     }
 
     let ndl_up = clamp(dot(up_n, eff_sun) * 0.72 + 0.28, 0.0, 1.0);
     let direct_diffuse = albedo * sun_color * ndl_up * shadow * 1.06;
+
+    var moon_diffuse = vec3<f32>(0.0);
+    if atm.moon_energy > 0.01 && surface_sun_mask > 0.005 {
+        let moon_up = clamp(dot(up_n, atm.moon_dir) * 0.72 + 0.28, 0.0, 1.0);
+        moon_diffuse = albedo * atm.moon_color * moon_up * mix(0.30, 1.0, canopy_sky_vis) * surface_sun_mask;
+    }
 
     let v_dot_sun = max(dot(view_dir, eff_sun), 0.0);
     let forward_glow = pow(v_dot_sun, 4.0) * 0.92 + pow(v_dot_sun, 1.6) * 0.30;
@@ -530,31 +564,27 @@ fn fs_flora(in: VsOut) -> @location(0) vec4<f32> {
     );
     let is_conifer = in.tex_layer == 63u || in.tex_layer == 64u;
     let sss_scale = select(1.0, 0.45, is_conifer);
-    let flora_sss = sss_tint * sun_color * (forward_glow * 0.46 + 0.14) * canopy_pass * sss_scale * light_energy;
+    let flora_sss = sss_tint * sun_color * (forward_glow * 0.46 + 0.14) * canopy_pass * sss_scale * atm.direct_sun_energy;
 
     let is_plant = is_ground_plant_layer(in.tex_layer);
     let root_grad = select(1.0, mix(1.04, 0.74, clamp(in.uv.y, 0.0, 1.0)), is_plant);
     let combined_ao = in.ao * micro_ao * root_grad;
 
-    var lit = (direct_diffuse + albedo * indirect + flora_sss) * combined_ao;
+    var lit = (direct_diffuse + moon_diffuse + albedo * indirect + flora_sss) * combined_ao;
 
     let sea_level = frame.volumetric_params.z;
     let cam_surface = smoothstep(-8.0, 12.0, frame.camera_pos.y);
-    if atm.dim_id == DIM_OVERWORLD && frame.fog_params.w < 0.5 && cam_surface > 0.01 && in.world_pos.y < sea_level && in.world_pos.y > sea_level - 26.0 {
+    if frame.underwater_params.x < 0.5 && atm.dim_id == DIM_OVERWORLD && frame.fog_params.w < 0.5 && cam_surface > 0.01 && in.world_pos.y < sea_level && in.world_pos.y > sea_level - 26.0 {
         let sub_depth = clamp(sea_level - in.world_pos.y, 0.0, 22.0);
         let low_beer = exp(-sub_depth * vec3<f32>(0.38, 0.12, 0.06));
         let shallow_mask = smoothstep(sea_level - 22.0, sea_level - 0.5, in.world_pos.y) * cam_surface;
-        let low_scatter = vec3<f32>(0.022, 0.19, 0.29) * (0.14 + 0.86 * light_energy);
+        let low_water_lit = clamp(light_energy + atm.moon_energy * 0.06, 0.0, 1.0);
+        let low_scatter = vec3<f32>(0.022, 0.19, 0.29) * (0.016 + 0.984 * low_water_lit);
         let tinted = lit * low_beer + low_scatter * (vec3<f32>(1.0) - low_beer) * 0.42;
         lit = mix(lit, tinted, shallow_mask);
     }
 
-    var air_open = 1.0;
-    if rtgi_enabled && !is_iso && dist > 22.0 {
-        let p1 = frame.camera_pos.xyz + view_dir * min(dist * 0.35, 32.0);
-        let p2 = frame.camera_pos.xyz + view_dir * min(dist * 0.72, 74.0);
-        air_open = (sample_air_sky_visibility(p1) + sample_air_sky_visibility(p2)) * 0.5;
-    }
+    let air_open = select(1.0, fog_air_open, rtgi_enabled && !is_iso);
 
     let final_hdr = apply_unified_fog(
         lit,
@@ -567,6 +597,9 @@ fn fs_flora(in: VsOut) -> @location(0) vec4<f32> {
         frame.volumetric_params,
         frame.weather_params,
         frame.env_params,
+        frame.underwater_params,
+        frame.camera_pos.w,
+        0.55,
         air_open,
         is_iso,
     );

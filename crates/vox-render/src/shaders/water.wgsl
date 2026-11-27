@@ -7,9 +7,11 @@
 
 #import vox::atmosphere::{
     FrameUniforms,
+    AtmosphereState,
     eval_atmosphere_state,
     eval_sky_hdr,
     eval_horizon_fog_hdr,
+    eval_underwater_fog_color,
     DIM_OVERWORLD,
     DIM_AETHERIUM,
     DIM_UMBRA,
@@ -195,13 +197,86 @@ fn eval_ocean_wind_streaks(xz: vec2<f32>, t: f32) -> f32 {
     return clamp(streak_line * (0.45 + 0.55 * patch_mask) * 0.82 + wave_grain * patch_mask, 0.0, 0.86);
 }
 
+// Physical Snell's Window + Total Internal Reflection (TIR) when looking UP from beneath the water surface.
+// `n_in` is already flipped to point into the water toward the submerged camera; `v` points from surface to camera.
+fn eval_underwater_surface_underside(
+    world_pos: vec3<f32>,
+    n_in: vec3<f32>,
+    v: vec3<f32>,
+    dist: f32,
+    sun: vec3<f32>,
+    atm: AtmosphereState,
+    is_swamp: bool,
+    t: f32,
+    has_above_scene: bool,
+    above_scene_col: vec3<f32>,
+) -> vec3<f32> {
+    let cos_i = max(dot(n_in, v), 0.0);
+    let eta = 1.333; // n_water / n_air -> critical angle sin(theta_c) = 1 / 1.333 (~48.6 deg)
+    let sin_i_sq = max(1.0 - cos_i * cos_i, 0.0);
+    let sin_t_sq = eta * eta * sin_i_sq;
+
+    let eff_depth = max(frame.underwater_params.y, max(world_pos.y - frame.camera_pos.y, 0.4));
+    let uw_params_eff = vec4<f32>(select(1.0, 2.0, is_swamp), eff_depth, 0.0, 0.0);
+
+    var fresnel_under = 1.0;
+    var transmitted = vec3<f32>(0.0);
+    if sin_t_sq < 0.9995 {
+        let cos_t = sqrt(max(1.0 - sin_t_sq, 0.0));
+        let rs = (eta * cos_i - cos_t) / max(eta * cos_i + cos_t, 1e-4);
+        let rp = (cos_t - eta * cos_i) / max(cos_t + eta * cos_i, 1e-4);
+        fresnel_under = clamp(0.5 * (rs * rs + rp * rp), 0.02, 1.0);
+
+        let inc = -v;
+        let refr_air = normalize(eta * inc + (eta * cos_i - cos_t) * n_in);
+        var sky_above = eval_sky_hdr(
+            vec3<f32>(refr_air.x, max(refr_air.y, 0.015), refr_air.z),
+            sun,
+            t,
+            frame.weather_params,
+            frame.env_params,
+            true,
+        );
+        if has_above_scene {
+            sky_above = mix(sky_above, above_scene_col, 0.85);
+        }
+        let window_tint = select(vec3<f32>(0.84, 0.98, 1.02), vec3<f32>(0.48, 0.72, 0.44), is_swamp);
+        transmitted = sky_above * window_tint;
+    }
+
+    // Deep teal / murky emerald total internal reflection outside Snell's cone
+    let tir_dir = reflect(-v, n_in);
+    let uw_refl = eval_underwater_fog_color(
+        tir_dir,
+        sun,
+        frame.weather_params,
+        frame.env_params,
+        uw_params_eff,
+    ) * (1.06 + 0.30 * abs(n_in.x - n_in.z));
+
+    // Crisp wave-rippled Snell's window optical rim right along the critical angle cone
+    let rim_energy = clamp(atm.light_energy + atm.moon_energy * 0.22, 0.02, 1.0);
+    let rim_band = exp(-pow((sin_t_sq - 0.95) * 4.8, 2.0)) * select(0.45, 0.14, is_swamp) * rim_energy;
+    let rim_col = mix(vec3<f32>(0.24, 0.84, 0.96), vec3<f32>(0.88, 0.98, 1.05), 0.45) * rim_band;
+
+    let surface_col = mix(transmitted, uw_refl, fresnel_under) + rim_col;
+
+    // Beer-Lambert absorption from underwater eye to the overhead water surface
+    let sigma = select(vec3<f32>(0.155, 0.050, 0.032), vec3<f32>(0.320, 0.175, 0.260), is_swamp);
+    let att = exp(-dist * sigma);
+    let uw_fog = eval_underwater_fog_color(-v, sun, frame.weather_params, frame.env_params, uw_params_eff);
+    let far_t = smoothstep(select(22.0, 9.0, is_swamp), select(66.0, 26.0, is_swamp), dist);
+    return mix(surface_col * att + uw_fog * (vec3<f32>(1.0) - att), uw_fog, far_t * 0.94);
+}
+
 // Ultra-fast Low quality water (0 scene copies, 0 depth resolve, 0 DDA!)
 @fragment
-fn fs_low(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_low(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let t = frame.camera_pos.w;
     let sun = normalize(frame.sun_dir.xyz);
     let atm = eval_atmosphere_state(sun, frame.weather_params, frame.env_params);
     let light_energy = atm.light_energy;
+    let water_lit = clamp(light_energy + atm.moon_energy * 0.05, 0.0, 1.0);
     let is_swamp = in.tex_layer == 69u;
 
     let to_cam = frame.camera_pos.xyz - in.world_pos;
@@ -220,11 +295,28 @@ fn fs_low(in: VsOut) -> @location(0) vec4<f32> {
         n = normalize(vec3<f32>(w1 * amp, 1.0, w2 * amp));
     }
 
+    if !front_facing {
+        let n_under = -n;
+        let under_col = eval_underwater_surface_underside(
+            in.world_pos,
+            n_under,
+            v,
+            dist,
+            sun,
+            atm,
+            is_swamp,
+            t,
+            false,
+            vec3<f32>(0.0),
+        );
+        return vec4<f32>(under_col, 1.0);
+    }
+
     var body_col = select(
         vec3<f32>(0.028, 0.25, 0.38),
         vec3<f32>(0.052, 0.118, 0.068),
         is_swamp
-    ) * (0.14 + 0.86 * light_energy);
+    ) * (0.014 + 0.986 * water_lit);
     if atm.dim_id == DIM_AETHERIUM {
         body_col = vec3<f32>(0.12, 0.52, 0.68) * (0.35 + 0.65 * light_energy);
     } else if atm.dim_id == DIM_UMBRA {
@@ -256,11 +348,20 @@ fn fs_low(in: VsOut) -> @location(0) vec4<f32> {
     let spec = pow(max(dot(n, h), 0.0), 150.0) * 1.35 * (1.0 - underground);
     var color = mix(body_col, sky_refl, clamp(fresnel * 0.76, 0.12, 0.84)) + atm.sun_color * spec;
 
+    // Silver moon specular reflection glint at night
+    if atm.moon_energy > 0.01 && underground < 0.5 {
+        let mh_raw = atm.moon_dir + v;
+        let mh_len = length(mh_raw);
+        let mh = select(vec3<f32>(0.0, 1.0, 0.0), mh_raw / mh_len, mh_len > 1e-4);
+        let mspec = pow(max(dot(n, mh), 0.0), 115.0) * 1.95 * (1.0 - underground);
+        color += atm.moon_color * vec3<f32>(1.15, 1.24, 1.38) * mspec;
+    }
+
     if is_top && !is_swamp && underground < 0.5 && atm.dim_id != DIM_UMBRA {
         let streak_fade = (1.0 - smoothstep(140.0, 320.0, dist)) * (1.0 - underground);
         let streak = eval_ocean_wind_streaks(in.world_pos.xz, t) * streak_fade * 0.18;
         let streak_col = mix(vec3<f32>(0.92, 0.98, 1.04), vec3<f32>(1.24, 0.82, 0.66), max(atm.golden, atm.deep_sunset) * 0.5)
-            * (0.16 + 0.84 * light_energy);
+            * (0.018 + 0.982 * water_lit);
         color = mix(color, streak_col, streak);
     }
 
@@ -275,11 +376,12 @@ fn fs_low(in: VsOut) -> @location(0) vec4<f32> {
 }
 
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let t = frame.camera_pos.w;
     let sun = normalize(frame.sun_dir.xyz);
     let atm = eval_atmosphere_state(sun, frame.weather_params, frame.env_params);
     let light_energy = atm.light_energy;
+    let water_lit = clamp(light_energy + atm.moon_energy * 0.05, 0.0, 1.0);
     let eff_sun = atm.eff_sun;
 
     let quality = frame.fog_params.w; // 0 = Low, 1 = Medium, 2 = High
@@ -318,6 +420,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         n = normalize(geom_n + vec3<f32>(flow, 0.06, flow));
     }
 
+    // Reconstruct seabed world pos & surface normal in uniform control flow (before any early return!)
     let scene_d = textureLoad(scene_depth_tex, pixel, 0);
     var water_thickness = 14.0;
     var vertical_depth = 8.0;
@@ -327,11 +430,38 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         water_thickness = max(length(bg_world - in.world_pos), 0.0);
         vertical_depth = max(in.world_pos.y - bg_world.y, 0.0);
     }
+    let dpx = dpdx(bg_world);
+    let dpy = dpdy(bg_world);
+    let raw_n = cross(dpx, dpy);
+    let n_len = length(raw_n);
+    let bg_n = select(vec3<f32>(0.0, 1.0, 0.0), raw_n / n_len, n_len > 1e-5);
+    let bg_up_mask = smoothstep(0.18, 0.72, abs(bg_n.y));
+
+    // Underwater camera looking UP through water underside -> Snell's window + TIR (zero mirror ceiling!)
+    if !front_facing {
+        let n_under = -n;
+        let has_above_geom = scene_d > 1e-5 && bg_world.y > in.world_pos.y + 0.08;
+        let refr_above_uv = clamp(screen_uv + n_under.xz * 0.016, vec2<f32>(0.002), vec2<f32>(0.998));
+        let above_col = textureSampleLevel(scene_color_tex, linear_sampler, refr_above_uv, 0.0).rgb;
+        let under_col = eval_underwater_surface_underside(
+            in.world_pos,
+            n_under,
+            v,
+            dist,
+            sun,
+            atm,
+            is_swamp,
+            t,
+            has_above_geom,
+            above_col,
+        );
+        return vec4<f32>(under_col, 1.0);
+    }
 
     // Unified brickmap DDA sun shadow on water surface
     let surface_water_mask = select(1.0, smoothstep(-28.0, 4.0, in.world_pos.y), atm.dim_id == DIM_OVERWORLD);
     var water_sun_vis = surface_water_mask;
-    if hi_detail && frame.render_flags.x > 0.5 && light_energy > 0.02 && surface_water_mask > 0.005 && dist < 240.0 {
+    if hi_detail && frame.render_flags.x > 0.5 && atm.direct_sun_energy > 0.02 && surface_water_mask > 0.005 && dist < 240.0 {
         let ro_w = in.world_pos + vec3<f32>(0.0, 0.14, 0.0) + eff_sun * 0.05;
         let hit_res = trace_brickmap_shadow(ro_w, eff_sun, 52, 160.0);
         if hit_res.x < 0.5 {
@@ -351,12 +481,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     var underwater_scene = textureSampleLevel(scene_color_tex, linear_sampler, refr_uv, 0.0).rgb;
 
-    // Shimmering animated underwater sun caustics (crisp Voronoi ridge web across sunlit seabeds)
-    if quality >= 0.5 && !is_swamp && light_energy > 0.08 && water_thickness < 12.5 && water_sun_vis > 0.12 {
+    // Shimmering animated underwater sun caustics (attenuated by reconstructed seabed normal Y to prevent vertical-wall smearing!)
+    if quality >= 0.5 && !is_swamp && atm.direct_sun_energy > 0.06 && water_thickness < 12.5 && water_sun_vis > 0.12 {
         let caustic_net = eval_underwater_caustics(bg_world, eff_sun, t);
         let caustic_depth = exp(-water_thickness * 0.18) * smoothstep(0.03, 0.28, water_thickness);
         let caustic_dist = 1.0 - smoothstep(42.0, 180.0, dist);
-        let caustic = caustic_net * caustic_depth * light_energy * caustic_dist * water_sun_vis;
+        let caustic = caustic_net * caustic_depth * atm.direct_sun_energy * caustic_dist * water_sun_vis
+            * mix(0.08, 1.0, bg_up_mask);
         let sun_caustic_tint = mix(
             vec3<f32>(0.92, 1.12, 1.08),
             vec3<f32>(1.36, 0.94, 0.56),
@@ -393,7 +524,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         shallow_scatter * mix(0.45, 1.0, water_sun_vis),
         deep_scatter * shadow_body_mod,
         clamp(water_thickness / 8.8, 0.0, 1.0)
-    ) * (0.12 + 0.88 * light_energy);
+    ) * (0.014 + 0.986 * water_lit);
 
     let refracted = underwater_scene * transmittance + body_scatter * (vec3<f32>(1.0) - transmittance);
 
@@ -423,6 +554,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let wave_crevice = (wave_h - 0.5) * 0.10 * smoothstep(1.2, 5.0, vertical_depth) * ripple_fade;
     var color = mix(refracted * (1.0 + wave_crevice), sky_refl, clamp(fresnel * 0.84, 0.08, 0.88)) + atm.sun_color * spec;
 
+    // Silver moonlight specular glint across nocturnal waves
+    if atm.moon_energy > 0.01 && underground < 0.5 {
+        let mh_raw = atm.moon_dir + v;
+        let mh_len = length(mh_raw);
+        let mh = select(vec3<f32>(0.0, 1.0, 0.0), mh_raw / mh_len, mh_len > 1e-4);
+        let mspec_pow = select(120.0, 190.0, hi_detail);
+        let mspec = pow(max(dot(n, mh), 0.0), mspec_pow) * 2.35 * (1.0 - underground);
+        color += atm.moon_color * vec3<f32>(1.15, 1.24, 1.38) * mspec;
+    }
+
     // Subtle bright raindrop ring specular highlights on water
     if rain_ripple_strength > 0.05 && is_top {
         let rain_spark = length(n.xz) * rain_ripple_strength * 0.55;
@@ -439,15 +580,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             vec3<f32>(1.04, 1.12, 1.20),
             mix(vec3<f32>(1.38, 0.98, 0.74), vec3<f32>(1.42, 0.68, 0.66), atm.deep_sunset),
             max(atm.golden, atm.deep_sunset) * 0.55
-        ) * (0.14 + 0.86 * light_energy) * streak_lit;
+        ) * (0.018 + 0.982 * water_lit) * streak_lit;
         color = mix(color, streak_col, wind_streak * 0.22);
     }
 
-    // Coastal reef & organic shoreline foam (broken up with noise & softened in rain)
+    // Coastal reef & organic shoreline foam (broken up with noise, softened in rain & tapered along sheer vertical walls)
     if quality >= 0.5 && !is_swamp {
         let eff_depth = min(water_thickness, vertical_depth + 0.28);
-        let shore_outer = 1.0 - smoothstep(0.08, 1.05, eff_depth);
-        let shore_rim = 1.0 - smoothstep(0.0, 0.24, eff_depth);
+        let slope_foam = mix(0.22, 1.0, bg_up_mask);
+        let shore_outer = (1.0 - smoothstep(0.08, 1.05, eff_depth)) * slope_foam;
+        let shore_rim = (1.0 - smoothstep(0.0, 0.24, eff_depth)) * mix(0.26, 1.0, bg_up_mask);
         let foam_noise = value_noise_2d(in.world_pos.xz * 1.45 + vec2<f32>(t * 0.32, -t * 0.24));
         let edge_breakup = value_noise_2d(in.world_pos.xz * 2.85 + vec2<f32>(-t * 0.28, t * 0.36));
         let lapping = sin(eff_depth * 7.5 - t * 2.4 + foam_noise * 3.5) * 0.5 + 0.5;
@@ -459,7 +601,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             vec3<f32>(1.04, 1.10, 1.16),
             mix(vec3<f32>(1.30, 0.92, 0.70), vec3<f32>(1.40, 0.66, 0.64), atm.deep_sunset),
             max(atm.golden, atm.deep_sunset) * 0.55
-        ) * (0.14 + 0.86 * light_energy) * mix(0.45, 1.0, water_sun_vis) * mix(1.0, 0.22, underground);
+        ) * (0.018 + 0.982 * water_lit) * mix(0.45, 1.0, water_sun_vis) * mix(1.0, 0.22, underground);
         color = mix(color, foam_col, foam_mask);
     }
 

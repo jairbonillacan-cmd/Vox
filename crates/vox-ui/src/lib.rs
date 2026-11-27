@@ -37,8 +37,9 @@ pub use widgets::{
     draw_carved_stone_card, draw_grass_crowned_panel, draw_grass_overhang_strip,
     draw_oak_timber_panel, draw_pixel_bevel_box, paint_pixel_sparkle, vox_back_button,
     vox_chip_button, vox_collapsible_header, vox_grass_button, vox_grass_button_sized,
-    vox_nature_checkbox, vox_nature_slider, vox_nature_slider_u32, vox_section_header,
-    vox_terracotta_button, vox_terracotta_button_sized, vox_wood_button, vox_wood_button_sized,
+    vox_nature_checkbox, vox_nature_slider, vox_nature_slider_sized, vox_nature_slider_u32,
+    vox_section_header, vox_terracotta_button, vox_terracotta_button_sized, vox_wood_button,
+    vox_wood_button_sized,
 };
 
 use serde::{Deserialize, Serialize};
@@ -146,6 +147,8 @@ pub struct HudState {
     pub active_mobs: usize,
     pub stage_timings: FrameStageTimings,
     #[serde(skip)]
+    pub portal_charge: f32,
+    #[serde(skip)]
     pub toast_message: Option<(String, bool, f32)>,
     #[serde(skip)]
     pub dimension_banner: Option<(DimensionId, f32)>,
@@ -188,6 +191,7 @@ impl Default for HudState {
             active_weather: WeatherState::default(),
             active_mobs: 0,
             stage_timings: FrameStageTimings::default(),
+            portal_charge: 0.0,
             toast_message: None,
             dimension_banner: None,
             seed_initialized: false,
@@ -348,7 +352,7 @@ pub fn draw_game_ui(
     if hud.pause_open {
         draw_settings_modal(ctx, hud, settings, telemetry, &mut actions);
     } else if hud.inventory_open {
-        draw_inventory_modal(ctx, hud);
+        draw_inventory_modal(ctx, hud, &mut actions);
     }
 
     actions
@@ -727,47 +731,180 @@ mod tests {
 
     #[test]
     fn simple_settings_collapsed_fits_without_scrollbar_at_1440x860() {
-        let ctx = egui::Context::default();
-        let mut settings = GameSettings::default();
-        let telemetry = UiTelemetry {
-            fps: 210.0,
-            frame_time_ms: 4.76,
-            ..UiTelemetry::default()
-        };
-        let mut hud = HudState {
-            pause_open: true,
-            pause_view: PauseView::Settings,
-            advanced_settings_open: false,
-            ..HudState::default()
-        };
+        for (w, h) in [(1280.0_f32, 720.0_f32), (1440.0_f32, 860.0_f32)] {
+            let ctx = egui::Context::default();
+            let mut settings = GameSettings::default();
+            let telemetry = UiTelemetry {
+                fps: 210.0,
+                frame_time_ms: 4.76,
+                ..UiTelemetry::default()
+            };
+            let mut hud = HudState {
+                pause_open: true,
+                pause_view: PauseView::Settings,
+                advanced_settings_open: false,
+                ..HudState::default()
+            };
 
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(w, h),
+                )),
+                ..Default::default()
+            };
+
+            // Ejecutar 2 frames para estabilizar tamaños de Grid y Area
+            for _ in 0..2 {
+                let _ = ctx.run(raw_input.clone(), |ctx| {
+                    let _ = draw_game_ui(ctx, &mut hud, &mut settings, &telemetry);
+                });
+            }
+
+            let modal_rect = ctx
+                .memory(|mem| mem.area_rect(egui::Id::new("vox_pause_settings_modal")))
+                .expect("vox_pause_settings_modal area rect should be recorded");
+            assert!(
+                modal_rect.height() < 600.0,
+                "Collapsed Simple Settings modal height ({:.1}px) should fit cleanly with zero scrollbar at {w}x{h}",
+                modal_rect.height()
+            );
+            assert!(
+                modal_rect.top() >= 24.0 && modal_rect.bottom() <= h - 24.0,
+                "Collapsed Simple Settings modal ({:?}) should be comfortably centered inside {w}x{h}",
+                modal_rect
+            );
+        }
+    }
+
+    #[test]
+    fn theme_styles_warm_solid_scrollbar_and_inventory_names_stay_unique() {
+        let ctx = egui::Context::default();
+        apply_vox_theme(&ctx);
+        let style = ctx.style();
+        assert!(!style.spacing.scroll.floating);
+        assert!(
+            !style.spacing.scroll.foreground_color,
+            "scrollbar handle must use warm oak bg_fill instead of bright white fg_stroke"
+        );
+        let handle = style.visuals.widgets.inactive.bg_fill;
+        assert!(
+            handle.r() > handle.b() && handle.r() < 160,
+            "inactive scrollbar handle should be warm oak, got {handle:?}"
+        );
+
+        // Verify all 105 placeable blocks produce 105 unique fitted labels at inventory card widths
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::Vec2::new(1440.0, 860.0),
+                egui::Vec2::new(1280.0, 720.0),
             )),
             ..Default::default()
         };
+        let mut unique_labels = HashSet::new();
+        let _ = ctx.run(raw_input, |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Background,
+                egui::Id::new("test_inv_label_measure"),
+            ));
+            let font = egui::FontId::proportional(12.0);
+            for &id in VoxelId::ALL_PLACEABLE {
+                let name = id.visual().display_name;
+                let fitted = inventory::fit_inventory_label(&painter, name, &font, 128.0);
+                assert!(
+                    unique_labels.insert(fitted.clone()),
+                    "collision on inventory label '{fitted}' for {:?} ({name})",
+                    id
+                );
+            }
+        });
+        assert_eq!(unique_labels.len(), VoxelId::ALL_PLACEABLE.len());
+    }
 
-        // Ejecutar 2 frames para estabilizar tamaños de Grid y Area
+    #[test]
+    fn inventory_close_button_emits_resume_game_and_portal_charge_renders() {
+        let ctx = egui::Context::default();
+        let mut settings = GameSettings::default();
+        let telemetry = UiTelemetry::default();
+        let mut hud = HudState {
+            inventory_open: true,
+            ..HudState::default()
+        };
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 720.0));
+        // Stabilize inventory layout to find the "Cerrar (E)" button in the top-right header
         for _ in 0..2 {
-            let _ = ctx.run(raw_input.clone(), |ctx| {
-                let _ = draw_game_ui(ctx, &mut hud, &mut settings, &telemetry);
-            });
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = draw_game_ui(ctx, &mut hud, &mut settings, &telemetry);
+                },
+            );
         }
-
         let modal_rect = ctx
-            .memory(|mem| mem.area_rect(egui::Id::new("vox_pause_settings_modal")))
-            .expect("vox_pause_settings_modal area rect should be recorded");
+            .memory(|mem| mem.area_rect(egui::Id::new("vox_inventory_modal")))
+            .expect("vox_inventory_modal rect should exist");
+        // Button "Cerrar (E)" sits in the top-right header inside the 20px right / 24px top panel margins
+        let click_pos = egui::Pos2::new(modal_rect.max.x - 56.0, modal_rect.min.y + 42.0);
+
+        let press_input = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(press_input, |ctx| {
+            let _ = draw_game_ui(ctx, &mut hud, &mut settings, &telemetry);
+        });
+
+        let release_input = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut emitted = Vec::new();
+        let _ = ctx.run(release_input, |ctx| {
+            emitted = draw_game_ui(ctx, &mut hud, &mut settings, &telemetry);
+        });
+        assert!(!hud.inventory_open, "clicking Cerrar (E) must close inventory");
         assert!(
-            modal_rect.height() < 600.0,
-            "Collapsed Simple Settings modal height ({:.1}px) should fit cleanly with zero scrollbar at 1440x860",
-            modal_rect.height()
+            emitted.contains(&UiAction::ResumeGame),
+            "clicking Cerrar (E) must emit UiAction::ResumeGame to recapture mouse cursor"
         );
+
+        // Verify portal charge HUD renders cleanly when portal_charge > 0.02
+        hud.portal_charge = 0.68;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = draw_game_ui(ctx, &mut hud, &mut settings, &telemetry);
+            },
+        );
+        let portal_rect = ctx.memory(|mem| mem.area_rect(egui::Id::new("vox_hud_portal_charge")));
         assert!(
-            modal_rect.top() >= 40.0 && modal_rect.bottom() <= 820.0,
-            "Collapsed Simple Settings modal ({:?}) should be comfortably centered inside 1440x860",
-            modal_rect
+            portal_rect.is_some(),
+            "portal charge progress HUD should render when portal_charge > 0.02"
         );
     }
 

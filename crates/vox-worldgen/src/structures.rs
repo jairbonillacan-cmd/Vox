@@ -1850,7 +1850,9 @@ fn stamp_umbra_portal_shrine(
         set_inside(chunk, base_x, base_y, base_z, cx + px, ground + 3, cz + pz, VoxelId::CHISELED_STONE);
         set_inside(chunk, base_x, base_y, base_z, cx + px, ground + 4, cz + pz, VoxelId::BRAZIER_FIRE);
     }
-    for &(qx, qz) in &[(-6, 0), (6, 0), (0, -6), (0, 6)] {
+    // Flank the X sides (`±6, 0`) and frame the north/south cyan-rune approach off-axis (`±3, ±6`)
+    // so the central `dx = 0` walkway straight into `PORTAL_UMBRA_CORE` stays 100% unobstructed!
+    for &(qx, qz) in &[(-6, 0), (6, 0), (-3, -6), (3, -6), (-3, 6), (3, 6)] {
         set_inside(chunk, base_x, base_y, base_z, cx + qx, ground + 2, cz + qz, VoxelId::UMBRA_CRYSTAL);
         set_inside(chunk, base_x, base_y, base_z, cx + qx, ground + 3, cz + qz, VoxelId::UMBRA_CRYSTAL);
     }
@@ -1895,10 +1897,10 @@ fn stamp_explorers_outpost(
     cx: i64,
     cz: i64,
 ) {
-    if base_x + CHUNK_SIZE as i64 <= cx - 10
-        || base_x > cx + 10
-        || base_z + CHUNK_SIZE as i64 <= cz - 10
-        || base_z > cz + 10
+    if base_x + CHUNK_SIZE as i64 <= cx - 12
+        || base_x > cx + 12
+        || base_z + CHUNK_SIZE as i64 <= cz - 12
+        || base_z > cz + 12
     {
         return;
     }
@@ -1908,43 +1910,64 @@ fn stamp_explorers_outpost(
         return;
     }
 
-    // 1. Stone & Cobblestone Foundation Terrace (`11×11`, `dx, dz in -5..=5`) + Side Campfire Patio (`dx = 6..=8`)
-    for dz in -5i64..=5 {
-        for dx in -5i64..=8 {
+    // 1. Stone & Cobblestone Foundation Terrace (`11×11`, `dx, dz in -5..=5`)
+    //    + Sunlit Front-East Meadow Patio (`dx = 2..=8, dz = 5..=8` & east corner `dx = 5..=8, dz = 1..=4`)
+    //    + Gently graded outer sunlit meadow apron (`dz = 9..=10` / `dx = 9..=10`) so slopes never bury the patio!
+    for dz in -5i64..=10 {
+        for dx in -5i64..=10 {
             let wx = cx + dx;
             let wz = cz + dz;
-            let in_cabin_footprint = (-4..=4).contains(&dx) && dz.abs() <= 4;
-            let in_campfire_patio = dx >= 5 && dz.abs() <= 3;
-            if !in_cabin_footprint && !in_campfire_patio && dx.abs() > 5 {
-                continue;
-            }
-            let col_h = evaluate_surface_height(seed, wx, wz);
-            let min_y = (col_h - 4).min(ground - 5);
-            for wy in min_y..=ground {
-                let mat = if wy == ground && in_cabin_footprint {
-                    if (dx + dz) & 1 == 0 {
-                        VoxelId::OAK_PLANKS
-                    } else {
-                        VoxelId::BIRCH_PLANKS
-                    }
-                } else if wy == ground && in_campfire_patio {
-                    if ((wx + wz) & 1) == 0 {
+            let in_cabin_footprint = (-4..=4).contains(&dx) && (-4..=4).contains(&dz);
+            let in_cabin_terrace = (-5..=5).contains(&dx) && (-5..=5).contains(&dz);
+            let in_front_patio = (2..=8).contains(&dx) && (5..=8).contains(&dz);
+            let in_east_patio = (5..=8).contains(&dx) && (1..=4).contains(&dz);
+            let in_campfire_patio = in_front_patio || in_east_patio;
+
+            if in_cabin_terrace || in_campfire_patio {
+                let col_h = evaluate_surface_height(seed, wx, wz);
+                let min_y = (col_h - 4).min(ground - 5);
+                for wy in min_y..=ground {
+                    let mat = if wy == ground && in_cabin_footprint {
+                        if (dx + dz) & 1 == 0 {
+                            VoxelId::OAK_PLANKS
+                        } else {
+                            VoxelId::BIRCH_PLANKS
+                        }
+                    } else if wy == ground && in_campfire_patio {
+                        if ((wx + wz) & 1) == 0 {
+                            VoxelId::COBBLESTONE
+                        } else {
+                            VoxelId::STONE_BRICKS
+                        }
+                    } else if (wx + wz + wy) % 5 == 0 {
+                        VoxelId::CRACKED_BRICKS
+                    } else if (wx + wz) & 1 == 0 {
                         VoxelId::COBBLESTONE
                     } else {
                         VoxelId::STONE_BRICKS
+                    };
+                    set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                }
+                // Clear air cleanly above ground floor & sunlit patio
+                for wy in (ground + 1)..=(ground + 15) {
+                    set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::AIR);
+                }
+            } else if dz >= 1 && dx >= -4 {
+                // Smoothly grade any higher hillside right outside the sunlit front/east patio edge
+                // so the outdoor campfire, seating & front doorway are never hidden behind a dirt bank.
+                let ring_dist = (dx - 8).max(dz - 8).max(0);
+                let in_front_approach = (-4..=9).contains(&dx) && (6..=10).contains(&dz);
+                let in_east_apron = (9..=10).contains(&dx) && (1..=10).contains(&dz);
+                if in_front_approach || in_east_apron {
+                    let max_apron_y = ground + ring_dist.saturating_sub(1).min(1);
+                    let col_h = evaluate_surface_height(seed, wx, wz);
+                    if col_h > max_apron_y {
+                        set_inside(chunk, base_x, base_y, base_z, wx, max_apron_y, wz, VoxelId::GRASS_LUSH);
+                        for wy in (max_apron_y + 1)..=(col_h.max(ground + 12)) {
+                            set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::AIR);
+                        }
                     }
-                } else if (wx + wz + wy) % 5 == 0 {
-                    VoxelId::CRACKED_BRICKS
-                } else if (wx + wz) & 1 == 0 {
-                    VoxelId::COBBLESTONE
-                } else {
-                    VoxelId::STONE_BRICKS
-                };
-                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
-            }
-            // Clear air above ground floor
-            for wy in (ground + 1)..=(ground + 15) {
-                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::AIR);
+                }
             }
         }
     }
@@ -2058,12 +2081,32 @@ fn stamp_explorers_outpost(
     }
     set_inside(chunk, base_x, base_y, base_z, cx, ground + 15, cz, VoxelId::LANTERN_WARM);
 
-    // 5. Welcoming Outdoor Campfire Hearth + Supply Crates on the Side Stone Patio (`cx + 6, cz`)!
-    set_inside(chunk, base_x, base_y, base_z, cx + 6, ground + 1, cz, VoxelId::CAMPFIRE);
+    // 5. Welcoming Outdoor Campfire Hearth, Log Seating, Sheltered Bookshelf & Supply Crates
+    //    positioned clearly on the sunlit front-east meadow edge (`dz = +5..=+8`), never hidden behind walls!
+    set_inside(chunk, base_x, base_y, base_z, cx + 5, ground + 1, cz + 6, VoxelId::CAMPFIRE);
     for &(ox, oz) in &[(-1, 0), (1, 0), (0, -1), (0, 1)] {
-        set_inside(chunk, base_x, base_y, base_z, cx + 6 + ox, ground, cz + oz, VoxelId::COBBLESTONE);
+        set_inside(
+            chunk,
+            base_x,
+            base_y,
+            base_z,
+            cx + 5 + ox,
+            ground,
+            cz + 6 + oz,
+            VoxelId::COBBLESTONE,
+        );
     }
+    // Cozy timber seating framing the campfire without obstructing front/SE sightlines
+    set_inside(chunk, base_x, base_y, base_z, cx + 6, ground + 1, cz + 4, VoxelId::OAK_LOG);
+    set_inside(chunk, base_x, base_y, base_z, cx + 7, ground + 1, cz + 4, VoxelId::OAK_LOG);
+    set_inside(chunk, base_x, base_y, base_z, cx + 3, ground + 1, cz + 6, VoxelId::OAK_LOG);
+    // Outdoor field-journal bookshelf & supply crates tucked beside the SE wall + front porch
+    set_inside(chunk, base_x, base_y, base_z, cx + 5, ground + 1, cz + 3, VoxelId::BOOKSHELF);
+    set_inside(chunk, base_x, base_y, base_z, cx + 6, ground + 1, cz + 2, VoxelId::WOOD_CRATE);
     set_inside(chunk, base_x, base_y, base_z, cx + 7, ground + 1, cz + 2, VoxelId::WOOD_CRATE);
-    set_inside(chunk, base_x, base_y, base_z, cx + 7, ground + 1, cz - 2, VoxelId::OAK_LOG);
-    set_inside(chunk, base_x, base_y, base_z, cx + 7, ground + 2, cz - 2, VoxelId::TORCH_EMISSIVE);
+    set_inside(chunk, base_x, base_y, base_z, cx + 6, ground + 2, cz + 2, VoxelId::WOOD_CRATE);
+    set_inside(chunk, base_x, base_y, base_z, cx - 3, ground + 1, cz + 5, VoxelId::WOOD_CRATE);
+    // Warm patio corner torch post on the far eastern edge
+    set_inside(chunk, base_x, base_y, base_z, cx + 8, ground + 1, cz + 5, VoxelId::OAK_LOG);
+    set_inside(chunk, base_x, base_y, base_z, cx + 8, ground + 2, cz + 5, VoxelId::TORCH_EMISSIVE);
 }

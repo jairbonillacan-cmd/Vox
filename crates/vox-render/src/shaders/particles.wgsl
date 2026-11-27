@@ -5,6 +5,7 @@
     FrameUniforms,
     eval_atmosphere_state,
     apply_unified_fog,
+    DIM_OVERWORLD,
 }
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -136,6 +137,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var hdr_col = in.color_rgba.rgb;
     var alpha = in.color_rgba.a * near_fade;
 
+    // Modulate weather particle ambient by day + moonlight + surface mask so rain/snow/sand NEVER glow at midnight or in caves!
+    let p_surface = select(1.0, smoothstep(-24.0, 4.0, in.world_pos.y), atm.dim_id == DIM_OVERWORLD);
+    let day_moon = clamp(atm.light_energy + atm.moon_energy * 0.24, 0.0, 1.0) * p_surface;
+    let p_amb_scale = 0.025 + 0.975 * day_moon;
+
     if in.kind == KIND_RAIN {
         // Crisp tapered raindrop streak
         let across = exp(-p.x * p.x * 5.2);
@@ -144,8 +150,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if mask < 0.03 {
             discard;
         }
-        let sky_lit = (atm.sky_hemi * 1.45 + atm.sun_color * 0.25 + vec3<f32>(0.18, 0.24, 0.34));
-        hdr_col = mix(in.color_rgba.rgb, vec3<f32>(0.84, 0.92, 1.0), 0.45) * sky_lit * (1.25 + atm.lightning_flash * 1.6);
+        let sky_lit = (atm.sky_hemi * 1.45 + atm.sun_color * 0.25 + atm.moon_color * 0.45) * p_surface
+            + vec3<f32>(0.18, 0.24, 0.34) * p_amb_scale;
+        hdr_col = mix(in.color_rgba.rgb, vec3<f32>(0.84, 0.92, 1.0), 0.45) * sky_lit * (1.15 + atm.lightning_flash * 1.25);
         alpha *= mask * 0.78;
     } else if in.kind == KIND_SNOW {
         // Crisp delicate crystalline snowflake (star-faceted, never blurry bokeh)
@@ -156,7 +163,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if mask < 0.04 {
             discard;
         }
-        let lit = atm.sky_hemi * 1.35 + atm.sun_color * 0.38 + vec3<f32>(0.22, 0.25, 0.32);
+        let lit = (atm.sky_hemi * 1.35 + atm.sun_color * 0.38 + atm.moon_color * 0.52) * p_surface
+            + vec3<f32>(0.22, 0.25, 0.32) * p_amb_scale;
         hdr_col = in.color_rgba.rgb * lit * 1.22;
         alpha *= mask * 0.84;
     } else if in.kind == KIND_SAND {
@@ -167,7 +175,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if mask < 0.03 {
             discard;
         }
-        let lit = atm.sky_hemi * 1.15 + atm.sun_color * 0.48 + vec3<f32>(0.18, 0.12, 0.06);
+        let lit = (atm.sky_hemi * 1.15 + atm.sun_color * 0.48 + atm.moon_color * 0.32) * p_surface
+            + vec3<f32>(0.18, 0.12, 0.06) * p_amb_scale;
         hdr_col = in.color_rgba.rgb * lit;
         alpha *= mask * 0.66;
     } else if in.kind == KIND_DEBRIS {
@@ -175,7 +184,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let bevel = 1.0 - smoothstep(0.68, 1.0, max(abs(p.x), abs(p.y)));
         let shade_n = normalize(vec3<f32>(p.x * 0.45, 0.65 - p.y * 0.35, 0.6));
         let ndl = clamp(dot(shade_n, atm.eff_sun) * 0.65 + 0.35, 0.2, 1.0);
-        let lit = atm.sun_color * ndl * 0.85 + mix(atm.ground_bounce, atm.sky_hemi, 0.6) * 0.85;
+        let lit = (atm.sun_color * ndl * 0.85 + atm.moon_color * 0.55) * p_surface
+            + mix(atm.ground_bounce, atm.sky_hemi, 0.6) * 0.85;
         hdr_col = in.color_rgba.rgb * lit * (0.72 + 0.28 * bevel);
         alpha = clamp(alpha, 0.85, 1.0);
     } else if in.kind == KIND_FIREFLY {
@@ -213,6 +223,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         frame.volumetric_params,
         frame.weather_params,
         frame.env_params,
+        frame.underwater_params,
+        frame.camera_pos.w,
+        0.0,
         1.0,
         is_iso,
     );

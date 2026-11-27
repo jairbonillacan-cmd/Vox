@@ -152,6 +152,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             frame.volumetric_params,
             frame.weather_params,
             frame.env_params,
+            frame.underwater_params,
+            t,
+            0.0,
             1.0,
             is_iso,
         );
@@ -175,7 +178,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let roughness = clamp(pbr.r, 0.06, 0.65);
 
     var shadow = 1.0;
-    if frame.render_flags.x > 0.5 && dist < 120.0 && atm.light_energy > 0.01 {
+    if frame.render_flags.x > 0.5 && dist < 120.0 && atm.direct_sun_energy > 0.01 {
         let hit_res = trace_brickmap_shadow(in.world_pos + n * 0.06, atm.eff_sun, 40, 110.0);
         if hit_res.x < 0.5 {
             shadow = 0.25;
@@ -185,7 +188,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var indirect = mix(atm.ground_bounce, atm.sky_hemi, n.y * 0.5 + 0.5) * 0.72;
     if frame.render_flags.w > 0.5 && probe_grid.origin_probes.w != 0 {
         let rtgi = sample_rtgi_probes(in.world_pos, n, frame.render_flags.w);
-        indirect = mix(indirect, rtgi.irradiance * 0.8 + atm.sky_hemi * rtgi.sky_vis * 0.16, rtgi.confidence);
+        indirect = mix(indirect, rtgi.irradiance * 0.85 + atm.sky_hemi * rtgi.sky_vis * 0.16, rtgi.confidence);
     }
 
     let refl_dir = reflect(-v_to_cam, n);
@@ -205,10 +208,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let spec_pow = mix(220.0, 24.0, roughness * roughness);
     let spec = pow(max(dot(n, h), 0.0), spec_pow) * 1.9 * shadow;
 
-    // Frame pixels (high tex_alpha) read as solid leaded rim; interior pane shows Fresnel sky reflection sheen
+    // Frame pixels (high tex_alpha) read as solid leaded rim; clear glass (`96u`) stays crystal-clear with delicate Fresnel sheen
+    let is_clear_glass = in.tex_layer == 96u;
     let is_pane = 1.0 - smoothstep(0.65, 0.88, tex_alpha);
-    let diffuse_lit = albedo * (atm.sun_color * ndl * shadow * 0.95 + indirect) * in.ao;
-    let pane_sheen = sky_refl * fresnel * (0.62 + atm.wetness * 0.25) * is_pane;
+    let moon_lit = atm.moon_color * (0.20 + 0.80 * max(dot(n, atm.moon_dir), 0.0));
+    let diffuse_lit = albedo * (atm.sun_color * ndl * shadow * 0.95 + moon_lit + indirect) * in.ao;
+    let sheen_strength = select(0.56 + atm.wetness * 0.22, 0.22 + atm.wetness * 0.14, is_clear_glass);
+    let pane_sheen = sky_refl * fresnel * sheen_strength * is_pane;
     let lit = diffuse_lit + pane_sheen + atm.sun_color * spec * (0.45 + 0.55 * is_pane);
 
     let final_hdr = apply_unified_fog(
@@ -222,10 +228,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         frame.volumetric_params,
         frame.weather_params,
         frame.env_params,
+        frame.underwater_params,
+        t,
+        0.15,
         1.0,
         is_iso,
     );
 
-    let out_alpha = clamp(tex_alpha + fresnel * 0.42 * is_pane + min(spec * 0.35, 0.35), 0.14, 0.96);
+    let fres_alpha_w = select(0.36, 0.18, is_clear_glass);
+    let min_alpha = select(0.16, 0.08, is_clear_glass);
+    let out_alpha = clamp(tex_alpha + fresnel * fres_alpha_w * is_pane + min(spec * 0.26, 0.26), min_alpha, 0.96);
     return vec4<f32>(final_hdr, out_alpha);
 }

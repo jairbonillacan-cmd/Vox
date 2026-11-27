@@ -14,6 +14,7 @@ struct FrameUniforms {
     volumetric_params: vec4<f32>, // x = vol_strength, y = vol_steps, z = sea_level, w = cloud_height
     weather_params: vec4<f32>,    // x = weather_kind (0..5), y = intensity, z = wetness, w = lightning_flash
     env_params: vec4<f32>,        // x = dimension_id (0..2), y = wind_strength, z = fog_density, w = fov_y_rad
+    underwater_params: vec4<f32>, // x = underwater_kind (0=dry, 1=clear, 2=swamp), y = eye_depth_m, z = 0, w = 0
 }
 
 struct AtmosphereState {
@@ -29,8 +30,12 @@ struct AtmosphereState {
     deep_sunset: f32,
     night: f32,
     light_energy: f32,
+    direct_sun_energy: f32,
     eff_sun: vec3<f32>,
     sun_color: vec3<f32>,
+    moon_dir: vec3<f32>,
+    moon_color: vec3<f32>,
+    moon_energy: f32,
     sky_hemi: vec3<f32>,
     ground_bounce: vec3<f32>,
     beam_tint: vec3<f32>,
@@ -106,23 +111,28 @@ fn eval_atmosphere_state(
     st.eff_sun = normalize(vec3<f32>(sun.x, max(sun.y, 0.11), sun.z));
 
     let w_sun_att = weather_dim_factor(weather_kind, intensity);
-    let lightning_amb = vec3<f32>(0.78, 0.88, 1.25) * lightning * 1.15;
+    // Localized moody lightning ambient: crisp subtle electric kick without washing the whole world white!
+    let lightning_amb = vec3<f32>(0.30, 0.38, 0.62) * lightning * 0.44;
+    st.moon_dir = vec3<f32>(0.0, 1.0, 0.0);
+    st.moon_color = vec3<f32>(0.0);
+    st.moon_energy = 0.0;
 
     if dim_id == DIM_AETHERIUM {
         // Aetherium: eternal luminous sky sanctuary with crisp pearlescent sun & cerulean bounce
         let aether_day = max(day, 0.72);
         st.light_energy = aether_day;
+        st.direct_sun_energy = aether_day;
         let aether_sun = mix(
             vec3<f32>(2.95, 2.86, 2.52),
             vec3<f32>(3.45, 2.32, 1.48),
             max(golden, deep_sunset) * 0.65
         );
-        st.sun_color = aether_sun * aether_day * w_sun_att + lightning_amb * 0.45;
+        st.sun_color = aether_sun * aether_day * w_sun_att + lightning_amb * 0.35;
         st.sky_hemi = mix(
             vec3<f32>(0.34, 0.66, 0.94),
             vec3<f32>(0.42, 0.54, 0.72),
             intensity * 0.45
-        ) * aether_day + lightning_amb * 0.35;
+        ) * aether_day + lightning_amb * 0.25;
         st.ground_bounce = vec3<f32>(0.38, 0.52, 0.68) * aether_day; // Glowing cloud-sea under-bounce!
         st.beam_tint = mix(vec3<f32>(0.92, 1.12, 1.24), vec3<f32>(1.55, 1.24, 0.78), golden * 0.6);
         return st;
@@ -131,31 +141,46 @@ fn eval_atmosphere_state(
     if dim_id == DIM_UMBRA {
         // Umbra: brooding obsidian-crimson vaulted underrealm with violet/cyan abyssal ambient
         st.light_energy = 0.28;
+        st.direct_sun_energy = 0.28;
         st.eff_sun = normalize(vec3<f32>(0.32, 0.84, -0.44));
-        st.sun_color = vec3<f32>(0.42, 0.15, 0.24) * (1.0 + lightning * 1.4) + vec3<f32>(0.38, 0.24, 0.52) * lightning;
-        st.sky_hemi = vec3<f32>(0.082, 0.044, 0.118) + vec3<f32>(0.055, 0.014, 0.022) + vec3<f32>(0.34, 0.22, 0.52) * lightning * 0.65;
+        st.sun_color = vec3<f32>(0.42, 0.15, 0.24) * (1.0 + lightning * 0.9) + vec3<f32>(0.28, 0.18, 0.44) * lightning;
+        st.sky_hemi = vec3<f32>(0.082, 0.044, 0.118) + vec3<f32>(0.055, 0.014, 0.022) + vec3<f32>(0.24, 0.16, 0.42) * lightning * 0.45;
         st.ground_bounce = vec3<f32>(0.036, 0.072, 0.088) + vec3<f32>(0.095, 0.024, 0.018);
         st.beam_tint = vec3<f32>(0.78, 0.22, 0.36);
         return st;
     }
 
-    // Overworld
-    let light_energy = max(day, deep_sunset * 0.84);
+    // Overworld: separate twilight sky/horizon energy from direct solar elevation fade so
+    // sunset (`18.5h`, `sun.y < 0`) fades hard sunlight/shadows smoothly while preserving warm twilight sky glow!
+    let twilight_energy = max(day, deep_sunset * 0.84);
+    let direct_sun_fade = smoothstep(-0.06, 0.06, sun.y);
+    let light_energy = twilight_energy;
+    let direct_sun_energy = twilight_energy * direct_sun_fade;
     st.light_energy = light_energy;
+    st.direct_sun_energy = direct_sun_energy;
+
+    // Subtle cool silver-blue directional moonlight when sun sets (`night > 0.05`)
+    let moon_raw = normalize(-sun);
+    let moon_dir = normalize(vec3<f32>(moon_raw.x, max(moon_raw.y, 0.14), moon_raw.z));
+    let moon_vis = smoothstep(0.05, 0.42, night) * smoothstep(-0.04, 0.12, moon_raw.y);
+    let moon_energy = moon_vis * w_sun_att;
+    st.moon_dir = moon_dir;
+    st.moon_energy = moon_energy;
+    st.moon_color = vec3<f32>(0.24, 0.35, 0.58) * moon_energy;
 
     let golden_sun_col = mix(vec3<f32>(3.65, 1.98, 0.78), vec3<f32>(3.92, 1.66, 0.86), is_evening);
     var sun_col = mix(vec3<f32>(2.78, 2.52, 2.16), golden_sun_col, golden);
-    sun_col = mix(sun_col, vec3<f32>(4.15, 1.38, 0.62), deep_sunset * 0.88) * light_energy;
+    sun_col = mix(sun_col, vec3<f32>(4.15, 1.38, 0.62), deep_sunset * 0.88) * direct_sun_energy;
 
     // Weather sun tint modulation
     if weather_kind == WEATHER_SANDSTORM {
-        sun_col = mix(sun_col, vec3<f32>(2.45, 1.42, 0.68) * light_energy, intensity * 0.72);
+        sun_col = mix(sun_col, vec3<f32>(2.45, 1.42, 0.68) * direct_sun_energy, intensity * 0.72);
     } else if weather_kind == WEATHER_SNOW {
-        sun_col = mix(sun_col, vec3<f32>(2.10, 2.26, 2.48) * light_energy, intensity * 0.52);
+        sun_col = mix(sun_col, vec3<f32>(2.10, 2.26, 2.48) * direct_sun_energy, intensity * 0.52);
     } else if weather_kind == WEATHER_RAIN || weather_kind == WEATHER_THUNDERSTORM {
-        sun_col = mix(sun_col, vec3<f32>(1.45, 1.65, 2.02) * light_energy, intensity * 0.55);
+        sun_col = mix(sun_col, vec3<f32>(1.45, 1.65, 2.02) * direct_sun_energy, intensity * 0.55);
     }
-    st.sun_color = sun_col * w_sun_att + lightning_amb * 0.55;
+    st.sun_color = sun_col * w_sun_att + lightning_amb * 0.52;
 
     let sky_hemi_golden = mix(vec3<f32>(0.22, 0.36, 0.70), vec3<f32>(0.22, 0.24, 0.64), is_evening);
     var sky_hemi_lit = mix(vec3<f32>(0.22, 0.38, 0.72), sky_hemi_golden, golden);
@@ -163,13 +188,15 @@ fn eval_atmosphere_state(
     if weather_kind == WEATHER_OVERCAST || weather_kind == WEATHER_RAIN {
         sky_hemi_lit = mix(sky_hemi_lit, vec3<f32>(0.26, 0.31, 0.38), intensity * 0.72);
     } else if weather_kind == WEATHER_THUNDERSTORM {
-        sky_hemi_lit = mix(sky_hemi_lit, vec3<f32>(0.13, 0.16, 0.24), intensity * 0.82);
+        sky_hemi_lit = mix(sky_hemi_lit, vec3<f32>(0.11, 0.14, 0.22), intensity * 0.86);
     } else if weather_kind == WEATHER_SNOW {
         sky_hemi_lit = mix(sky_hemi_lit, vec3<f32>(0.48, 0.56, 0.68), intensity * 0.68);
     } else if weather_kind == WEATHER_SANDSTORM {
         sky_hemi_lit = mix(sky_hemi_lit, vec3<f32>(0.58, 0.40, 0.22), intensity * 0.78);
     }
-    st.sky_hemi = mix(vec3<f32>(0.018, 0.034, 0.076), sky_hemi_lit, light_energy) + lightning_amb * 0.55;
+    // Readable moody silver-indigo night ambient (never pitch-black `#030303`!)
+    let night_sky_hemi = vec3<f32>(0.028, 0.048, 0.098) * (0.65 + 0.55 * moon_energy);
+    st.sky_hemi = mix(night_sky_hemi, sky_hemi_lit, light_energy) + lightning_amb * 0.28;
 
     var ground_bounce_lit = mix(vec3<f32>(0.15, 0.14, 0.11), vec3<f32>(0.22, 0.14, 0.11), golden);
     ground_bounce_lit = mix(ground_bounce_lit, vec3<f32>(0.24, 0.09, 0.16), deep_sunset * 0.85);
@@ -178,7 +205,8 @@ fn eval_atmosphere_state(
     } else if weather_kind == WEATHER_SNOW {
         ground_bounce_lit = mix(ground_bounce_lit, vec3<f32>(0.28, 0.32, 0.38), intensity * 0.60);
     }
-    st.ground_bounce = mix(vec3<f32>(0.010, 0.016, 0.030), ground_bounce_lit, light_energy) + lightning_amb * 0.18;
+    let night_ground_bounce = vec3<f32>(0.016, 0.026, 0.048) * (0.65 + 0.55 * moon_energy);
+    st.ground_bounce = mix(night_ground_bounce, ground_bounce_lit, light_energy) + lightning_amb * 0.12;
 
     var beam_tint = mix(vec3<f32>(0.84, 0.94, 1.02), vec3<f32>(1.48, 0.94, 0.46), golden);
     beam_tint = mix(beam_tint, vec3<f32>(1.56, 0.56, 0.46), deep_sunset * 0.82);
@@ -230,6 +258,12 @@ fn eval_stars_and_aurora(dir: vec3<f32>, night_factor: f32, time_sec: f32) -> ve
     return col * night_factor;
 }
 
+fn eval_lightning_dir(time_sec: f32) -> vec3<f32> {
+    let cell = floor(time_sec * 0.25);
+    let az = -0.78 + (hash31(vec3<f32>(cell, 13.7, 4.1)) - 0.5) * 1.4;
+    return normalize(vec3<f32>(cos(az) * 0.86, 0.38, sin(az) * 0.86));
+}
+
 fn apply_weather_sky_mood(
     sky_in: vec3<f32>,
     dir: vec3<f32>,
@@ -246,7 +280,7 @@ fn apply_weather_sky_mood(
 
     let up = clamp(dir.y, 0.0, 1.0);
     var col = sky_in;
-    let l_scale = 0.08 + 0.92 * day_energy;
+    let l_scale = 0.035 + 0.965 * day_energy;
 
     if weather_kind == WEATHER_OVERCAST {
         let deck = mix(vec3<f32>(0.44, 0.50, 0.58), vec3<f32>(0.24, 0.30, 0.38), pow(up, 0.6)) * l_scale;
@@ -255,10 +289,18 @@ fn apply_weather_sky_mood(
         let rain_sky = mix(vec3<f32>(0.28, 0.34, 0.42), vec3<f32>(0.11, 0.15, 0.22), pow(up, 0.55)) * l_scale;
         col = mix(col, rain_sky, intensity * 0.80);
     } else if weather_kind == WEATHER_THUNDERSTORM {
-        let storm_deck = mix(vec3<f32>(0.085, 0.105, 0.165), vec3<f32>(0.024, 0.032, 0.068), pow(up, 0.52)) * l_scale;
-        let cloud_billow = 0.5 + 0.5 * sin(dir.x * 7.5 + time_sec * 0.25) * cos(dir.z * 6.5 - time_sec * 0.18);
-        let sheet_lightning = vec3<f32>(1.85, 2.15, 3.25) * lightning * (0.48 + 0.92 * cloud_billow) * smoothstep(-0.08, 0.55, dir.y);
-        col = mix(col, storm_deck, intensity * 0.93) + sheet_lightning;
+        // Brooding slate-indigo storm sky; localize lightning into a dramatic directional flash cell + bolt streak!
+        let storm_deck = mix(vec3<f32>(0.064, 0.082, 0.142), vec3<f32>(0.016, 0.024, 0.054), pow(up, 0.52)) * l_scale;
+        let flash_dir = eval_lightning_dir(time_sec);
+        let flash_cos = max(dot(dir, flash_dir), 0.0);
+        let cloud_billow = 0.5 + 0.5 * sin(dir.x * 8.5 + time_sec * 0.25) * cos(dir.z * 7.5 - time_sec * 0.18);
+        let flash_cell = (pow(flash_cos, 7.0) * 0.88 + pow(flash_cos, 34.0) * 1.95) * (0.55 + 0.45 * cloud_billow);
+        let bolt_x = (dir.x - flash_dir.x) + sin(dir.y * 34.0 + time_sec * 4.0) * 0.014;
+        let bolt_z = (dir.z - flash_dir.z) + cos(dir.y * 29.0 - time_sec * 3.0) * 0.014;
+        let bolt_dist = length(vec2<f32>(bolt_x, bolt_z));
+        let bolt_streak = smoothstep(0.022, 0.003, bolt_dist) * smoothstep(0.02, 0.14, dir.y) * smoothstep(0.68, 0.28, dir.y) * 2.4;
+        let sheet_lightning = vec3<f32>(1.15, 1.42, 2.35) * lightning * (flash_cell + bolt_streak + 0.04 * smoothstep(0.05, 0.55, dir.y));
+        col = mix(col, storm_deck, intensity * 0.94) + sheet_lightning;
     } else if weather_kind == WEATHER_SNOW {
         let snow_sky = mix(vec3<f32>(0.72, 0.80, 0.90), vec3<f32>(0.46, 0.56, 0.72), pow(up, 0.62)) * l_scale;
         col = mix(col, snow_sky, intensity * 0.78);
@@ -270,7 +312,9 @@ fn apply_weather_sky_mood(
     }
 
     if lightning > 0.001 && weather_kind != WEATHER_THUNDERSTORM {
-        col += vec3<f32>(0.95, 1.10, 1.60) * lightning * 0.45;
+        let flash_dir = eval_lightning_dir(time_sec);
+        let flash_cos = max(dot(dir, flash_dir), 0.0);
+        col += vec3<f32>(0.75, 0.92, 1.48) * lightning * (0.08 + pow(flash_cos, 6.0) * 0.75);
     }
     return col;
 }
@@ -298,10 +342,21 @@ fn eval_sky_hdr(
         let horizon_aether = mix(vec3<f32>(0.68, 0.90, 1.06), vec3<f32>(1.18, 0.94, 0.72), golden * 0.55);
         var sky = mix(horizon_aether, zenith_aether, pow(up, 0.52));
 
-        // Glowing sunlit cloud sea below horizon (`dir.y < 0`)
-        let below = smoothstep(0.06, -0.32, dir.y);
-        let cloud_wave = 0.5 + 0.5 * sin(dir.x * 12.0 + time_sec * 0.18) * cos(dir.z * 10.0 - time_sec * 0.14);
-        let cloud_sea = mix(vec3<f32>(0.82, 0.92, 1.06), vec3<f32>(1.28, 1.24, 1.18), cloud_wave * 0.55 + 0.35);
+        // Luminous lower cloud-sea depth gradient below horizon: warm-pearl mist transitioning into pale-azure abyss
+        let below = smoothstep(0.06, -0.26, dir.y);
+        let down_depth = clamp(-dir.y, 0.0, 1.0);
+        let cloud_wave = 0.5 + 0.5 * sin(dir.x * 11.0 + time_sec * 0.16) * cos(dir.z * 9.5 - time_sec * 0.13);
+        let upper_pearl = mix(
+            vec3<f32>(0.88, 0.96, 1.06),
+            vec3<f32>(1.16, 1.12, 1.04),
+            cloud_wave * 0.45 + golden * 0.35
+        );
+        let deep_azure = mix(
+            vec3<f32>(0.32, 0.58, 0.92),
+            vec3<f32>(0.54, 0.74, 0.98),
+            cloud_wave * 0.42
+        );
+        let cloud_sea = mix(upper_pearl, deep_azure, pow(down_depth, 0.62));
         sky = mix(sky, cloud_sea, below);
 
         // Radiant celestial sun corona & shimmering high-altitude starlight motes
@@ -476,6 +531,99 @@ fn eval_cloud_shadow_factor(
     return mix(1.0, 0.66, density);
 }
 
+fn eval_underwater_fog_color(
+    view_dir: vec3<f32>,
+    sun: vec3<f32>,
+    weather_params: vec4<f32>,
+    env_params: vec4<f32>,
+    underwater_params: vec4<f32>,
+) -> vec3<f32> {
+    let atm = eval_atmosphere_state(sun, weather_params, env_params);
+    let is_swamp = underwater_params.x > 1.5;
+    let eye_depth = clamp(underwater_params.y, 0.0, 48.0);
+    let up_t = clamp(view_dir.y * 0.5 + 0.5, 0.0, 1.0);
+    let depth_att = exp(-eye_depth * select(0.052, 0.105, is_swamp));
+    let light_scale = clamp(atm.light_energy + atm.moon_energy * 0.14, 0.0, 1.0);
+
+    var shallow_col = select(
+        vec3<f32>(0.048, 0.34, 0.44),
+        vec3<f32>(0.040, 0.132, 0.068),
+        is_swamp
+    );
+    var deep_col = select(
+        vec3<f32>(0.008, 0.064, 0.140),
+        vec3<f32>(0.012, 0.042, 0.022),
+        is_swamp
+    );
+    if atm.dim_id == DIM_AETHERIUM {
+        shallow_col = vec3<f32>(0.095, 0.48, 0.62);
+        deep_col = vec3<f32>(0.020, 0.145, 0.295);
+    } else if atm.dim_id == DIM_UMBRA {
+        shallow_col = vec3<f32>(0.048, 0.026, 0.105);
+        deep_col = vec3<f32>(0.014, 0.008, 0.036);
+    }
+
+    let base_col = mix(deep_col, shallow_col, pow(up_t, 0.85));
+    let dim_lit = select(0.025 + 0.975 * light_scale, 0.85, atm.dim_id == DIM_UMBRA);
+    return base_col * dim_lit * (0.26 + 0.74 * depth_att);
+}
+
+fn apply_underwater_medium(
+    lit_in: vec3<f32>,
+    world_pos: vec3<f32>,
+    cam_pos: vec3<f32>,
+    view_dir: vec3<f32>,
+    dist: f32,
+    sun: vec3<f32>,
+    weather_params: vec4<f32>,
+    env_params: vec4<f32>,
+    underwater_params: vec4<f32>,
+    time_sec: f32,
+    caustic_up: f32,
+) -> vec3<f32> {
+    let atm = eval_atmosphere_state(sun, weather_params, env_params);
+    let is_swamp = underwater_params.x > 1.5;
+    let eye_depth = clamp(underwater_params.y, 0.0, 48.0);
+    let surface_y = cam_pos.y + eye_depth;
+
+    // If a surface sits above the waterline while camera is submerged, absorb only the underwater ray segment
+    var water_dist = dist;
+    if world_pos.y > surface_y + 0.05 && view_dir.y > 0.01 {
+        water_dist = min(dist, max((surface_y - cam_pos.y) / max(view_dir.y, 0.02), 0.0));
+    }
+
+    var col = lit_in;
+    // Subtle animated depth-attenuated seabed caustic tint on upward-facing submerged geometry
+    if caustic_up > 0.01 && !is_swamp && world_pos.y <= surface_y + 0.25 {
+        let sub_y = max(surface_y - world_pos.y, 0.0);
+        let proj = world_pos.xz - atm.eff_sun.xz * (sub_y / max(atm.eff_sun.y, 0.30)) * 0.28;
+        let c1 = sin(proj.x * 1.45 + proj.y * 0.95 + time_sec * 1.65)
+            * cos(proj.x * 0.85 - proj.y * 1.55 - time_sec * 1.35);
+        let c2 = sin(proj.x * 2.35 - proj.y * 1.95 - time_sec * 1.90)
+            * cos(proj.x * 1.75 + proj.y * 2.25 + time_sec * 1.45);
+        let ridge = pow(clamp(1.0 - abs(c1 + c2 * 0.65), 0.0, 1.0), 3.4);
+        let c_depth_att = exp(-sub_y * 0.105) * (1.0 - smoothstep(14.0, 44.0, water_dist));
+        let c_light = max(atm.direct_sun_energy, atm.moon_energy * 0.20);
+        let c_tint = mix(
+            vec3<f32>(0.38, 0.96, 1.06),
+            vec3<f32>(1.18, 0.88, 0.56),
+            max(atm.golden, atm.deep_sunset) * 0.65
+        );
+        col += (col * 0.62 + vec3<f32>(0.05, 0.14, 0.16)) * c_tint * ridge * c_depth_att * c_light * caustic_up * 0.92;
+    }
+
+    let sigma = select(
+        vec3<f32>(0.155, 0.050, 0.032),
+        vec3<f32>(0.320, 0.175, 0.260),
+        is_swamp
+    );
+    let trans = exp(-water_dist * sigma);
+    let uw_fog = eval_underwater_fog_color(view_dir, sun, weather_params, env_params, underwater_params);
+    let absorbed = col * trans + uw_fog * (vec3<f32>(1.0) - trans);
+    let far_t = smoothstep(select(22.0, 9.0, is_swamp), select(66.0, 26.0, is_swamp), water_dist);
+    return mix(absorbed, uw_fog, far_t * 0.94);
+}
+
 fn apply_unified_fog(
     lit_in: vec3<f32>,
     world_pos: vec3<f32>,
@@ -487,9 +635,27 @@ fn apply_unified_fog(
     volumetric_params: vec4<f32>,
     weather_params: vec4<f32>,
     env_params: vec4<f32>,
+    underwater_params: vec4<f32>,
+    time_sec: f32,
+    caustic_up: f32,
     air_open: f32,
     is_iso: bool,
 ) -> vec3<f32> {
+    if underwater_params.x > 0.5 && !is_iso {
+        return apply_underwater_medium(
+            lit_in,
+            world_pos,
+            cam_pos,
+            view_dir,
+            dist,
+            sun,
+            weather_params,
+            env_params,
+            underwater_params,
+            time_sec,
+            caustic_up,
+        );
+    }
     let dim_id = u32(clamp(round(env_params.x), 0.0, 2.0));
     let weather_kind = u32(clamp(round(weather_params.x), 0.0, 5.0));
     let weather_intensity = clamp(weather_params.y, 0.0, 1.0);
@@ -597,17 +763,21 @@ fn apply_unified_fog(
             valley_mist_col = mix(valley_mist_col, cool_mist_golden, golden * 0.55);
             valley_mist_col = mix(valley_mist_col, mist_sunset, deep_sunset * 0.84);
 
-            // Tint aerial mist by active weather
+            // Tint aerial mist by active weather (keep storm mist brooding slate-indigo with localized flash scatter)
             if weather_kind == WEATHER_SANDSTORM {
-                valley_mist_col = mix(valley_mist_col, vec3<f32>(0.86, 0.58, 0.28) * (0.12 + 0.88 * light_energy), weather_intensity * 0.88);
+                valley_mist_col = mix(valley_mist_col, vec3<f32>(0.86, 0.58, 0.28) * (0.06 + 0.94 * light_energy), weather_intensity * 0.88);
             } else if weather_kind == WEATHER_SNOW {
-                valley_mist_col = mix(valley_mist_col, vec3<f32>(0.68, 0.76, 0.88) * (0.12 + 0.88 * light_energy), weather_intensity * 0.82);
+                valley_mist_col = mix(valley_mist_col, vec3<f32>(0.68, 0.76, 0.88) * (0.06 + 0.94 * light_energy), weather_intensity * 0.82);
             } else if weather_kind == WEATHER_RAIN {
-                valley_mist_col = mix(valley_mist_col, vec3<f32>(0.22, 0.27, 0.36) * (0.12 + 0.88 * light_energy), weather_intensity * 0.78);
-                valley_mist_col += vec3<f32>(0.65, 0.76, 1.10) * weather_params.w * 0.45;
+                let flash_dir = eval_lightning_dir(time_sec);
+                let flash_scatter = pow(max(dot(view_dir, flash_dir), 0.0), 5.0);
+                valley_mist_col = mix(valley_mist_col, vec3<f32>(0.22, 0.27, 0.36) * (0.06 + 0.94 * light_energy), weather_intensity * 0.78);
+                valley_mist_col += vec3<f32>(0.42, 0.54, 0.86) * weather_params.w * (0.06 + 0.34 * flash_scatter);
             } else if weather_kind == WEATHER_THUNDERSTORM {
-                valley_mist_col = mix(valley_mist_col, vec3<f32>(0.11, 0.14, 0.22) * (0.12 + 0.88 * light_energy), weather_intensity * 0.86);
-                valley_mist_col += vec3<f32>(0.85, 1.04, 1.55) * weather_params.w * 0.58;
+                let flash_dir = eval_lightning_dir(time_sec);
+                let flash_scatter = pow(max(dot(view_dir, flash_dir), 0.0), 5.0);
+                valley_mist_col = mix(valley_mist_col, vec3<f32>(0.082, 0.106, 0.175) * (0.06 + 0.94 * light_energy), weather_intensity * 0.88);
+                valley_mist_col += vec3<f32>(0.48, 0.62, 1.05) * weather_params.w * (0.05 + 0.42 * flash_scatter);
             }
 
             let golden_shaft_col = mix(

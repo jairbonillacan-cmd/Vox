@@ -34,6 +34,14 @@ pub const fn is_solid_voxel(voxel: VoxelId) -> bool {
     !voxel.is_passable()
 }
 
+/// Returns `true` for any voxel that can be targeted and broken by the player's crosshair raycast
+/// (solid blocks, glass, cross-flora such as tall grass/ferns/wildflowers/lilypads/corals, and
+/// dimension portal cores — excludes air and water).
+#[inline]
+pub const fn is_targetable_voxel(voxel: VoxelId) -> bool {
+    !voxel.is_air() && !voxel.is_water()
+}
+
 impl<T: VoxelQuery + ?Sized> VoxelQuery for &T {
     #[inline]
     fn get_voxel(&self, wx: i64, wy: i64, wz: i64) -> VoxelId {
@@ -99,7 +107,7 @@ impl VoxelHit {
 }
 
 /// Casts an exact Amanatides & Woo 3D DDA ray through the voxel grid, hitting the first solid
-/// (non-air, non-water) voxel within `max_dist` blocks.
+/// (non-air, non-water, non-passable) voxel within `max_dist` blocks.
 pub fn raycast_voxels(
     origin: Vec3,
     dir: Vec3,
@@ -107,6 +115,18 @@ pub fn raycast_voxels(
     world: &impl VoxelQuery,
 ) -> Option<VoxelHit> {
     raycast_voxels_with(origin, dir, max_dist, world, is_solid_voxel)
+}
+
+/// Casts an exact Amanatides & Woo 3D DDA ray through the voxel grid, hitting the first
+/// targetable (non-air, non-water) voxel within `max_dist` blocks — including cross-flora
+/// (`TALL_GRASS`, `FERN`, `WILDFLOWER_*`, `LILYPAD`, `CORAL_*`) and `PORTAL_*_CORE`.
+pub fn raycast_targetable_voxels(
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+    world: &impl VoxelQuery,
+) -> Option<VoxelHit> {
+    raycast_voxels_with(origin, dir, max_dist, world, is_targetable_voxel)
 }
 
 /// Generalized 3D DDA raycast accepting a custom voxel hit predicate.

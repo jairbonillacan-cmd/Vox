@@ -166,7 +166,7 @@ pub struct WorldMetadata {
     pub time_of_day: f32,
     pub walk_mode: bool,
     pub modified_chunks: usize,
-    #[serde(default)]
+    #[serde(default, alias = "start_dimension")]
     pub active_dimension: DimensionId,
     #[serde(default)]
     pub weather_kind: WeatherKind,
@@ -927,6 +927,106 @@ impl WorldStorage {
     pub fn count_region_files(&self) -> usize {
         let (_packed_chunks, region_files) = count_packed_regions(&self.world_dir);
         region_files
+    }
+
+    /// Clears all cached `.voxr` region header indices in memory so subsequent reads inspect
+    /// current disk state cleanly (for example after external file deletion or seed regeneration).
+    pub fn clear_region_index_cache(&self) {
+        let mut cache = self
+            .region_index_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.clear();
+    }
+
+    /// Safely removes all saved `.voxr` packed region files across every dimension and all legacy
+    /// `.voxc` chunk delta files in this world, and clears the in-memory `region_index_cache`.
+    /// Preserves `world.toml` metadata and refuses to traverse symlinks or NTFS reparse points.
+    pub fn clear_saved_chunks(&self) -> Result<(), StorageError> {
+        self.clear_region_index_cache();
+
+        // 1. Remove legacy `chunks/*.voxc` files safely (rejecting symlinked chunks dir).
+        match fs::symlink_metadata(&self.chunks_dir) {
+            Ok(meta) => {
+                if metadata_is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(StorageError::InvalidFormat(format!(
+                        "refusing to clear chunks inside symlink/reparse or non-directory '{}'",
+                        self.chunks_dir.display()
+                    )));
+                }
+                for entry in fs::read_dir(&self.chunks_dir)? {
+                    let path = entry?.path();
+                    if path.extension().and_then(|s| s.to_str()) != Some("voxc") {
+                        continue;
+                    }
+                    let Ok(file_meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if metadata_is_symlink_or_reparse(&file_meta) || !file_meta.is_file() {
+                        continue;
+                    }
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        // 2. Remove packed `dimensions/<dim>/regions/*.voxr` files across all dimensions safely.
+        let dims_root = self.world_dir.join("dimensions");
+        if is_symlink_or_reparse_point(&dims_root) {
+            return Err(StorageError::InvalidFormat(format!(
+                "refusing to clear regions inside symlink/reparse directory '{}'",
+                dims_root.display()
+            )));
+        }
+
+        for dim in DimensionId::ALL {
+            let dim_dir = dims_root.join(dim.slug());
+            if is_symlink_or_reparse_point(&dim_dir) {
+                return Err(StorageError::InvalidFormat(format!(
+                    "refusing to clear regions inside symlink/reparse directory '{}'",
+                    dim_dir.display()
+                )));
+            }
+            let regions_dir = self.dimension_regions_dir(dim);
+            match fs::symlink_metadata(&regions_dir) {
+                Ok(meta) => {
+                    if metadata_is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                        return Err(StorageError::InvalidFormat(format!(
+                            "refusing to clear regions inside symlink/reparse or non-directory '{}'",
+                            regions_dir.display()
+                        )));
+                    }
+                    for entry in fs::read_dir(&regions_dir)? {
+                        let path = entry?.path();
+                        if path.extension().and_then(|s| s.to_str()) != Some("voxr") {
+                            continue;
+                        }
+                        let Ok(file_meta) = fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if metadata_is_symlink_or_reparse(&file_meta) || !file_meta.is_file() {
+                            continue;
+                        }
+                        match fs::remove_file(&path) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == ErrorKind::NotFound => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        self.clear_region_index_cache();
+        Ok(())
     }
 
     /// Lists all `ChunkPos` coordinates saved as legacy `.voxc` files in this world.
@@ -1861,6 +1961,171 @@ time_of_day = nan
             parse_region_index(&huge_uncomp),
             Err(StorageError::LimitExceeded(_))
         ));
+
+        let _ = fs::remove_dir_all(&saves);
+    }
+
+    #[test]
+    fn world_metadata_deserializes_legacy_launcher_start_dimension_alias() {
+        let aether_toml = r#"
+name = "Sky Citadel"
+seed = 2026
+start_dimension = "Aetherium"
+"#;
+        let parsed_ae: WorldMetadata =
+            toml::from_str(aether_toml).expect("parse start_dimension=Aetherium");
+        assert_eq!(parsed_ae.name, "Sky Citadel");
+        assert_eq!(parsed_ae.seed, 2026);
+        assert_eq!(parsed_ae.active_dimension, DimensionId::Aetherium);
+
+        let umbra_toml = r#"
+name = "Obsidian Vault"
+seed = 777
+start_dimension = "Umbra"
+"#;
+        let parsed_um: WorldMetadata =
+            toml::from_str(umbra_toml).expect("parse start_dimension=Umbra");
+        assert_eq!(parsed_um.active_dimension, DimensionId::Umbra);
+
+        // Canonical `active_dimension` continues to work and roundtrip identically.
+        let canonical = toml::to_string_pretty(&parsed_um).expect("serialize metadata");
+        assert!(canonical.contains("active_dimension = \"Umbra\""));
+        let roundtrip: WorldMetadata =
+            toml::from_str(&canonical).expect("roundtrip active_dimension");
+        assert_eq!(roundtrip.active_dimension, DimensionId::Umbra);
+    }
+
+    #[test]
+    fn clear_region_index_cache_and_clear_saved_chunks_invalidate_stale_entries() {
+        let saves = temp_saves_dir("clear_cache");
+        let store = WorldStore::open(&saves, "regen_world").expect("open store");
+
+        let meta = WorldMetadata {
+            name: "Regen World".to_string(),
+            seed: 101,
+            active_dimension: DimensionId::Aetherium,
+            ..WorldMetadata::default()
+        };
+        store.save_metadata(&meta).expect("save metadata");
+
+        let ow_pos = ChunkPos::new(1, 0, 2);
+        let ae_pos = ChunkPos::new(0, 1, 0);
+        let um_pos = ChunkPos::new(-1, 0, 1);
+        let legacy_pos = ChunkPos::new(4, 0, 4);
+
+        let ow_chunk = sample_chunk(ow_pos, VoxelId::MARBLE);
+        let ae_chunk = sample_chunk(ae_pos, VoxelId::AETHER_STONE);
+        let um_chunk = sample_chunk(um_pos, VoxelId::UMBRA_BASALT);
+        let legacy_chunk = sample_chunk(legacy_pos, VoxelId::COPPER_BLOCK);
+
+        store
+            .save_chunk_in_dimension(DimensionId::Overworld, ow_pos, &ow_chunk)
+            .expect("save ow");
+        store
+            .save_chunk_in_dimension(DimensionId::Aetherium, ae_pos, &ae_chunk)
+            .expect("save ae");
+        store
+            .save_chunk_in_dimension(DimensionId::Umbra, um_pos, &um_chunk)
+            .expect("save um");
+        store
+            .save_chunk_delta(legacy_pos, &legacy_chunk)
+            .expect("save legacy .voxc");
+
+        // Populate region_index_cache across all 3 dimensions.
+        assert!(
+            store
+                .load_chunk_in_dimension(DimensionId::Overworld, ow_pos)
+                .expect("load ow")
+                .is_some()
+        );
+        assert!(
+            store
+                .load_chunk_in_dimension(DimensionId::Aetherium, ae_pos)
+                .expect("load ae")
+                .is_some()
+        );
+        assert!(
+            store
+                .load_chunk_in_dimension(DimensionId::Umbra, um_pos)
+                .expect("load um")
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .region_index_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            3
+        );
+
+        // Direct cache invalidation empties the in-memory index cache cleanly.
+        store.clear_region_index_cache();
+        assert_eq!(
+            store
+                .region_index_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            0
+        );
+
+        // Reload once to repopulate cache, then clear_saved_chunks() must remove ALL `.voxr` & `.voxc`
+        // files AND wipe `region_index_cache` while preserving `world.toml`.
+        assert!(
+            store
+                .load_chunk_in_dimension(DimensionId::Overworld, ow_pos)
+                .expect("repopulate cache")
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .region_index_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1
+        );
+
+        store.clear_saved_chunks().expect("clear saved chunks");
+
+        assert_eq!(
+            store
+                .region_index_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            0
+        );
+        assert_eq!(store.count_saved_chunks(), 0);
+        assert_eq!(store.count_region_files(), 0);
+        assert!(
+            store
+                .load_chunk_in_dimension(DimensionId::Overworld, ow_pos)
+                .expect("post-clear ow")
+                .is_none()
+        );
+        assert!(
+            store
+                .load_chunk_in_dimension(DimensionId::Aetherium, ae_pos)
+                .expect("post-clear ae")
+                .is_none()
+        );
+        assert!(
+            store
+                .load_chunk_in_dimension(DimensionId::Umbra, um_pos)
+                .expect("post-clear um")
+                .is_none()
+        );
+        assert!(
+            store
+                .load_chunk_delta(legacy_pos)
+                .expect("post-clear legacy")
+                .is_none()
+        );
+
+        // `world.toml` metadata remains intact.
+        assert_eq!(store.load_metadata().expect("metadata intact"), meta);
 
         let _ = fs::remove_dir_all(&saves);
     }

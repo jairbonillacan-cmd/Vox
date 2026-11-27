@@ -13,6 +13,19 @@ use crate::worlds::validate_world_name;
 
 const EXPECTED_CLIENT_FILENAME: &str = "vox-client.exe";
 
+/// Formatea una ruta para visualización limpia en UI y consola eliminando el prefijo verbatim
+/// de Windows (`\\?\` o `\\?\UNC\`) sin alterar jamás la ruta canónica interna.
+pub fn display_clean_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
 /// Ubicación resuelta y verificada de `vox-client.exe`.
 #[derive(Debug, Clone)]
 pub struct ClientBinaryLocation {
@@ -254,7 +267,7 @@ pub fn spawn_vox_client(
         level: LogLevel::System,
         message: format!(
             "Iniciado {} (PID {pid}) con args: {}",
-            canonical_exe.display(),
+            display_clean_path(&canonical_exe),
             cli_args.join(" ")
         ),
     });

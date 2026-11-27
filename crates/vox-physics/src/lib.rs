@@ -12,18 +12,22 @@ use serde::{Deserialize, Serialize};
 use vox_core::WorldPos;
 
 pub use controller::{
-    COYOTE_TIME_SECS, FOOTSTEP_STRIDE_METERS, GRAPPLE_MAX_RANGE, GRAVITY, GrappleState,
-    JUMP_BUFFER_SECS, JUMP_VELOCITY, MAX_FALL_SPEED, MAX_GRAVITY_SCALE, MAX_STEP_HEIGHT,
-    MIN_GRAVITY_SCALE, MovementMode, PLAYER_EYE_HEIGHT, PLAYER_HALF_WIDTH, PLAYER_HEIGHT,
-    PLAYER_WIDTH, PlayerController, PlayerInput, SUBSTEP_SPEED_THRESHOLD, can_place_block,
-    player_aabb,
+    AETHERIUM_MIN_SAFE_Y, COYOTE_TIME_SECS, FOOTSTEP_STRIDE_METERS, GRAPPLE_MAX_RANGE, GRAVITY,
+    GrappleState, JUMP_BUFFER_SECS, JUMP_VELOCITY, LAVA_BACKWARD_NUDGE, LAVA_BOUNCE_COOLDOWN_SECS,
+    LAVA_BOUNCE_VELOCITY, MAX_FALL_SPEED, MAX_GRAVITY_SCALE, MAX_HEAD_WATER_DEPTH, MAX_STEP_HEIGHT,
+    MIN_GRAVITY_SCALE, MovementMode, OVERWORLD_MIN_SAFE_Y, PLAYER_EYE_HEIGHT, PLAYER_HALF_WIDTH,
+    PLAYER_HEIGHT, PLAYER_WIDTH, PlayerController, PlayerInput, SUBSTEP_SPEED_THRESHOLD,
+    UMBRA_MIN_SAFE_Y, can_place_block, dimension_min_safe_y, player_aabb,
 };
 pub use feel::{
-    BlockBreaker, CameraFeel, GRAPPLE_FOV_OFFSET_DEG, HAND_SWING_SECS, PORTAL_COOLDOWN_SECS,
-    PORTAL_DWELL_SECS, PortalTracker, SPRINT_FOV_OFFSET_DEG, material_break_duration,
+    BlockBreaker, CameraFeel, FRAGILE_TAP_MAX_DURATION_SECS, GRAPPLE_FOV_OFFSET_DEG,
+    HAND_SWING_SECS, OVERWORLD_BEDROCK_CEILING_Y, PORTAL_COOLDOWN_SECS, PORTAL_DWELL_SECS,
+    POST_BREAK_COOLDOWN_SECS, PortalTracker, SPRINT_FOV_OFFSET_DEG, UMBRA_BEDROCK_CEILING_Y,
+    is_unbreakable, material_break_duration,
 };
 pub use raycast::{
-    FnVoxelQuery, VoxelHit, VoxelQuery, is_solid_voxel, raycast_voxels, raycast_voxels_with,
+    FnVoxelQuery, VoxelHit, VoxelQuery, is_solid_voxel, is_targetable_voxel,
+    raycast_targetable_voxels, raycast_voxels, raycast_voxels_with,
 };
 pub use weather::{WeatherController, WeatherTickResult, resolve_weather_for_environment};
 
@@ -870,5 +874,275 @@ mod tests {
         assert!(player.position.is_finite());
         assert_eq!(player.velocity, Vec3::ZERO);
         assert_eq!(player.speed_mps, 0.0);
+    }
+
+    #[test]
+    fn eye_submerged_and_water_depth_work_in_both_walk_and_fly_modes() {
+        let mut world = flat_floor_world(0, 6);
+        // Clear water column at x=0, z=0 from y=1..=10 (surface at y=11.0).
+        for y in 1..=10 {
+            set_world_voxel(&mut world, 0, y, 0, VoxelId::WATER);
+        }
+        // Swamp water column at x=3, z=0 from y=1..=6 (surface at y=7.0).
+        for y in 1..=6 {
+            set_world_voxel(&mut world, 3, y, 0, VoxelId::SWAMP_WATER);
+        }
+
+        // Fly mode diving beneath clear water: feet at y=4.0 -> eye at y=5.6 -> 5.4m depth!
+        let mut flyer = PlayerController::new(Vec3::new(0.5, 4.0, 0.5)).with_mode(MovementMode::Fly);
+        flyer.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        assert!(flyer.head_submerged, "Fly mode must report head_submerged underwater");
+        assert_eq!(flyer.head_submerged_voxel, VoxelId::WATER);
+        assert_eq!(flyer.underwater_kind(), 1);
+        assert!(
+            (flyer.head_water_depth - 5.4).abs() < 0.05,
+            "expected ~5.4m water depth above eye, got {}",
+            flyer.head_water_depth
+        );
+
+        // Fly into SWAMP_WATER column: feet at y=3.0 -> eye at y=4.6 -> 2.4m depth, kind=2!
+        flyer.position = Vec3::new(3.5, 3.0, 0.5);
+        flyer.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        assert!(flyer.head_submerged);
+        assert_eq!(flyer.head_submerged_voxel, VoxelId::SWAMP_WATER);
+        assert_eq!(flyer.underwater_kind(), 2);
+        assert!(
+            (flyer.head_water_depth - 2.4).abs() < 0.05,
+            "expected ~2.4m swamp depth, got {}",
+            flyer.head_water_depth
+        );
+
+        // Fly above surface: dry air!
+        flyer.position = Vec3::new(0.5, 12.0, 0.5);
+        flyer.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        assert!(!flyer.head_submerged);
+        assert_eq!(flyer.head_submerged_voxel, VoxelId::AIR);
+        assert_eq!(flyer.underwater_kind(), 0);
+        assert_eq!(flyer.head_water_depth, 0.0);
+
+        // Walk mode submerged in clear water reports exact voxel & positive depth too.
+        let mut walker = PlayerController::new(Vec3::new(0.5, 4.0, 0.5));
+        walker.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        assert!(walker.head_submerged);
+        assert_eq!(walker.head_submerged_voxel, VoxelId::WATER);
+        assert!(walker.head_water_depth > 4.5);
+    }
+
+    #[test]
+    fn aetherium_void_rescue_triggers_and_clamps_in_walk_mode_only() {
+        let empty_void: HashMap<ChunkPos, Chunk64> = HashMap::new();
+        let mut player = PlayerController::new(Vec3::new(0.5, -72.0, 0.5));
+        player.set_dimension_gravity(vox_core::DimensionId::Aetherium);
+        player.set_dimension_bounds(vox_core::DimensionId::Aetherium);
+        assert_eq!(player.min_safe_y, AETHERIUM_MIN_SAFE_Y);
+
+        let mut triggered = false;
+        for _ in 0..90 {
+            player.update(&PlayerInput::default(), 1.0 / 60.0, &empty_void);
+            if player.void_rescue_triggered {
+                triggered = true;
+                break;
+            }
+        }
+        assert!(triggered, "falling below Aetherium -76.0 must trigger void_rescue_triggered");
+        assert!(
+            player.position.y >= AETHERIUM_MIN_SAFE_Y - 1e-4,
+            "void rescue must clamp position instead of plummeting to -inf: y={}",
+            player.position.y
+        );
+        assert!(player.velocity.y >= 0.0);
+
+        // Teleporting back onto an island clears the flag on next step.
+        player.teleport(Vec3::new(0.5, 64.0, 0.5));
+        player.update(&PlayerInput::default(), 1.0 / 60.0, &empty_void);
+        assert!(!player.void_rescue_triggered);
+
+        // Fly mode is allowed below min_safe_y without triggering Walk void rescue.
+        player.set_mode(MovementMode::Fly);
+        player.position = Vec3::new(0.5, -90.0, 0.5);
+        player.update(&PlayerInput::default(), 1.0 / 60.0, &empty_void);
+        assert!(!player.void_rescue_triggered);
+    }
+
+    #[test]
+    fn lava_magma_triggers_updraft_bounce_with_backward_nudge_and_cooldown() {
+        let mut world = HashMap::new();
+        for x in -4..=4 {
+            for z in -4..=4 {
+                set_world_voxel(&mut world, x, 0, z, VoxelId::LAVA_MAGMA);
+            }
+        }
+
+        // Facing +X (yaw=0), standing right above magma surface at y=1.0.
+        let mut player = PlayerController::new(Vec3::new(0.5, 1.0, 0.5)).with_look(0.0, 0.0);
+        player.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        assert!(
+            player.just_touched_lava,
+            "standing on LAVA_MAGMA must trigger just_touched_lava"
+        );
+        assert!(
+            player.velocity.y >= LAVA_BOUNCE_VELOCITY - 0.1,
+            "lava updraft should launch upward: vy={}",
+            player.velocity.y
+        );
+        assert!(
+            player.velocity.x < -1.0,
+            "lava contact should apply slight backward nudge (-X): vx={}",
+            player.velocity.x
+        );
+        assert!(!player.on_ground);
+
+        // Next tick immediately clears just_touched_lava while cooldown is active and player rises.
+        player.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        assert!(!player.just_touched_lava);
+        assert!(player.position.y > 1.1);
+    }
+
+    #[test]
+    fn targetable_raycast_hits_cross_flora_and_portal_cores_while_solid_passes_through() {
+        let mut world = HashMap::new();
+        set_world_voxel(&mut world, 3, 10, 0, VoxelId::TALL_GRASS);
+        set_world_voxel(&mut world, 5, 10, 0, VoxelId::PORTAL_AETHER_CORE);
+        set_world_voxel(&mut world, 7, 10, 0, VoxelId::STONE);
+        set_world_voxel(&mut world, 2, 10, 0, VoxelId::WATER);
+
+        assert!(is_targetable_voxel(VoxelId::TALL_GRASS));
+        assert!(is_targetable_voxel(VoxelId::FERN));
+        assert!(is_targetable_voxel(VoxelId::WILDFLOWER_BLUE));
+        assert!(is_targetable_voxel(VoxelId::LILYPAD));
+        assert!(is_targetable_voxel(VoxelId::CORAL_PINK));
+        assert!(is_targetable_voxel(VoxelId::PORTAL_AETHER_CORE));
+        assert!(is_targetable_voxel(VoxelId::PORTAL_UMBRA_CORE));
+        assert!(!is_targetable_voxel(VoxelId::AIR));
+        assert!(!is_targetable_voxel(VoxelId::WATER));
+        assert!(!is_targetable_voxel(VoxelId::SWAMP_WATER));
+
+        // Solid raycast skips WATER, TALL_GRASS, and PORTAL_AETHER_CORE to hit STONE at x=7.
+        let solid_hit = raycast_voxels(Vec3::new(0.5, 10.5, 0.5), Vec3::X, 12.0, &world)
+            .expect("solid raycast should pass through flora and hit stone");
+        assert_eq!(solid_hit.voxel_pos, WorldPos::new(7, 10, 0));
+        assert_eq!(solid_hit.voxel_id, VoxelId::STONE);
+
+        // Targetable raycast skips WATER but hits TALL_GRASS at x=3!
+        let flora_hit = raycast_targetable_voxels(Vec3::new(0.5, 10.5, 0.5), Vec3::X, 12.0, &world)
+            .expect("targetable raycast should hit TALL_GRASS");
+        assert_eq!(flora_hit.voxel_pos, WorldPos::new(3, 10, 0));
+        assert_eq!(flora_hit.voxel_id, VoxelId::TALL_GRASS);
+
+        // Removing TALL_GRASS exposes PORTAL_AETHER_CORE at x=5 to targetable raycast!
+        set_world_voxel(&mut world, 3, 10, 0, VoxelId::AIR);
+        let portal_hit =
+            raycast_targetable_voxels(Vec3::new(0.5, 10.5, 0.5), Vec3::X, 12.0, &world)
+                .expect("targetable raycast should hit PORTAL_AETHER_CORE");
+        assert_eq!(portal_hit.voxel_pos, WorldPos::new(5, 10, 0));
+        assert_eq!(portal_hit.voxel_id, VoxelId::PORTAL_AETHER_CORE);
+    }
+
+    #[test]
+    fn block_breaker_skips_unbreakable_bedrock_supports_tap_break_and_post_break_cooldown() {
+        use vox_core::DimensionId;
+
+        // Overworld bedrock floor y <= -252 and Umbra y <= -124 are unbreakable.
+        assert!(BlockBreaker::is_unbreakable(
+            WorldPos::new(0, -252, 0),
+            VoxelId::OBSIDIAN,
+            DimensionId::Overworld
+        ));
+        assert!(BlockBreaker::is_unbreakable(
+            WorldPos::new(0, -256, 0),
+            VoxelId::STONE,
+            DimensionId::Overworld
+        ));
+        assert!(!BlockBreaker::is_unbreakable(
+            WorldPos::new(0, -251, 0),
+            VoxelId::OBSIDIAN,
+            DimensionId::Overworld
+        ));
+        assert!(BlockBreaker::is_unbreakable(
+            WorldPos::new(0, -124, 0),
+            VoxelId::UMBRA_BASALT,
+            DimensionId::Umbra
+        ));
+        assert!(!BlockBreaker::is_unbreakable(
+            WorldPos::new(0, -64, 0),
+            VoxelId::AETHER_STONE,
+            DimensionId::Aetherium
+        ));
+
+        // Holding LMB on Overworld bedrock NEVER advances cracks or breaks it.
+        let mut breaker = BlockBreaker::new();
+        let bedrock = (WorldPos::new(4, -252, 4), VoxelId::OBSIDIAN);
+        for _ in 0..40 {
+            assert!(
+                breaker
+                    .update_in_dimension(0.05, true, Some(bedrock), DimensionId::Overworld, false)
+                    .is_none()
+            );
+            assert!(
+                breaker.active_progress().is_none(),
+                "unbreakable bedrock must never display crack progression"
+            );
+        }
+
+        // Crisp tap-break breaks fragile cross-flora / glass / portal cores on click!
+        let grass = (WorldPos::new(2, 10, 2), VoxelId::TALL_GRASS);
+        breaker.on_tap_press();
+        assert_eq!(
+            breaker.update_in_dimension(0.016, false, Some(grass), DimensionId::Overworld, false),
+            Some(grass)
+        );
+        assert!(
+            breaker.post_break_cooldown > 0.10,
+            "breaking a block should engage 0.14s post-break cooldown"
+        );
+
+        // Portal cores also break crisply on tap-break!
+        let portal = (WorldPos::new(5, 10, 0), VoxelId::PORTAL_AETHER_CORE);
+        assert_eq!(
+            breaker.try_tap_break(Some(portal), DimensionId::Overworld),
+            Some(portal)
+        );
+
+        // Holding LMB continuously after a break respects post_break_cooldown (0.14s) before
+        // starting crack progression on the next block.
+        let block_a = (WorldPos::new(1, 5, 1), VoxelId::GLASS);
+        let block_b = (WorldPos::new(2, 5, 1), VoxelId::GLASS);
+        breaker.reset();
+        // Break block_a progressively (0.12s).
+        assert!(
+            breaker
+                .update_in_dimension(0.06, true, Some(block_a), DimensionId::Overworld, false)
+                .is_none()
+        );
+        assert_eq!(
+            breaker.update_in_dimension(0.06, true, Some(block_a), DimensionId::Overworld, false),
+            Some(block_a)
+        );
+        // While still holding LMB on block_b during the 0.14s cooldown, no cracks or break occur!
+        assert!(
+            breaker
+                .update_in_dimension(0.06, true, Some(block_b), DimensionId::Overworld, false)
+                .is_none()
+        );
+        assert!(
+            breaker.active_progress().is_none(),
+            "cooldown should delay next block cracking while holding LMB"
+        );
+        assert!(
+            breaker
+                .update_in_dimension(0.08, true, Some(block_b), DimensionId::Overworld, false)
+                .is_none()
+        );
+        // Now cooldown expired -> block_b begins cracking and breaks after its 0.12s duration!
+        assert!(
+            breaker
+                .update_in_dimension(0.06, true, Some(block_b), DimensionId::Overworld, false)
+                .is_none()
+        );
+        assert!(breaker.active_progress().is_some());
+        assert_eq!(
+            breaker.update_in_dimension(0.06, true, Some(block_b), DimensionId::Overworld, false),
+            Some(block_b)
+        );
     }
 }

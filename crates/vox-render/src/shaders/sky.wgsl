@@ -2,7 +2,12 @@
 // Uses unified vox::atmosphere for all 3 Dimensions (Overworld / Aetherium / Umbra)
 // and all 6 Weather moods + lightning flashes.
 
-#import vox::atmosphere::{FrameUniforms, eval_sky_hdr, DIM_OVERWORLD}
+#import vox::atmosphere::{
+    FrameUniforms,
+    eval_sky_hdr,
+    eval_underwater_fog_color,
+    DIM_OVERWORLD,
+}
 
 @group(0) @binding(0)
 var<uniform> frame: FrameUniforms;
@@ -39,6 +44,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let world_mid = frame.inv_view_proj * clip_mid;
         let wp = world_mid.xyz / world_mid.w;
         ray_dir = normalize(wp - frame.camera_pos.xyz);
+    }
+
+    if frame.underwater_params.x > 0.5 && frame.sun_dir.w < 0.5 {
+        let uw_bg = eval_underwater_fog_color(
+            ray_dir,
+            sun,
+            frame.weather_params,
+            frame.env_params,
+            frame.underwater_params,
+        );
+        return vec4<f32>(uw_bg, 1.0);
     }
 
     var sky_hdr = eval_sky_hdr(

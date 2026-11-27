@@ -17,7 +17,7 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use vox_core::{AudioSettings, DimensionId, WeatherKind, WeatherState};
 use vox_voxel::SurfaceSoundKind;
 
-use crate::AcousticEnvironment;
+use crate::{AcousticEnvironment, AudioConfig};
 
 /// Maximum simultaneous polyphonic SFX voices (fixed stack array, zero heap allocations).
 pub const MAX_SFX_VOICES: usize = 16;
@@ -30,6 +30,7 @@ pub const COMMAND_QUEUE_CAPACITY: usize = 256;
 #[derive(Debug, Clone)]
 pub enum AudioCommand {
     SetSettings(AudioSettings),
+    SetVoxelReverbEnabled(bool),
     SetEnvironment {
         dimension: DimensionId,
         weather: WeatherState,
@@ -42,6 +43,8 @@ pub enum AudioCommand {
     PlayGrapple {
         latched: bool,
     },
+    PlayGrappleDetach,
+    PlayVoidRescue,
     PlayPortalTravel(DimensionId),
     PlayThunder {
         distance_01: f32,
@@ -655,10 +658,17 @@ struct WeatherSynth {
     droplets: [RainDroplet; 4],
     wind_bp_l: SvfFilter,
     wind_bp_r: SvfFilter,
+    sand_bp_l: SvfFilter,
+    sand_bp_r: SvfFilter,
     wind_lfo_a: f32,
     wind_lfo_b: f32,
     cave_air_l: f32,
     cave_air_r: f32,
+    /// Per-sample smoothed layer gains to eliminate stepped pops on weather transitions.
+    rain_gain: f32,
+    wind_gain: f32,
+    sand_gain: f32,
+    cave_gain: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -679,11 +689,50 @@ impl WeatherSynth {
             droplets: [RainDroplet::default(); 4],
             wind_bp_l: SvfFilter::default(),
             wind_bp_r: SvfFilter::default(),
+            sand_bp_l: SvfFilter::default(),
+            sand_bp_r: SvfFilter::default(),
             wind_lfo_a: 0.0,
             wind_lfo_b: 0.37,
             cave_air_l: 0.0,
             cave_air_r: 0.0,
+            rain_gain: 0.0,
+            wind_gain: 0.0,
+            sand_gain: 0.0,
+            cave_gain: 0.0,
         }
+    }
+
+    #[inline]
+    fn target_gains(params: WeatherParams) -> (f32, f32, f32, f32) {
+        let intensity = params.intensity.clamp(0.0, 1.0);
+        let wind_strength = params.wind_strength.clamp(0.0, 2.0);
+        let cave_enclosure = params.cave_enclosure.clamp(0.0, 1.0);
+
+        let rain_target = match params.kind {
+            WeatherKind::Rain | WeatherKind::Thunderstorm => intensity,
+            _ => 0.0,
+        };
+        let sand_target = match params.kind {
+            WeatherKind::Sandstorm => (0.25 + 0.85 * intensity + 0.35 * wind_strength).min(1.3),
+            _ => 0.0,
+        };
+        let wind_target = match params.kind {
+            WeatherKind::Sandstorm => 0.0,
+            WeatherKind::Thunderstorm => (0.18 + 0.55 * intensity + 0.30 * wind_strength).min(1.1),
+            WeatherKind::Snow => (0.12 + 0.45 * intensity + 0.25 * wind_strength).min(0.9),
+            WeatherKind::Overcast | WeatherKind::Rain => (0.06 + 0.22 * wind_strength).min(0.55),
+            WeatherKind::Clear => (0.04 * wind_strength).min(0.25),
+        };
+        let cave_target = (cave_enclosure - 0.08).clamp(0.0, 1.0) * 0.055;
+        (rain_target, wind_target, sand_target, cave_target)
+    }
+
+    fn snap_gains(&mut self, params: WeatherParams) {
+        let (rain_t, wind_t, sand_t, cave_t) = Self::target_gains(params);
+        self.rain_gain = rain_t;
+        self.wind_gain = wind_t;
+        self.sand_gain = sand_t;
+        self.cave_gain = cave_t;
     }
 
     fn step(
@@ -693,24 +742,24 @@ impl WeatherSynth {
         sample_rate: f32,
         inv_sr: f32,
     ) -> (f32, f32) {
-        let weather = params.kind;
-        let intensity = params.intensity;
-        let wind_strength = params.wind_strength;
-        let cave_enclosure = params.cave_enclosure;
+        let cave_enclosure = params.cave_enclosure.clamp(0.0, 1.0);
         let mut out_l = 0.0f32;
         let mut out_r = 0.0f32;
 
+        // Smooth per-sample crossfade gains (~200ms time constant) so changing weather kind
+        // never introduces stepped pops or filter discontinuities.
+        let fade_alpha = (5.0 * inv_sr).clamp(0.00005, 0.02);
+        let (rain_target, wind_target, sand_target, cave_target) = Self::target_gains(params);
+        self.rain_gain = flush_denormal(self.rain_gain + (rain_target - self.rain_gain) * fade_alpha);
+        self.wind_gain = flush_denormal(self.wind_gain + (wind_target - self.wind_gain) * fade_alpha);
+        self.sand_gain = flush_denormal(self.sand_gain + (sand_target - self.sand_gain) * fade_alpha);
+        self.cave_gain = flush_denormal(self.cave_gain + (cave_target - self.cave_gain) * fade_alpha);
+
         // Shelter factor: inside enclosed caves rain and open wind muffle gracefully.
-        let shelter = 1.0 - 0.65 * cave_enclosure.clamp(0.0, 1.0);
+        let shelter = 1.0 - 0.65 * cave_enclosure;
 
         // 1. Rain & thunderstorm patter
-        let is_rain = matches!(weather, WeatherKind::Rain | WeatherKind::Thunderstorm);
-        let rain_amt = if is_rain {
-            intensity.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        if rain_amt > 0.002 {
+        if self.rain_gain > 1e-4 {
             let nl = rng.next_bipolar();
             let nr = rng.next_bipolar();
             let cutoff = (900.0 + 1300.0 * shelter).clamp(300.0, 3200.0);
@@ -721,12 +770,12 @@ impl WeatherSynth {
             self.rain_body_l = flush_denormal(self.rain_body_l + body_alpha * (nl - self.rain_body_l));
             self.rain_body_r = flush_denormal(self.rain_body_r + body_alpha * (nr - self.rain_body_r));
 
-            let rain_gain = rain_amt * (0.14 * shelter + 0.03);
-            out_l += (bp_l * 0.72 + self.rain_body_l * 0.45) * rain_gain;
-            out_r += (bp_r * 0.72 + self.rain_body_r * 0.45) * rain_gain;
+            let rain_mix = self.rain_gain * (0.14 * shelter + 0.03);
+            out_l += (bp_l * 0.72 + self.rain_body_l * 0.45) * rain_mix;
+            out_r += (bp_r * 0.72 + self.rain_body_r * 0.45) * rain_mix;
 
-            // Random raindrop micro-ticks (rate scales with intensity).
-            let drop_prob = (45.0 * rain_amt * inv_sr).min(0.05);
+            // Random raindrop micro-ticks (rate scales smoothly with rain_gain).
+            let drop_prob = (45.0 * self.rain_gain * inv_sr).min(0.05);
             if rng.next_f32() < drop_prob
                 && let Some(slot) = self.droplets.iter_mut().find(|d| !d.active)
             {
@@ -736,7 +785,7 @@ impl WeatherSynth {
                     active: true,
                     phase: 0.0,
                     freq: rng.range(1050.0, 2600.0) * (0.65 + 0.35 * shelter),
-                    amp: rng.range(0.03, 0.075) * rain_amt * shelter,
+                    amp: rng.range(0.03, 0.075) * self.rain_gain * shelter,
                     pan_l: angle.cos(),
                     pan_r: angle.sin(),
                 };
@@ -759,46 +808,48 @@ impl WeatherSynth {
             }
         }
 
-        // 2. Wind / snow / sandstorm sweeping swoosh
-        let wind_level = match weather {
-            WeatherKind::Sandstorm => (0.25 + 0.85 * intensity + 0.35 * wind_strength).min(1.3),
-            WeatherKind::Thunderstorm => (0.18 + 0.55 * intensity + 0.30 * wind_strength).min(1.1),
-            WeatherKind::Snow => (0.12 + 0.45 * intensity + 0.25 * wind_strength).min(0.9),
-            WeatherKind::Overcast | WeatherKind::Rain => (0.06 + 0.22 * wind_strength).min(0.55),
-            WeatherKind::Clear => (0.04 * wind_strength).min(0.25),
-        };
-        if wind_level > 0.005 {
+        // Shared smooth gust LFOs for wind and sandstorm layers.
+        if self.wind_gain > 1e-4 || self.sand_gain > 1e-4 {
             self.wind_lfo_a = wrap_phase(self.wind_lfo_a + 0.13 * inv_sr);
             self.wind_lfo_b = wrap_phase(self.wind_lfo_b + 0.21 * inv_sr);
-            let sweep_a = 0.5 + 0.5 * (self.wind_lfo_a * TAU).sin();
-            let sweep_b = 0.5 + 0.5 * (self.wind_lfo_b * TAU).sin();
+        }
+        let sweep_a = 0.5 + 0.5 * (self.wind_lfo_a * TAU).sin();
+        let sweep_b = 0.5 + 0.5 * (self.wind_lfo_b * TAU).sin();
+        let gust = 0.65 + 0.35 * sweep_a;
 
-            let (base_hz, span_hz, q) = if matches!(weather, WeatherKind::Sandstorm) {
-                (480.0, 950.0, 1.35)
-            } else {
-                (210.0, 440.0, 1.65)
-            };
-            let cut_l = (base_hz + span_hz * sweep_a) * (0.55 + 0.45 * shelter);
-            let cut_r = (base_hz + span_hz * sweep_b) * (0.55 + 0.45 * shelter);
-            let (_, wl, _) = self.wind_bp_l.process(rng.next_bipolar(), cut_l, q, sample_rate);
-            let (_, wr, _) = self.wind_bp_r.process(rng.next_bipolar(), cut_r, q, sample_rate);
+        // 2a. Clear / Rain / Snow / Storm open wind swoosh
+        if self.wind_gain > 1e-4 {
+            let cut_l = (210.0 + 440.0 * sweep_a) * (0.55 + 0.45 * shelter);
+            let cut_r = (210.0 + 440.0 * sweep_b) * (0.55 + 0.45 * shelter);
+            let (_, wl, _) = self.wind_bp_l.process(rng.next_bipolar(), cut_l, 1.65, sample_rate);
+            let (_, wr, _) = self.wind_bp_r.process(rng.next_bipolar(), cut_r, 1.65, sample_rate);
 
-            let gust = 0.65 + 0.35 * sweep_a;
-            let wg = wind_level * 0.11 * shelter * gust;
+            let wg = self.wind_gain * 0.11 * shelter * gust;
             out_l += wl * wg;
             out_r += wr * wg;
         }
 
+        // 2b. Dedicated Sandstorm higher-frequency sweeping grit layer (crossfades smoothly!)
+        if self.sand_gain > 1e-4 {
+            let cut_l = (480.0 + 950.0 * sweep_a) * (0.55 + 0.45 * shelter);
+            let cut_r = (480.0 + 950.0 * sweep_b) * (0.55 + 0.45 * shelter);
+            let (_, sl, _) = self.sand_bp_l.process(rng.next_bipolar(), cut_l, 1.35, sample_rate);
+            let (_, sr_s, _) = self.sand_bp_r.process(rng.next_bipolar(), cut_r, 1.35, sample_rate);
+
+            let sg = self.sand_gain * 0.11 * shelter * gust;
+            out_l += sl * sg;
+            out_r += sr_s * sg;
+        }
+
         // 3. Subtle low cavern room tone when enclosed underground
-        if cave_enclosure > 0.08 {
+        if self.cave_gain > 1e-4 {
             let alpha = (TAU * 135.0 * inv_sr).clamp(0.0005, 0.25);
             self.cave_air_l =
                 flush_denormal(self.cave_air_l + alpha * (rng.next_bipolar() - self.cave_air_l));
             self.cave_air_r =
                 flush_denormal(self.cave_air_r + alpha * (rng.next_bipolar() - self.cave_air_r));
-            let cg = (cave_enclosure - 0.08).clamp(0.0, 1.0) * 0.055;
-            out_l += self.cave_air_l * cg;
-            out_r += self.cave_air_r * cg;
+            out_l += self.cave_air_l * self.cave_gain;
+            out_r += self.cave_air_r * self.cave_gain;
         }
 
         (out_l, out_r)
@@ -965,6 +1016,8 @@ pub struct SynthState {
     acoustic: AcousticEnvironment,
     smoothed_enclosure: f32,
     smoothed_reverb_decay: f32,
+    reverb_enabled: bool,
+    smoothed_reverb_enable: f32,
     time_of_day: f32,
 
     music: MusicEngine,
@@ -1008,6 +1061,8 @@ impl SynthState {
             weather,
             smoothed_enclosure: acoustic.cave_enclosure,
             smoothed_reverb_decay: acoustic.reverb_decay_secs,
+            reverb_enabled: true,
+            smoothed_reverb_enable: 1.0,
             acoustic,
             time_of_day: 9.0,
             music: MusicEngine::new(),
@@ -1036,6 +1091,31 @@ impl SynthState {
         self.voices.iter().filter(|v| v.active).count()
     }
 
+    /// Enables or disables voxel cave reverb processing smoothly without audio clicks.
+    #[inline]
+    pub fn set_voxel_reverb_enabled(&mut self, enabled: bool) {
+        self.reverb_enabled = enabled;
+        if self.samples_rendered == 0 {
+            self.smoothed_reverb_enable = if enabled { 1.0 } else { 0.0 };
+        }
+    }
+
+    /// Returns whether voxel cave reverb processing is currently enabled.
+    #[inline]
+    pub fn is_voxel_reverb_enabled(&self) -> bool {
+        self.reverb_enabled
+    }
+
+    /// Applies an [`AudioConfig`] (master volume and `enable_voxel_reverb`) directly to the synth.
+    pub fn apply_audio_config(&mut self, config: &AudioConfig) {
+        self.settings.master_volume = sanitize_f32(config.master_volume, 0.8, 0.0, 1.0);
+        self.reverb_enabled = config.enable_voxel_reverb;
+        if self.samples_rendered == 0 {
+            self.smoothed_master = self.settings.master_volume;
+            self.smoothed_reverb_enable = if self.reverb_enabled { 1.0 } else { 0.0 };
+        }
+    }
+
     /// Applies an [`AudioCommand`] without allocating memory.
     pub fn apply_command(&mut self, cmd: AudioCommand) {
         let snap = self.samples_rendered == 0;
@@ -1050,6 +1130,9 @@ impl SynthState {
                     self.smoothed_ambient = self.settings.ambient_volume;
                     self.mute_gain = if self.settings.muted { 0.0 } else { 1.0 };
                 }
+            }
+            AudioCommand::SetVoxelReverbEnabled(enabled) => {
+                self.set_voxel_reverb_enabled(enabled);
             }
             AudioCommand::SetEnvironment {
                 dimension,
@@ -1075,12 +1158,20 @@ impl SynthState {
                     self.smoothed_wind = self.weather.wind_strength;
                     self.smoothed_enclosure = self.acoustic.cave_enclosure;
                     self.smoothed_reverb_decay = self.acoustic.reverb_decay_secs;
+                    self.weather_synth.snap_gains(WeatherParams {
+                        kind: self.weather.kind,
+                        intensity: self.smoothed_weather_intensity,
+                        wind_strength: self.smoothed_wind,
+                        cave_enclosure: self.smoothed_enclosure,
+                    });
                 }
             }
             AudioCommand::PlayFootstep(surface) => self.trigger_footstep(surface),
             AudioCommand::PlayBlockBreak(surface) => self.trigger_block_break(surface),
             AudioCommand::PlayBlockPlace(surface) => self.trigger_block_place(surface),
             AudioCommand::PlayGrapple { latched } => self.trigger_grapple(latched),
+            AudioCommand::PlayGrappleDetach => self.trigger_grapple_detach(),
+            AudioCommand::PlayVoidRescue => self.trigger_void_rescue(),
             AudioCommand::PlayPortalTravel(target) => self.trigger_portal_travel(target),
             AudioCommand::PlayThunder { distance_01 } => self.trigger_thunder(distance_01),
         }
@@ -1119,6 +1210,12 @@ impl SynthState {
                 (self.acoustic.cave_enclosure - self.smoothed_enclosure) * param_alpha;
             self.smoothed_reverb_decay +=
                 (self.acoustic.reverb_decay_secs - self.smoothed_reverb_decay) * param_alpha;
+            let target_reverb_enable = if self.reverb_enabled { 1.0 } else { 0.0 };
+            self.smoothed_reverb_enable +=
+                (target_reverb_enable - self.smoothed_reverb_enable) * param_alpha;
+            if !self.reverb_enabled && self.smoothed_reverb_enable < 1e-4 {
+                self.smoothed_reverb_enable = 0.0;
+            }
 
             for (i, w) in self.dim_weights.iter_mut().enumerate() {
                 let target = if i == target_dim_idx { 1.0 } else { 0.0 };
@@ -1170,14 +1267,22 @@ impl SynthState {
                 rev_in_r += sr * send;
             }
 
-            // 4. Real-time cave reverb
-            let (wet_l, wet_r) = self.reverb.process(
-                rev_in_l,
-                rev_in_r,
-                self.smoothed_enclosure,
-                self.smoothed_reverb_decay,
-                self.inv_sample_rate,
-            );
+            // 4. Real-time cave reverb (gated smoothly by `enable_voxel_reverb`)
+            let (wet_l, wet_r) = if self.smoothed_reverb_enable > 1e-4 {
+                let (rl, rr) = self.reverb.process(
+                    rev_in_l,
+                    rev_in_r,
+                    self.smoothed_enclosure,
+                    self.smoothed_reverb_decay,
+                    self.inv_sample_rate,
+                );
+                (
+                    rl * self.smoothed_reverb_enable,
+                    rr * self.smoothed_reverb_enable,
+                )
+            } else {
+                (0.0, 0.0)
+            };
 
             // 5. Master mix + DC blocker + soft tanh limiter
             let raw_l = mus_l + amb_l + sfx_l + wet_l;
@@ -1684,6 +1789,83 @@ impl SynthState {
         }
     }
 
+    fn trigger_grapple_detach(&mut self) {
+        let sr = self.sample_rate;
+        let pitch = self.rng.range(0.96, 1.05);
+        // Crisp short metallic retract click & spring seat (distinct from launch whoosh!)
+        let mut v = SfxVoice::reset_common(0.11, 0.001, 0.54, 0.0, 0.55, sr);
+        v.tones[0] = TonePartial {
+            freq_start: 1480.0 * pitch,
+            freq_end: 620.0 * pitch,
+            amp: 0.48,
+            decay_rate: 44.0,
+            ..TonePartial::default()
+        };
+        v.tones[1] = TonePartial {
+            freq_start: 2350.0 * pitch,
+            freq_end: 1120.0 * pitch,
+            amp: 0.30,
+            decay_rate: 56.0,
+            fm_ratio: 2.42,
+            fm_index: 0.36,
+            ..TonePartial::default()
+        };
+        v.tones[2] = TonePartial {
+            freq_start: 320.0 * pitch,
+            freq_end: 175.0 * pitch,
+            amp: 0.24,
+            decay_rate: 40.0,
+            ..TonePartial::default()
+        };
+        v.noise_amp = 0.26;
+        v.noise_decay_rate = 62.0;
+        v.noise_cutoff_start = 3800.0;
+        v.noise_cutoff_end = 1500.0;
+        v.noise_q = 1.8;
+        v.noise_mode = NoiseFilterMode::Band;
+        self.alloc_voice(v);
+    }
+
+    fn trigger_void_rescue(&mut self) {
+        let sr = self.sample_rate;
+        // Airy uplifting stereo wind swell + gentle celestial ascending fifth shimmer.
+        for &(pan, detune) in &[(-0.38_f32, 0.997_f32), (0.38_f32, 1.003_f32)] {
+            let mut v = SfxVoice::reset_common(1.05, 0.075, 0.54, pan, 0.92, sr);
+            v.tones[0] = TonePartial {
+                freq_start: 293.66 * detune,
+                freq_end: 440.00 * detune,
+                amp: 0.34,
+                decay_rate: 2.2,
+                ..TonePartial::default()
+            };
+            v.tones[1] = TonePartial {
+                freq_start: 440.00 * detune,
+                freq_end: 659.25 * detune,
+                amp: 0.26,
+                decay_rate: 2.5,
+                fm_ratio: 2.0,
+                fm_index: 0.18,
+                ..TonePartial::default()
+            };
+            v.tones[2] = TonePartial {
+                freq_start: 659.25 * detune,
+                freq_end: 880.00 * detune,
+                amp: 0.16,
+                decay_rate: 2.8,
+                ..TonePartial::default()
+            };
+            v.noise_amp = 0.64;
+            v.noise_decay_rate = 2.05;
+            v.noise_cutoff_start = 360.0;
+            v.noise_cutoff_end = 2250.0;
+            v.noise_q = 1.55;
+            v.noise_mode = NoiseFilterMode::Band;
+            v.rumble_hz = 4.2;
+            v.rumble_depth = 0.16;
+            self.alloc_voice(v);
+        }
+    }
+
     fn trigger_portal_travel(&mut self, target: DimensionId) {
         let sr = self.sample_rate;
         let (chord_start, chord_end, cut_start, cut_end) = match target {
@@ -2141,5 +2323,197 @@ mod tests {
         storm.render_stereo(&mut storm_buf);
         assert_valid_pcm(&storm_buf);
         assert!(rms(&storm_buf) > 0.008, "sandstorm ambience RMS too low");
+    }
+
+    #[test]
+    fn grapple_detach_and_void_rescue_produce_distinct_active_sfx() {
+        let sr = 48_000u32;
+        let sfx_only = AudioSettings {
+            master_volume: 1.0,
+            music_volume: 0.0,
+            sfx_volume: 1.0,
+            ambient_volume: 0.0,
+            muted: false,
+        };
+
+        // Compare PlayGrappleDetach (crisp short retract click) vs PlayGrapple { latched: false } (launch whoosh).
+        let mut detach_synth = SynthState::new(sr);
+        detach_synth.apply_command(AudioCommand::SetSettings(sfx_only.clone()));
+        detach_synth.apply_command(AudioCommand::PlayGrappleDetach);
+        assert_eq!(detach_synth.active_voice_count(), 1);
+        let mut detach_buf = vec![0.0f32; 14_400 * 2]; // 300ms
+        detach_synth.render_stereo(&mut detach_buf);
+        assert_valid_pcm(&detach_buf);
+
+        let mut launch_synth = SynthState::new(sr);
+        launch_synth.apply_command(AudioCommand::SetSettings(sfx_only.clone()));
+        launch_synth.apply_command(AudioCommand::PlayGrapple { latched: false });
+        let mut launch_buf = vec![0.0f32; 14_400 * 2];
+        launch_synth.render_stereo(&mut launch_buf);
+        assert_valid_pcm(&launch_buf);
+
+        // Detach should have crisp front-loaded click energy and be finished cleanly by 150ms..300ms.
+        let detach_early_rms = rms(&detach_buf[..4_800 * 2]);
+        let detach_late_rms = rms(&detach_buf[7_200 * 2..]);
+        assert!(
+            detach_early_rms > 0.02,
+            "grapple detach click RMS too low: {detach_early_rms}"
+        );
+        assert!(
+            detach_late_rms < detach_early_rms * 0.25,
+            "grapple detach should be short & crisp (early={detach_early_rms}, late={detach_late_rms})"
+        );
+        let diff_sq: f64 = detach_buf
+            .iter()
+            .zip(&launch_buf)
+            .map(|(&a, &b)| {
+                let d = (a - b) as f64;
+                d * d
+            })
+            .sum();
+        let diff_rms = (diff_sq / detach_buf.len() as f64).sqrt();
+        assert!(
+            diff_rms > 0.03,
+            "grapple detach must be distinctly different from launch whoosh (diff_rms={diff_rms})"
+        );
+
+        // Void rescue swell produces lush uplifting stereo energy.
+        let mut rescue_synth = SynthState::new(sr);
+        rescue_synth.apply_command(AudioCommand::SetSettings(sfx_only));
+        rescue_synth.apply_command(AudioCommand::PlayVoidRescue);
+        assert_eq!(rescue_synth.active_voice_count(), 2);
+        let mut rescue_buf = vec![0.0f32; 36_000 * 2]; // 750ms
+        rescue_synth.render_stereo(&mut rescue_buf);
+        assert_valid_pcm(&rescue_buf);
+        assert!(
+            rms(&rescue_buf) > 0.025,
+            "void rescue swell RMS too low: {}",
+            rms(&rescue_buf)
+        );
+    }
+
+    #[test]
+    fn weather_kind_crossfade_has_zero_amplitude_spikes() {
+        let sr = 48_000u32;
+        let mut synth = SynthState::new(sr);
+        synth.apply_command(AudioCommand::SetSettings(AudioSettings {
+            master_volume: 1.0,
+            music_volume: 0.0,
+            sfx_volume: 0.0,
+            ambient_volume: 1.0,
+            muted: false,
+        }));
+
+        let states = [
+            WeatherState {
+                kind: WeatherKind::Rain,
+                intensity: 1.0,
+                wind_strength: 0.8,
+                ..WeatherState::default()
+            },
+            WeatherState {
+                kind: WeatherKind::Sandstorm,
+                intensity: 1.0,
+                wind_strength: 1.8,
+                ..WeatherState::default()
+            },
+            WeatherState {
+                kind: WeatherKind::Clear,
+                intensity: 0.0,
+                wind_strength: 0.2,
+                ..WeatherState::default()
+            },
+            WeatherState {
+                kind: WeatherKind::Thunderstorm,
+                intensity: 1.0,
+                wind_strength: 1.5,
+                ..WeatherState::default()
+            },
+        ];
+
+        // Render chunks across abrupt weather-kind switches and verify zero boundary step pops.
+        let mut prev_tail = [0.0f32; 2];
+        let mut max_boundary_delta = 0.0f32;
+        let mut buf = vec![0.0f32; 8_000 * 2];
+        for (idx, weather) in states.into_iter().enumerate() {
+            synth.apply_command(AudioCommand::SetEnvironment {
+                dimension: DimensionId::Overworld,
+                weather,
+                acoustic: AcousticEnvironment::default(),
+                time_of_day: 12.0,
+            });
+            synth.render_stereo(&mut buf);
+            assert_valid_pcm(&buf);
+            if idx > 0 {
+                let dl = (buf[0] - prev_tail[0]).abs();
+                let dr = (buf[1] - prev_tail[1]).abs();
+                max_boundary_delta = max_boundary_delta.max(dl.max(dr));
+            }
+            prev_tail = [buf[buf.len() - 2], buf[buf.len() - 1]];
+        }
+        assert!(
+            max_boundary_delta < 0.08,
+            "weather kind switch produced an audible step pop: boundary delta={max_boundary_delta}"
+        );
+    }
+
+    #[test]
+    fn voxel_reverb_toggle_cleanly_disables_and_enables_cave_reverb() {
+        let sr = 48_000u32;
+        let sfx_only = AudioSettings {
+            master_volume: 1.0,
+            music_volume: 0.0,
+            sfx_volume: 1.0,
+            ambient_volume: 0.0,
+            muted: false,
+        };
+        let cave = AcousticEnvironment {
+            cave_enclosure: 0.95,
+            reverb_decay_secs: 2.6,
+        };
+
+        let mut reverb_on = SynthState::new(sr);
+        reverb_on.apply_audio_config(&AudioConfig {
+            master_volume: 1.0,
+            enable_voxel_reverb: true,
+        });
+        reverb_on.apply_command(AudioCommand::SetSettings(sfx_only.clone()));
+        reverb_on.apply_command(AudioCommand::SetEnvironment {
+            dimension: DimensionId::Overworld,
+            weather: WeatherState::default(),
+            acoustic: cave,
+            time_of_day: 12.0,
+        });
+        reverb_on.apply_command(AudioCommand::PlayFootstep(SurfaceSoundKind::Stone));
+
+        let mut reverb_off = SynthState::new(sr);
+        reverb_off.apply_audio_config(&AudioConfig {
+            master_volume: 1.0,
+            enable_voxel_reverb: false,
+        });
+        assert!(!reverb_off.is_voxel_reverb_enabled());
+        reverb_off.apply_command(AudioCommand::SetSettings(sfx_only));
+        reverb_off.apply_command(AudioCommand::SetEnvironment {
+            dimension: DimensionId::Overworld,
+            weather: WeatherState::default(),
+            acoustic: cave,
+            time_of_day: 12.0,
+        });
+        reverb_off.apply_command(AudioCommand::PlayFootstep(SurfaceSoundKind::Stone));
+
+        let mut on_buf = vec![0.0f32; 28_800 * 2];
+        let mut off_buf = vec![0.0f32; 28_800 * 2];
+        reverb_on.render_stereo(&mut on_buf);
+        reverb_off.render_stereo(&mut off_buf);
+        assert_valid_pcm(&on_buf);
+        assert_valid_pcm(&off_buf);
+
+        let tail_start = 9_600 * 2; // 200ms (after 95ms dry footstep ends)
+        let on_tail = rms(&on_buf[tail_start..]);
+        let off_tail = rms(&off_buf[tail_start..]);
+        assert!(
+            on_tail > 0.002 && off_tail < 1e-5 && on_tail > off_tail * 100.0,
+            "disabling enable_voxel_reverb should silence cave tail: on={on_tail}, off={off_tail}"
+        );
     }
 }

@@ -638,7 +638,7 @@ pub fn dimension_pill_selector(ui: &mut Ui, current: DimensionId) -> Option<Dime
                 .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
                 .size()
                 .x;
-            let size = Vec2::new((text_w + 34.0).max(86.0), 26.0);
+            let size = Vec2::new((text_w + 31.0).max(70.0), 26.0);
             let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
             resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             let hovered = resp.hovered();

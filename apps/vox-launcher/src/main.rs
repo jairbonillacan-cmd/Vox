@@ -22,14 +22,15 @@ use egui::{Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, Stroke, St
 use serde::{Deserialize, Serialize};
 use vox_core::{
     BiomeId, DimensionId, GameSettings, GraphicsPreset, GraphicsSettings, PortablePaths,
-    WorldLaunchArgs,
+    WeatherKind, WorldLaunchArgs,
 };
 use vox_ui::theme::{
     biome_signature_voxel, dimension_accent_color, dimension_signature_voxel,
 };
 use vox_ui::{
-    draw_graphics_settings_editor, paint_voxel_icon, parse_seed_or_hash, vox_nature_checkbox,
-    vox_nature_slider, vox_section_header,
+    draw_graphics_settings_editor, draw_simple_quality_cards, paint_voxel_icon, parse_seed_or_hash,
+    vox_chip_button, vox_collapsible_header, vox_nature_checkbox, vox_nature_slider,
+    vox_nature_slider_sized, vox_section_header, weather_short_label,
 };
 
 use crate::art::{
@@ -45,7 +46,8 @@ use crate::disk_audit::{
     AuditCategory, DiskAuditReport, clean_target_dir, format_bytes, run_disk_audit,
 };
 use crate::process::{
-    ClientBinaryLocation, LogLevel, LogLine, RunningClient, locate_vox_client, spawn_vox_client,
+    ClientBinaryLocation, LogLevel, LogLine, RunningClient, display_clean_path, locate_vox_client,
+    spawn_vox_client,
 };
 use crate::worlds::{
     SavedWorldEntry, create_world, delete_world, sanitize_world_folder_name, scan_worlds,
@@ -160,7 +162,9 @@ fn preset_profile_label(preset: GraphicsPreset) -> &'static str {
 /// Estado de captura automática de vista previa (`--capture-preview <ruta.png>`).
 struct CapturePreviewState {
     output_path: PathBuf,
+    started_at: Instant,
     frame_count: u32,
+    frames_after_audit: u32,
     requested: bool,
     saved: bool,
 }
@@ -175,6 +179,7 @@ struct VoxLauncherApp {
     prefs: LauncherPreferences,
     active_tab: LauncherTab,
     settings_section: SettingsSection,
+    launcher_advanced_graphics_open: bool,
 
     // Arte procedural en caché (construido una sola vez, cero realojamientos por frame)
     art: LauncherArt,
@@ -199,6 +204,7 @@ struct VoxLauncherApp {
     disk_report: Option<DiskAuditReport>,
     audit_rx: Option<Receiver<DiskAuditReport>>,
     audit_in_progress: bool,
+    audit_started_at: Option<Instant>,
     storage_status_msg: Option<(String, Color32)>,
 
     // Feedback transitorio y reloj de animación
@@ -238,7 +244,9 @@ impl VoxLauncherApp {
 
         let capture_preview = capture_preview_path.map(|output_path| CapturePreviewState {
             output_path,
+            started_at: Instant::now(),
             frame_count: 0,
+            frames_after_audit: 0,
             requested: false,
             saved: false,
         });
@@ -253,6 +261,7 @@ impl VoxLauncherApp {
             prefs,
             active_tab: initial_tab,
             settings_section: initial_settings_section,
+            launcher_advanced_graphics_open: false,
             art,
             worlds,
             new_world_name: String::new(),
@@ -269,6 +278,7 @@ impl VoxLauncherApp {
             disk_report: None,
             audit_rx: None,
             audit_in_progress: false,
+            audit_started_at: None,
             storage_status_msg: None,
             status_toast: None,
             app_start,
@@ -279,14 +289,18 @@ impl VoxLauncherApp {
             LogLevel::System,
             format!(
                 "Vox Launcher iniciado | Proyecto: {} | Entorno Rust: {}",
-                app.project_root.display(),
-                app.rust_root.display()
+                display_clean_path(&app.project_root),
+                display_clean_path(&app.rust_root)
             ),
         );
         if let Some(bin) = &app.client_binary {
             app.push_log(
                 LogLevel::System,
-                format!("Cliente listo ({}): {}", bin.build_kind, bin.path.display()),
+                format!(
+                    "Cliente listo ({}): {}",
+                    bin.build_kind,
+                    display_clean_path(&bin.path)
+                ),
             );
         } else {
             app.push_log(
@@ -344,6 +358,7 @@ impl VoxLauncherApp {
         let (tx, rx) = mpsc::channel();
         self.audit_rx = Some(rx);
         self.audit_in_progress = true;
+        self.audit_started_at = Some(Instant::now());
         std::thread::spawn(move || {
             let report = run_disk_audit(&rust_root, &project_root);
             let _ = tx.send(report);
@@ -381,6 +396,7 @@ impl VoxLauncherApp {
         {
             self.disk_report = Some(report);
             self.audit_in_progress = false;
+            self.audit_started_at = None;
             self.audit_rx = None;
         }
     }
@@ -421,23 +437,40 @@ impl VoxLauncherApp {
         }
 
         cap.frame_count = cap.frame_count.saturating_add(1);
-        let waiting_for_audit = self.active_tab == LauncherTab::Settings
-            && self.settings_section == SettingsSection::Storage
-            && self.audit_in_progress
-            && cap.frame_count < 90;
+        let elapsed = cap.started_at.elapsed();
+        let on_storage = self.active_tab == LauncherTab::Settings
+            && self.settings_section == SettingsSection::Storage;
+        // En la pestaña de Almacenamiento esperar el escaneo real en disco (acotado a ~5s de reloj)
+        // y 2 frames extra tras recibir el informe para que los números y la barra se pinten en pantalla.
+        let waiting_for_audit = if on_storage {
+            if self.audit_in_progress && elapsed < Duration::from_secs(5) {
+                true
+            } else {
+                cap.frames_after_audit = cap.frames_after_audit.saturating_add(1);
+                cap.frames_after_audit < 2
+            }
+        } else {
+            false
+        };
+
         if !cap.requested && cap.frame_count >= 6 && !waiting_for_audit {
             cap.requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-        } else if cap.frame_count >= 150 {
+        } else if elapsed >= Duration::from_secs(9) {
             tracing::error!(
-                "[LAUNCHER PREVIEW TIMEOUT] No se recibió captura tras {} frames.",
+                "[LAUNCHER PREVIEW TIMEOUT] No se recibió captura tras {:.1}s ({} frames).",
+                elapsed.as_secs_f32(),
                 cap.frame_count
             );
             cap.saved = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        ctx.request_repaint();
+        if waiting_for_audit {
+            ctx.request_repaint_after(Duration::from_millis(32));
+        } else {
+            ctx.request_repaint();
+        }
     }
 
     fn launch_world(
@@ -504,7 +537,10 @@ impl VoxLauncherApp {
                 self.running_client = Some(running);
             }
             Err(err) => {
-                let msg = format!("Error al lanzar {}: {err}", binary.path.display());
+                let msg = format!(
+                    "Error al lanzar {}: {err}",
+                    display_clean_path(&binary.path)
+                );
                 self.status_toast = Some((msg.clone(), MeadowPalette::TERRACOTTA_TEXT));
                 self.push_log(LogLevel::Error, msg);
             }
@@ -603,7 +639,11 @@ impl VoxLauncherApp {
                     (
                         MeadowPalette::GRASS_BRIGHT,
                         "Listo",
-                        format!("Cliente {} listo ({})", bin.build_kind, bin.path.display()),
+                        format!(
+                            "Cliente {} listo ({})",
+                            bin.build_kind,
+                            display_clean_path(&bin.path)
+                        ),
                     )
                 } else {
                     (
@@ -733,44 +773,61 @@ impl VoxLauncherApp {
             );
         }
 
-        // 1B. Selector flotante compacto de Dimensión (Overworld | Aetherium | Umbra) sobre el Dock izquierdo
+        // 1B. Selector flotante compacto de Dimensión (Overworld | Aetherium | Umbra) ajustado al contenido
         {
             let dim_bar_h = 36.0;
-            let dim_bar_w = 358.0_f32.min(dock_rect.width());
-            let dim_rect = Rect::from_min_size(
-                Pos2::new(dock_rect.min.x, dock_rect.min.y - dim_bar_h - 10.0),
-                Vec2::new(dim_bar_w, dim_bar_h),
-            );
-            let p = ui.painter();
-            p.rect_filled(
-                dim_rect.translate(Vec2::new(0.0, 2.0)),
-                CornerRadius::same(7),
-                Color32::from_black_alpha(90),
-            );
-            p.rect_filled(dim_rect, CornerRadius::same(7), MeadowPalette::DOCK_GLASS);
-            p.rect_stroke(
-                dim_rect,
-                CornerRadius::same(7),
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(142, 112, 76, 145)),
-                StrokeKind::Inside,
-            );
-
+            let bar_origin = Pos2::new(dock_rect.min.x, dock_rect.min.y - dim_bar_h - 10.0);
+            let bg_slot = ui.painter().add(egui::Shape::Noop);
             let mut picked_dim = None;
-            ui.scope_builder(
-                egui::UiBuilder::new().max_rect(dim_rect.shrink2(Vec2::new(10.0, 3.0))),
+
+            let inner_resp = ui.scope_builder(
+                egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                    bar_origin,
+                    Vec2::new(dock_rect.width(), dim_bar_h),
+                )),
                 |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
-                        ui.label(
-                            egui::RichText::new("Dimensión")
-                                .size(11.5)
-                                .strong()
-                                .color(MeadowPalette::PARCHMENT_TEXT),
-                        );
-                        picked_dim = dimension_pill_selector(ui, self.prefs.start_dimension);
-                    });
+                    egui::Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .inner_margin(Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                ui.label(
+                                    egui::RichText::new("Dimensión")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(MeadowPalette::PARCHMENT_TEXT),
+                                );
+                                picked_dim = dimension_pill_selector(ui, self.prefs.start_dimension);
+                            });
+                        })
                 },
             );
+
+            let dim_rect = inner_resp.inner.response.rect;
+            ui.painter().set(
+                bg_slot,
+                egui::Shape::Vec(vec![
+                    egui::Shape::rect_filled(
+                        dim_rect.translate(Vec2::new(0.0, 2.0)),
+                        CornerRadius::same(7),
+                        Color32::from_black_alpha(90),
+                    ),
+                    egui::Shape::rect_filled(
+                        dim_rect,
+                        CornerRadius::same(7),
+                        MeadowPalette::DOCK_GLASS,
+                    ),
+                    egui::Shape::rect_stroke(
+                        dim_rect,
+                        CornerRadius::same(7),
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(142, 112, 76, 145)),
+                        StrokeKind::Inside,
+                    ),
+                ]),
+            );
+
             if let Some(dim) = picked_dim
                 && self.prefs.start_dimension != dim
             {
@@ -979,12 +1036,14 @@ impl VoxLauncherApp {
                 });
             });
 
-            ui.add_space(14.0);
+            ui.add_space(10.0);
+            self.draw_inline_status_banner(ui);
 
             // Creador simple "Nuevo Mundo"
             draw_carved_stone_card(ui, |ui| {
                 vox_section_header(ui, "Nuevo Mundo");
                 ui.add_space(6.0);
+                let is_overworld = self.new_world_dimension == DimensionId::Overworld;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                     ui.add(
@@ -1006,6 +1065,7 @@ impl VoxLauncherApp {
                         ui,
                         "vox_new_world_biome_v3",
                         230.0,
+                        is_overworld,
                         &mut self.new_world_biome,
                     );
 
@@ -1016,27 +1076,39 @@ impl VoxLauncherApp {
                             self.new_world_name.trim().to_string()
                         };
                         let seed = parse_seed_or_hash(&self.new_world_seed, 2026);
+                        let effective_biome = if is_overworld {
+                            self.new_world_biome
+                        } else {
+                            None
+                        };
                         match create_world(
                             &self.paths.saves,
                             &name,
                             seed,
-                            self.new_world_biome,
+                            effective_biome,
                             self.new_world_dimension,
                         ) {
                             Ok(created) => {
                                 self.prefs.world_name = created.folder_name.clone();
                                 self.prefs.seed = created.meta.seed;
                                 self.prefs.start_biome = created.meta.start_biome;
-                                self.prefs.start_dimension = created.meta.start_dimension;
+                                self.prefs.start_dimension = created.meta.active_dimension;
                                 let _ = self.save_settings_and_prefs();
+                                let msg = format!(
+                                    "Mundo '{}' creado en {} (seed {}).",
+                                    created.meta.name,
+                                    created.meta.active_dimension.display_name(),
+                                    created.meta.seed
+                                );
+                                self.status_toast = Some((msg, MeadowPalette::MOSS_TEXT));
                                 self.push_log(
                                     LogLevel::System,
                                     format!(
                                         "Mundo '{}' creado ({}, seed {}) en {}",
                                         created.meta.name,
-                                        created.meta.start_dimension.display_name(),
+                                        created.meta.active_dimension.display_name(),
                                         created.meta.seed,
-                                        created.path.display()
+                                        display_clean_path(&created.path)
                                     ),
                                 );
                                 self.new_world_name.clear();
@@ -1062,6 +1134,13 @@ impl VoxLauncherApp {
                     );
                     if let Some(dim) = dimension_pill_selector(ui, self.new_world_dimension) {
                         self.new_world_dimension = dim;
+                    }
+                    if !is_overworld {
+                        ui.label(
+                            egui::RichText::new("· Bioma inicial: Solo Overworld")
+                                .size(11.5)
+                                .color(MeadowPalette::MUTED_EARTH),
+                        );
                     }
                 });
             });
@@ -1144,13 +1223,13 @@ impl VoxLauncherApp {
                                             StrokeKind::Inside,
                                         );
                                         let inner_icon = crest_box.shrink(4.0);
-                                        if world.meta.start_dimension != DimensionId::Overworld {
+                                        if world.meta.active_dimension != DimensionId::Overworld {
                                             paint_voxel_icon(
                                                 ui.ctx(),
                                                 p,
                                                 inner_icon,
                                                 dimension_signature_voxel(
-                                                    world.meta.start_dimension,
+                                                    world.meta.active_dimension,
                                                 ),
                                             );
                                         } else if let Some(biome) = world.meta.start_biome {
@@ -1204,7 +1283,7 @@ impl VoxLauncherApp {
 
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
-                                                let dim = world.meta.start_dimension;
+                                                let dim = world.meta.active_dimension;
                                                 let dim_col = dimension_accent_color(dim);
                                                 meadow_badge(
                                                     ui,
@@ -1244,7 +1323,7 @@ impl VoxLauncherApp {
                                                 world.folder_name.clone(),
                                                 world.meta.seed,
                                                 world.meta.start_biome,
-                                                world.meta.start_dimension,
+                                                world.meta.active_dimension,
                                             ));
                                         }
 
@@ -1254,7 +1333,7 @@ impl VoxLauncherApp {
                                                 world.folder_name.clone(),
                                                 world.meta.seed,
                                                 world.meta.start_biome,
-                                                world.meta.start_dimension,
+                                                world.meta.active_dimension,
                                             ));
                                         }
 
@@ -1322,6 +1401,43 @@ impl VoxLauncherApp {
         });
     }
 
+    fn draw_inline_status_banner(&mut self, ui: &mut egui::Ui) {
+        let Some((msg, col)) = self.status_toast.clone() else {
+            return;
+        };
+        let mut dismiss = false;
+        egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(24, 19, 15, 224))
+            .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.70)))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&msg).size(12.0).strong().color(col));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("×")
+                                        .size(13.5)
+                                        .color(MeadowPalette::PARCHMENT_TEXT),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+        ui.add_space(6.0);
+        if dismiss {
+            self.status_toast = None;
+        }
+    }
+
     // ========================================================================
     //  Vista "Ajustes" — Una Sola Ventana Serena con 3 Sub-Secciones Limpias
     // ========================================================================
@@ -1345,7 +1461,8 @@ impl VoxLauncherApp {
                 }
             });
 
-            ui.add_space(14.0);
+            ui.add_space(9.0);
+            self.draw_inline_status_banner(ui);
 
             match self.settings_section {
                 SettingsSection::Graphics => self.draw_settings_graphics_section(ui),
@@ -1390,145 +1507,13 @@ impl VoxLauncherApp {
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(7.0);
 
-        let mut changed = draw_graphics_settings_editor(ui, &mut self.settings.graphics);
-
-        ui.add_space(10.0);
-        draw_carved_stone_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                vox_section_header(ui, "Audio");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if vox_nature_checkbox(ui, &mut self.settings.audio.muted, "Silenciar")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            ui.add_enabled_ui(!self.settings.audio.muted, |ui| {
-                egui::Grid::new("vox_launcher_audio_grid_v4")
-                    .num_columns(2)
-                    .min_col_width(210.0)
-                    .spacing(Vec2::new(22.0, 7.0))
-                    .show(ui, |ui| {
-                        let audio_rows: [(&str, &str, &mut f32); 4] = [
-                            (
-                                "Volumen General",
-                                "vox_launcher_audio_master",
-                                &mut self.settings.audio.master_volume,
-                            ),
-                            (
-                                "Música",
-                                "vox_launcher_audio_music",
-                                &mut self.settings.audio.music_volume,
-                            ),
-                            (
-                                "Efectos",
-                                "vox_launcher_audio_sfx",
-                                &mut self.settings.audio.sfx_volume,
-                            ),
-                            (
-                                "Ambiente",
-                                "vox_launcher_audio_ambient",
-                                &mut self.settings.audio.ambient_volume,
-                            ),
-                        ];
-                        for (label, id_salt, val) in audio_rows {
-                            ui.label(label);
-                            let mut pct = (*val * 100.0).clamp(0.0, 100.0);
-                            if vox_nature_slider(
-                                ui,
-                                id_salt,
-                                &mut pct,
-                                0.0..=100.0,
-                                Some(1.0),
-                                |v| format!("{v:.0}%"),
-                            )
-                            .changed()
-                            {
-                                *val = (pct / 100.0).clamp(0.0, 1.0);
-                                changed = true;
-                            }
-                            ui.end_row();
-                        }
-                    });
-            });
-        });
-
-        ui.add_space(10.0);
-        draw_carved_stone_card(ui, |ui| {
-            vox_section_header(ui, "Controles y Cámara");
-            ui.add_space(6.0);
-            egui::Grid::new("vox_launcher_gameplay_grid_v3")
-                .num_columns(2)
-                .min_col_width(210.0)
-                .spacing(Vec2::new(22.0, 9.0))
-                .show(ui, |ui| {
-                    ui.label("Campo de Visión (FOV)");
-                    if vox_nature_slider(
-                        ui,
-                        "vox_launcher_fov_slider",
-                        &mut self.settings.graphics.fov_deg,
-                        60.0..=110.0,
-                        Some(1.0),
-                        |v| format!("{v:.0}°"),
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
-
-                    ui.label("Sensibilidad del Ratón");
-                    if vox_nature_slider(
-                        ui,
-                        "vox_launcher_sens_slider",
-                        &mut self.settings.gameplay.mouse_sensitivity,
-                        0.1..=5.0,
-                        Some(0.05),
-                        |v| format!("{v:.2}x"),
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
-
-                    ui.label("Opciones al iniciar");
-                    ui.horizontal_wrapped(|ui| {
-                        if vox_nature_checkbox(
-                            ui,
-                            &mut self.settings.gameplay.start_in_walk_mode,
-                            "Iniciar en Exploración",
-                        )
-                        .changed()
-                        {
-                            changed = true;
-                        }
-                        if vox_nature_checkbox(
-                            ui,
-                            &mut self.settings.gameplay.invert_y,
-                            "Invertir Eje Y",
-                        )
-                        .changed()
-                        {
-                            changed = true;
-                        }
-                        if vox_nature_checkbox(
-                            ui,
-                            &mut self.settings.gameplay.show_debug_hud,
-                            "Mostrar HUD técnico (F3)",
-                        )
-                        .changed()
-                        {
-                            changed = true;
-                        }
-                    });
-                    ui.end_row();
-                });
-        });
+        let changed = draw_launcher_graphics_body(
+            ui,
+            &mut self.settings,
+            &mut self.launcher_advanced_graphics_open,
+        );
 
         if changed {
             self.prefs.profile_name =
@@ -1545,7 +1530,7 @@ impl VoxLauncherApp {
             ui.label(
                 egui::RichText::new(format!(
                     "Entorno aislado en {} — cero archivos fuera del directorio.",
-                    self.rust_root.display()
+                    display_clean_path(&self.rust_root)
                 ))
                 .size(12.0)
                 .color(MeadowPalette::PARCHMENT_TEXT),
@@ -1611,18 +1596,34 @@ impl VoxLauncherApp {
         ui.add_space(10.0);
 
         let Some(report) = &self.disk_report else {
-            draw_carved_stone_card(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(24.0);
-                    ui.label(
-                        egui::RichText::new("Analizando C:\\VoxRust\\ y .vox-data...")
-                            .color(MeadowPalette::PARCHMENT_TEXT),
-                    );
-                    ui.add_space(24.0);
-                });
-            });
+            let elapsed_s = self
+                .audit_started_at
+                .map(|t| t.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
+            draw_storage_scanning_card(
+                ui,
+                &display_clean_path(&self.rust_root),
+                self.app_start.elapsed().as_secs_f32(),
+                elapsed_s,
+            );
             return;
         };
+
+        if audit_busy {
+            let elapsed_s = self
+                .audit_started_at
+                .map(|t| t.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
+            ui.horizontal(|ui| {
+                meadow_badge(
+                    ui,
+                    &format!("Actualizando escaneo ({elapsed_s:.1}s)..."),
+                    MeadowPalette::SUN_GOLD,
+                    MeadowPalette::STONE_DEEP,
+                );
+            });
+            ui.add_space(6.0);
+        }
 
         draw_carved_stone_card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1752,7 +1753,7 @@ impl VoxLauncherApp {
 
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(entry.path.display().to_string())
+                                egui::RichText::new(display_clean_path(&entry.path))
                                     .monospace()
                                     .size(10.5)
                                     .color(MeadowPalette::MUTED_EARTH),
@@ -1862,10 +1863,12 @@ impl eframe::App for VoxLauncherApp {
         self.poll_background_tasks();
         self.handle_capture_preview(ctx);
 
-        // 60 FPS fluidos sobre el paisaje animado; bajo consumo en vistas secundarias
+        // 60 FPS fluidos sobre el paisaje animado; animación suave durante escaneo de disco
         if self.active_tab == LauncherTab::Play {
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.running_client.is_some() || self.audit_in_progress {
+        } else if self.audit_in_progress {
+            ctx.request_repaint_after(Duration::from_millis(45));
+        } else if self.running_client.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
 
@@ -1933,40 +1936,461 @@ impl eframe::App for VoxLauncherApp {
     }
 }
 
+/// Cuerpo principal de `Ajustes > Gráficos`: vista compacta alineada 1:1 con el menú ESC
+/// (3 tarjetas de calidad, Hora/Clima, Audio 2×2 y desplegable de Motor Avanzado + Controles)
+/// que cabe íntegra y sin recorte a `1080×680`.
+fn draw_launcher_graphics_body(
+    ui: &mut egui::Ui,
+    settings: &mut GameSettings,
+    advanced_open: &mut bool,
+) -> bool {
+    let mut changed = false;
+
+    // 1. Tres tarjetas visuales de calidad (Fluido / Equilibrado / Épico)
+    draw_carved_stone_card(ui, |ui| {
+        vox_section_header(ui, "Calidad Visual");
+        ui.add_space(3.0);
+        if draw_simple_quality_cards(ui, &mut settings.graphics) {
+            changed = true;
+        }
+    });
+
+    ui.add_space(7.0);
+
+    // 2. Hora del Día y Clima en 2 filas limpias
+    draw_carved_stone_card(ui, |ui| {
+        vox_section_header(ui, "Hora del Día y Clima");
+        ui.add_space(4.0);
+
+        egui::Grid::new("vox_launcher_world_grid_v4")
+            .num_columns(2)
+            .min_col_width(96.0)
+            .spacing(Vec2::new(12.0, 6.0))
+            .show(ui, |ui| {
+                ui.label("Hora del Día");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    if vox_nature_slider_sized(
+                        ui,
+                        "vox_launcher_time_of_day",
+                        &mut settings.graphics.time_of_day,
+                        0.0..=24.0,
+                        Some(0.25),
+                        162.0,
+                        60.0,
+                        format_launcher_time_of_day,
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                    for (label, hour) in [
+                        ("Amanecer", 6.25f32),
+                        ("Mediodía", 12.5f32),
+                        ("Dorada", 17.25f32),
+                        ("Noche", 22.25f32),
+                    ] {
+                        let near = (settings.graphics.time_of_day - hour).abs() < 0.75;
+                        if vox_chip_button(ui, label, near).clicked() {
+                            settings.graphics.time_of_day = hour;
+                            changed = true;
+                        }
+                    }
+                    if vox_nature_checkbox(
+                        ui,
+                        &mut settings.graphics.auto_day_cycle,
+                        "Ciclo",
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Clima");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                    let auto_active = settings.graphics.weather_auto
+                        && settings.graphics.weather_override.is_none();
+                    if vox_chip_button(ui, "Auto", auto_active).clicked() {
+                        settings.graphics.weather_auto = true;
+                        settings.graphics.weather_override = None;
+                        changed = true;
+                    }
+                    for kind in [
+                        WeatherKind::Clear,
+                        WeatherKind::Rain,
+                        WeatherKind::Thunderstorm,
+                        WeatherKind::Snow,
+                        WeatherKind::Sandstorm,
+                        WeatherKind::Overcast,
+                    ] {
+                        let selected = settings.graphics.weather_override == Some(kind)
+                            && !settings.graphics.weather_auto;
+                        if vox_chip_button(ui, weather_short_label(kind), selected).clicked() {
+                            settings.graphics.weather_auto = false;
+                            settings.graphics.weather_override = Some(kind);
+                            changed = true;
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(7.0);
+
+    // 3. Audio completo en rejilla compacta 2×2 (General, Música, Efectos, Ambiente + Silenciar)
+    draw_carved_stone_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            vox_section_header(ui, "Audio");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if vox_nature_checkbox(ui, &mut settings.audio.muted, "Silenciar").changed() {
+                    changed = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.add_enabled_ui(!settings.audio.muted, |ui| {
+            let col_gap = 20.0_f32;
+            let avail_w = ui.available_width().max(520.0);
+            let col_w = (avail_w - col_gap) * 0.5;
+            let label_w = 70.0_f32;
+            let pill_w = 50.0_f32;
+            let track_w = (col_w - label_w - pill_w - 16.0).clamp(110.0, 220.0);
+
+            egui::Grid::new("vox_launcher_audio_grid_2x2")
+                .num_columns(2)
+                .min_col_width(col_w)
+                .max_col_width(col_w)
+                .spacing(Vec2::new(col_gap, 5.0))
+                .show(ui, |ui| {
+                    if draw_launcher_audio_cell(
+                        ui,
+                        "General",
+                        "vox_launcher_audio_master",
+                        &mut settings.audio.master_volume,
+                        label_w,
+                        track_w,
+                        pill_w,
+                    ) {
+                        changed = true;
+                    }
+                    if draw_launcher_audio_cell(
+                        ui,
+                        "Música",
+                        "vox_launcher_audio_music",
+                        &mut settings.audio.music_volume,
+                        label_w,
+                        track_w,
+                        pill_w,
+                    ) {
+                        changed = true;
+                    }
+                    ui.end_row();
+
+                    if draw_launcher_audio_cell(
+                        ui,
+                        "Efectos",
+                        "vox_launcher_audio_sfx",
+                        &mut settings.audio.sfx_volume,
+                        label_w,
+                        track_w,
+                        pill_w,
+                    ) {
+                        changed = true;
+                    }
+                    if draw_launcher_audio_cell(
+                        ui,
+                        "Ambiente",
+                        "vox_launcher_audio_ambient",
+                        &mut settings.audio.ambient_volume,
+                        label_w,
+                        track_w,
+                        pill_w,
+                    ) {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        });
+    });
+
+    ui.add_space(7.0);
+
+    // 4. Desplegable limpio de motor gráfico granular + Controles y Cámara
+    vox_collapsible_header(
+        ui,
+        advanced_open,
+        "Ajustes avanzados de motor y controles",
+        Some("MSAA · RTGI · Sombras · FOV · Sensibilidad"),
+    );
+
+    if *advanced_open {
+        ui.add_space(7.0);
+        if draw_graphics_settings_editor(ui, &mut settings.graphics) {
+            changed = true;
+        }
+
+        ui.add_space(8.0);
+        draw_carved_stone_card(ui, |ui| {
+            vox_section_header(ui, "Controles y Cámara");
+            ui.add_space(6.0);
+            egui::Grid::new("vox_launcher_gameplay_grid_v3")
+                .num_columns(2)
+                .min_col_width(210.0)
+                .spacing(Vec2::new(22.0, 8.0))
+                .show(ui, |ui| {
+                    ui.label("Campo de Visión (FOV)");
+                    if vox_nature_slider(
+                        ui,
+                        "vox_launcher_fov_slider",
+                        &mut settings.graphics.fov_deg,
+                        60.0..=110.0,
+                        Some(1.0),
+                        |v| format!("{v:.0}°"),
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("Sensibilidad del Ratón");
+                    if vox_nature_slider(
+                        ui,
+                        "vox_launcher_sens_slider",
+                        &mut settings.gameplay.mouse_sensitivity,
+                        0.1..=5.0,
+                        Some(0.05),
+                        |v| format!("{v:.2}x"),
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("Opciones al iniciar");
+                    ui.horizontal_wrapped(|ui| {
+                        if vox_nature_checkbox(
+                            ui,
+                            &mut settings.gameplay.start_in_walk_mode,
+                            "Iniciar en Exploración",
+                        )
+                        .changed()
+                        {
+                            changed = true;
+                        }
+                        if vox_nature_checkbox(
+                            ui,
+                            &mut settings.gameplay.invert_y,
+                            "Invertir Eje Y",
+                        )
+                        .changed()
+                        {
+                            changed = true;
+                        }
+                        if vox_nature_checkbox(
+                            ui,
+                            &mut settings.gameplay.show_debug_hud,
+                            "Mostrar HUD técnico (F3)",
+                        )
+                        .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                    ui.end_row();
+                });
+        });
+    }
+
+    changed
+}
+
+fn draw_launcher_audio_cell(
+    ui: &mut egui::Ui,
+    label: &str,
+    id_salt: &str,
+    value: &mut f32,
+    label_w: f32,
+    track_w: f32,
+    pill_w: f32,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_sized(
+            Vec2::new(label_w, 22.0),
+            egui::Label::new(
+                egui::RichText::new(label)
+                    .size(12.5)
+                    .color(MeadowPalette::CREAM_TEXT),
+            ),
+        );
+        let mut pct = (*value * 100.0).clamp(0.0, 100.0);
+        if vox_nature_slider_sized(
+            ui,
+            id_salt,
+            &mut pct,
+            0.0..=100.0,
+            Some(1.0),
+            track_w,
+            pill_w,
+            |v| format!("{v:.0}%"),
+        )
+        .changed()
+        {
+            *value = (pct / 100.0).clamp(0.0, 1.0);
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn format_launcher_time_of_day(hours: f32) -> String {
+    let wrapped = hours.rem_euclid(24.0);
+    let whole_h = wrapped.floor() as u32;
+    let mins = ((wrapped - whole_h as f32) * 60.0).round() as u32 % 60;
+    format!("{whole_h:02}:{mins:02}")
+}
+
+/// Tarjeta artesanal animada de progreso mientras se escanea `C:\VoxRust\` y `.vox-data`.
+fn draw_storage_scanning_card(
+    ui: &mut egui::Ui,
+    rust_root_display: &str,
+    anim_t: f32,
+    elapsed_secs: f32,
+) {
+    draw_carved_stone_card(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(20.0);
+
+            // Indicador pixel-art animado de 4 bloques esmeralda/oro en secuencia
+            let (dots_rect, _) =
+                ui.allocate_exact_size(Vec2::new(64.0, 14.0), egui::Sense::hover());
+            let p = ui.painter();
+            let active_idx = ((anim_t * 4.5) as usize) % 4;
+            for i in 0..4 {
+                let cx = dots_rect.min.x + 8.0 + i as f32 * 16.0;
+                let cy = dots_rect.center().y;
+                let is_lit = i == active_idx;
+                let sz = if is_lit { 9.0 } else { 6.5 };
+                let col = if is_lit {
+                    MeadowPalette::GRASS_SUNLIT
+                } else if (i + 1) % 4 == active_idx {
+                    MeadowPalette::SUN_GOLD
+                } else {
+                    Color32::from_rgb(76, 62, 48)
+                };
+                let sq = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(sz));
+                p.rect_filled(sq, CornerRadius::same(2), col);
+                p.rect_stroke(
+                    sq,
+                    CornerRadius::same(2),
+                    Stroke::new(1.0_f32, MeadowPalette::OAK_BARK),
+                    StrokeKind::Inside,
+                );
+            }
+
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "Escaneando {rust_root_display} y .vox-data..."
+                ))
+                .size(13.5)
+                .strong()
+                .color(MeadowPalette::CREAM_TEXT),
+            );
+            ui.add_space(8.0);
+
+            // Barra de progreso indeterminada tallada en piedra y pasto
+            let (bar_rect, _) =
+                ui.allocate_exact_size(Vec2::new(280.0, 10.0), egui::Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(bar_rect, CornerRadius::same(4), MeadowPalette::STONE_DEEP);
+            p.rect_stroke(
+                bar_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, MeadowPalette::STONE_BEVEL_HI),
+                StrokeKind::Inside,
+            );
+            let inner = bar_rect.shrink(2.0);
+            let seg_w = inner.width() * 0.34;
+            let phase = (anim_t * 0.72).fract();
+            let travel = inner.width() - seg_w;
+            // Vaivén suave sinusoidal
+            let t = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+            let x0 = inner.min.x + travel * t;
+            let seg = Rect::from_min_size(Pos2::new(x0, inner.min.y), Vec2::new(seg_w, inner.height()));
+            p.rect_filled(seg, CornerRadius::same(2), MeadowPalette::GRASS_BRIGHT);
+            p.rect_filled(
+                Rect::from_min_size(seg.min, Vec2::new(seg.width(), 2.0)),
+                CornerRadius::ZERO,
+                MeadowPalette::GRASS_SUNLIT,
+            );
+
+            ui.add_space(7.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "Midendo target/, cargo/, rustup/, llvm-mingw/ e higiene del entorno ({elapsed_secs:.1}s)"
+                ))
+                .size(11.5)
+                .color(MeadowPalette::PARCHMENT_TEXT),
+            );
+            ui.add_space(18.0);
+        });
+    });
+}
+
 /// Selector de los 24 biomas agrupado limpiamente por categoría natural.
 fn draw_grouped_biome_combobox(
     ui: &mut egui::Ui,
     id_salt: &str,
     width: f32,
+    enabled: bool,
     selected: &mut Option<BiomeId>,
 ) {
-    let current_label = match selected {
-        None => "Bioma: Automático (Pradera)".to_string(),
-        Some(b) => b.display_name().to_string(),
+    let current_label = if !enabled {
+        "Bioma: Solo Overworld".to_string()
+    } else {
+        match selected {
+            None => "Bioma: Automático (Pradera)".to_string(),
+            Some(b) => b.display_name().to_string(),
+        }
     };
-    egui::ComboBox::from_id_salt(id_salt)
-        .width(width)
-        .selected_text(current_label)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(selected, None, "Automático (Pradera natural)");
-            for category in BIOME_CATEGORY_ORDER {
-                ui.add_space(4.0);
-                ui.separator();
-                let cat_col = natural_biome_color(category);
-                ui.label(
-                    egui::RichText::new(biome_category_es(category))
-                        .size(11.0)
-                        .strong()
-                        .color(cat_col),
-                );
-                for biome in BiomeId::ALL
-                    .into_iter()
-                    .filter(|b| b.category() == category)
-                {
-                    ui.selectable_value(selected, Some(biome), biome.display_name());
+    let combo_resp = ui.add_enabled_ui(enabled, |ui| {
+        egui::ComboBox::from_id_salt(id_salt)
+            .width(width)
+            .selected_text(current_label)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(selected, None, "Automático (Pradera natural)");
+                for category in BIOME_CATEGORY_ORDER {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    let cat_col = natural_biome_color(category);
+                    ui.label(
+                        egui::RichText::new(biome_category_es(category))
+                            .size(11.0)
+                            .strong()
+                            .color(cat_col),
+                    );
+                    for biome in BiomeId::ALL
+                        .into_iter()
+                        .filter(|b| b.category() == category)
+                    {
+                        ui.selectable_value(selected, Some(biome), biome.display_name());
+                    }
                 }
-            }
-        });
+            })
+    });
+    if !enabled {
+        combo_resp.response.on_disabled_hover_text(
+            "El selector de bioma inicial solo aplica a la dimensión Overworld.",
+        );
+    }
 }
 
 fn draw_storage_stacked_bar(ui: &mut egui::Ui, report: &DiskAuditReport) {
@@ -2149,7 +2573,7 @@ fn run_smoke_test(project_root: &Path, rust_root: &Path) -> Result<(), String> {
         report.hygiene_clean,
         client
             .as_ref()
-            .map(|c| format!("{} ({})", c.build_kind, c.path.display()))
+            .map(|c| format!("{} ({})", c.build_kind, display_clean_path(&c.path)))
             .unwrap_or_else(|| "no compilado".to_string()),
     );
     Ok(())
@@ -2234,7 +2658,7 @@ mod tests {
         )
         .expect("create world");
         assert_eq!(created.folder_name, "My-Birch-Valley");
-        assert_eq!(created.meta.start_dimension, DimensionId::Aetherium);
+        assert_eq!(created.meta.active_dimension, DimensionId::Aetherium);
         assert!(created.size_bytes > 0);
 
         std::fs::write(created.path.join("chunks").join("c_0_0_0.voxc"), [42u8; 512])
@@ -2248,7 +2672,7 @@ mod tests {
             scanned[0].meta.start_biome,
             Some(BiomeId::CherryBlossomSanctuary)
         );
-        assert_eq!(scanned[0].meta.start_dimension, DimensionId::Aetherium);
+        assert_eq!(scanned[0].meta.active_dimension, DimensionId::Aetherium);
         assert_eq!(scanned[0].chunk_files, 1);
         assert!(scanned[0].size_bytes >= 512);
 
@@ -2687,5 +3111,142 @@ mod tests {
         assert!(crate::process::build_sanitized_cli_args(&flag_inject_profile).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn world_toml_active_dimension_roundtrip_blocks_overwrite_and_counts_v4_regions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vox_launcher_v4_worlds_schema_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let saves = tmp.join("saves");
+
+        // 1. Crear mundo en Umbra y verificar que world.toml persiste `active_dimension`
+        let created = create_world(&saves, "Umbra Citadel", 90909, None, DimensionId::Umbra)
+            .expect("create Umbra world");
+        let raw_toml = std::fs::read_to_string(created.path.join("world.toml")).unwrap();
+        assert!(
+            raw_toml.contains("active_dimension = \"Umbra\""),
+            "world.toml must serialize active_dimension matching vox_storage::WorldMetadata, got:\n{raw_toml}"
+        );
+        assert!(
+            !raw_toml.contains("start_dimension"),
+            "world.toml should no longer write legacy start_dimension key"
+        );
+
+        // 2. Rechazar sobrescritura silenciosa de un mundo existente
+        let dup_err = create_world(&saves, "Umbra Citadel", 12345, None, DimensionId::Overworld)
+            .expect_err("create_world must refuse to overwrite an existing world");
+        assert_eq!(dup_err.kind(), std::io::ErrorKind::AlreadyExists);
+        // Verificar que la semilla y dimensión originales quedaron intactas
+        let after_dup = scan_worlds(&saves);
+        assert_eq!(after_dup.len(), 1);
+        assert_eq!(after_dup[0].meta.seed, 90909);
+        assert_eq!(after_dup[0].meta.active_dimension, DimensionId::Umbra);
+
+        // 3. Retrocompatibilidad leyendo un world.toml legado con `start_dimension`
+        let legacy_dir = saves.join("legacy-aether");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(
+            legacy_dir.join("world.toml"),
+            "name = \"Legacy Aether\"\nseed = 4242\nstart_dimension = \"Aetherium\"\n",
+        )
+        .unwrap();
+
+        // 4. Conteo v4 de regiones en dimensions/<dim>/regions/*.voxr + legados chunks/*.voxc y regions/*.voxr
+        let ov_reg = created
+            .path
+            .join("dimensions")
+            .join("overworld")
+            .join("regions");
+        let ae_reg = created
+            .path
+            .join("dimensions")
+            .join("aetherium")
+            .join("regions");
+        let um_reg = created.path.join("dimensions").join("umbra").join("regions");
+        let leg_reg = created.path.join("regions");
+        std::fs::create_dir_all(&ov_reg).unwrap();
+        std::fs::create_dir_all(&ae_reg).unwrap();
+        std::fs::create_dir_all(&um_reg).unwrap();
+        std::fs::create_dir_all(&leg_reg).unwrap();
+
+        std::fs::write(ov_reg.join("r_0_0.voxr"), b"reg1").unwrap();
+        std::fs::write(ae_reg.join("r_0_0.voxr"), b"reg2").unwrap();
+        std::fs::write(um_reg.join("r_-1_0.voxr"), b"reg3").unwrap();
+        std::fs::write(um_reg.join("r_-1_0.voxr.tmp"), b"ignore-tmp").unwrap();
+        std::fs::write(leg_reg.join("r_0_1.voxr"), b"legacy-reg").unwrap();
+        std::fs::write(created.path.join("chunks").join("c_0_0_0.voxc"), b"legacy-chunk").unwrap();
+
+        assert_eq!(crate::worlds::count_chunk_files(&created.path), 5);
+
+        let scanned = scan_worlds(&saves);
+        assert_eq!(scanned.len(), 2);
+        let legacy = scanned
+            .iter()
+            .find(|w| w.folder_name == "legacy-aether")
+            .expect("legacy world scanned");
+        assert_eq!(legacy.meta.active_dimension, DimensionId::Aetherium);
+        let umbra = scanned
+            .iter()
+            .find(|w| w.folder_name == "Umbra-Citadel")
+            .expect("umbra world scanned");
+        assert_eq!(umbra.meta.active_dimension, DimensionId::Umbra);
+        assert_eq!(umbra.chunk_files, 5);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn display_clean_path_strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            display_clean_path(Path::new(r"\\?\C:\VoxRust\target\release\vox-client.exe")),
+            r"C:\VoxRust\target\release\vox-client.exe"
+        );
+        assert_eq!(
+            display_clean_path(Path::new(r"\\?\UNC\server\share\vox-client.exe")),
+            r"\\server\share\vox-client.exe"
+        );
+        assert_eq!(
+            display_clean_path(Path::new(r"C:\VoxRust\target\release\vox-client.exe")),
+            r"C:\VoxRust\target\release\vox-client.exe"
+        );
+    }
+
+    #[test]
+    fn launcher_settings_graphics_collapsed_fits_cleanly_at_1080x680() {
+        let ctx = egui::Context::default();
+        apply_launcher_meadow_theme(&ctx);
+        let mut settings = GameSettings::default();
+        let mut advanced_open = false;
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1080.0, 680.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut body_height = 0.0_f32;
+        for _ in 0..2 {
+            let _ = ctx.run(raw_input.clone(), |ctx| {
+                egui::Area::new(egui::Id::new("measure_launcher_gfx_collapsed"))
+                    .fixed_pos(Pos2::ZERO)
+                    .show(ctx, |ui| {
+                        // 940px panel max width - 44px horizontal inner margins = 896px
+                        ui.set_width(896.0);
+                        let start_y = ui.cursor().min.y;
+                        let _ = draw_launcher_graphics_body(ui, &mut settings, &mut advanced_open);
+                        body_height = ui.cursor().min.y - start_y;
+                    });
+            });
+        }
+        // Available height inside 1080x680: 680 - 54 (top bar) - 36 (margins) - 42 (panel pad) - 82 (header+sync) = 466px
+        assert!(
+            body_height < 462.0,
+            "Collapsed Launcher Graphics body height ({body_height:.1}px) overflows 1080x680 viewport!"
+        );
     }
 }

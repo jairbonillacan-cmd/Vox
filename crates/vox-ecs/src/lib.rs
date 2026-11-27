@@ -601,5 +601,98 @@ mod tests {
             boxes.iter().any(|b| b.color_rgb[0] < 0.55 && b.color_rgb[2] > 0.50),
             "Aetherium StoneGolem should include darker slate-marble joints for contrast"
         );
+
+        // StoneGolem chest rune emissive must stay calibrated (~0.50..0.64 -> ~1.6 HDR after 2.85x shader scale)
+        // so cyan/gold runes never clip to pure white #FFFFFF!
+        let emissive_parts: Vec<&MobBoxInstance> =
+            boxes.iter().filter(|b| b.emissive > 0.01).collect();
+        assert_eq!(emissive_parts.len(), 3, "StoneGolem should have chest rune + 2 glowing eyes");
+        for part in emissive_parts {
+            assert!(
+                (0.40..=0.72).contains(&part.emissive),
+                "StoneGolem emissive ({}) should target ~1.6 HDR after shader scale without blowing out",
+                part.emissive
+            );
+        }
+    }
+
+    #[test]
+    fn reef_fish_is_larger_with_articulated_dorsal_and_forked_tail_fins() {
+        let mut world = MobWorld::with_seed(77);
+        world.spawn_mob(MobKind::ReefFish, Vec3::new(0.5, 2.5, 0.5), 0.0);
+        let mut boxes = Vec::new();
+        world.collect_render_instances(&mut boxes);
+
+        // Body + stripe + eyes + dorsal fin + 2 pectoral fins + 2 forked tail lobes = 8 parts.
+        assert_eq!(
+            boxes.len(),
+            8,
+            "ReefFish should emit 8 vivid articulated parts, got {}",
+            boxes.len()
+        );
+        let body_len = boxes[0].half_extents[0] * 2.0;
+        assert!(
+            (0.42..=0.56).contains(&body_len),
+            "ReefFish body length should be 0.42..=0.56m for underwater readability, got {body_len}"
+        );
+        for inst in &boxes {
+            assert_mob_box_finite(inst);
+        }
+    }
+
+    #[test]
+    fn aetherium_ground_mobs_never_walk_off_floating_island_ledges() {
+        // Small floating Aetherium island: x in [-4..=4], z in [-4..=4], solid only at y=63..=64,
+        // surrounded on all sides by endless empty sky void!
+        let floating_island = FnVoxelQuery(|x: i64, y: i64, z: i64| {
+            if (-4..=4).contains(&x) && (-4..=4).contains(&z) {
+                if y == 64 {
+                    VoxelId::AETHER_GRASS
+                } else if y == 63 {
+                    VoxelId::AETHER_STONE
+                } else {
+                    VoxelId::AIR
+                }
+            } else {
+                VoxelId::AIR
+            }
+        });
+
+        let mut world = MobWorld::with_seed(31415);
+        // Aim both a MeadowSheep and StoneGolem straight toward the +X island void dropoff!
+        world.spawn_mob_in_dimension(
+            MobKind::MeadowSheep,
+            Vec3::new(2.5, 65.0, 0.5),
+            0.0,
+            DimensionId::Aetherium,
+        );
+        world.spawn_mob_in_dimension(
+            MobKind::StoneGolem,
+            Vec3::new(0.5, 65.0, 2.5),
+            std::f32::consts::FRAC_PI_2,
+            DimensionId::Aetherium,
+        );
+
+        for _ in 0..300 {
+            world.update(
+                1.0 / 30.0,
+                Vec3::new(0.5, 66.0, 0.5),
+                DimensionId::Aetherium,
+                BiomeId::BirchWhisperForest,
+                &floating_island,
+            );
+            for kind in [MobKind::MeadowSheep, MobKind::StoneGolem] {
+                for pos in world.positions_of_kind(kind) {
+                    assert!(
+                        pos.x >= -4.0 && pos.x <= 5.0 && pos.z >= -4.0 && pos.z <= 5.0,
+                        "{kind:?} walked off Aetherium floating island into void: pos={pos:?}"
+                    );
+                    assert!(
+                        pos.y >= 64.5,
+                        "{kind:?} fell off Aetherium island: pos={pos:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -14,7 +14,7 @@ use crate::widgets::{
     draw_grass_crowned_panel, draw_oak_timber_panel, draw_pixel_bevel_box, paint_pixel_sparkle,
     vox_chip_button, vox_terracotta_button, vox_wood_button,
 };
-use crate::{HudState, InventorySort};
+use crate::{HudState, InventorySort, UiAction};
 
 /// Chips rápidos de categoría mostrados en la barra del Cofre de Bloques.
 pub const INVENTORY_CATEGORY_CHIPS: [&str; 9] = [
@@ -115,11 +115,16 @@ pub fn filtered_materials_by_chip(
 }
 
 /// Dibuja la ventana modal simplificada del Cofre de Bloques (`E` / `Tab`).
-pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
+pub fn draw_inventory_modal(
+    ctx: &egui::Context,
+    hud: &mut HudState,
+    actions: &mut Vec<UiAction>,
+) {
     draw_modal_backdrop(ctx, "vox_inventory_backdrop");
 
     let screen = ctx.screen_rect();
-    let modal_w = (screen.width() - 64.0).clamp(540.0, 840.0);
+    let min_modal_w = (screen.width() - 32.0).clamp(320.0, 680.0);
+    let modal_w = (screen.width() - 64.0).clamp(min_modal_w, 860.0);
     let modal_h = (screen.height() - 72.0).clamp(450.0, 640.0);
 
     egui::Area::new(egui::Id::new("vox_inventory_modal"))
@@ -180,6 +185,7 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if vox_wood_button(ui, "Cerrar (E)", false).clicked() {
                             hud.inventory_open = false;
+                            actions.push(UiAction::ResumeGame);
                         }
                     });
                 });
@@ -264,12 +270,12 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                         let spacing = 10.0;
                         let card_h = 68.0;
                         let avail_w = (ui.available_width() - 12.0).max(320.0);
-                        let cols = ((avail_w + spacing) / (158.0 + spacing))
+                        let cols = ((avail_w + spacing) / (194.0 + spacing))
                             .floor()
                             .max(2.0) as usize;
                         let card_w = ((avail_w - spacing * (cols.saturating_sub(1) as f32))
                             / cols as f32)
-                            .max(140.0);
+                            .max(168.0);
                         let equipped = hud.selected_voxel();
 
                         egui::Grid::new("vox_inventory_material_grid")
@@ -334,11 +340,19 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                                     );
 
                                     let text_x = slot_well.max.x + 10.0;
+                                    let max_text_w = (rect.max.x - text_x - 8.0).max(80.0);
+                                    let name_font = FontId::proportional(12.0);
+                                    let display_label = fit_inventory_label(
+                                        painter,
+                                        vis.display_name,
+                                        &name_font,
+                                        max_text_w,
+                                    );
                                     painter.text(
                                         Pos2::new(text_x, rect.min.y + 15.0),
                                         Align2::LEFT_TOP,
-                                        truncate_label(vis.display_name, 14),
-                                        FontId::proportional(12.5),
+                                        display_label,
+                                        name_font,
                                         VoxPalette::TEXT_PRIMARY,
                                     );
 
@@ -381,14 +395,14 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                 draw_oak_timber_panel(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(
                             egui::RichText::new("Hotbar")
                                 .size(12.5)
                                 .strong()
                                 .color(VoxPalette::TEXT_PRIMARY),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         for slot_idx in 0..9 {
                             let voxel = hud.hotbar[slot_idx];
                             let selected = hud.selected_slot == slot_idx;
@@ -442,6 +456,64 @@ pub fn draw_inventory_modal(ctx: &egui::Context, hud: &mut HudState) {
                 });
             });
         });
+}
+
+/// Ajusta un nombre de bloque al ancho disponible en píxeles (~20-22 caracteres completos en
+/// tarjetas normales) preservando siempre el sufijo distintivo si requiere compactarse.
+pub(crate) fn fit_inventory_label(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    max_width: f32,
+) -> String {
+    let fits = |candidate: &str| {
+        painter
+            .layout_no_wrap(candidate.to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= max_width
+    };
+    if fits(text) {
+        return text.to_string();
+    }
+
+    // Compactación inteligente conservando palabras clave diferenciadoras (ej. Cyan/Amber/Violet, Frame/Core)
+    let compact = compact_block_label(text);
+    if fits(&compact) {
+        return compact;
+    }
+
+    let chars: Vec<char> = compact.chars().collect();
+    let mut best = String::new();
+    for len in (4..chars.len()).rev() {
+        let candidate = format!("{}…", chars[..len].iter().collect::<String>().trim_end());
+        if fits(&candidate) {
+            best = candidate;
+            break;
+        }
+    }
+    if best.is_empty() {
+        truncate_label(&compact, 18)
+    } else {
+        best
+    }
+}
+
+/// Abrevia solo prefijos largos repetitivos manteniendo intacto el color/variante distintiva.
+pub(crate) fn compact_block_label(text: &str) -> String {
+    if let Some(rest) = text.strip_suffix(" Stained Glass") {
+        return format!("{rest} Glass");
+    }
+    if let Some(rest) = text.strip_suffix(" Glow Mushroom") {
+        return format!("{rest} Glow Shroom");
+    }
+    if let Some(rest) = text.strip_prefix("Aether Portal ") {
+        return format!("Aether P. {rest}");
+    }
+    if let Some(rest) = text.strip_prefix("Umbra Portal ") {
+        return format!("Umbra P. {rest}");
+    }
+    text.to_string()
 }
 
 fn truncate_label(text: &str, max_chars: usize) -> String {

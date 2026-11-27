@@ -70,12 +70,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun = normalize(frame.sun_dir.xyz);
     let atm = eval_atmosphere_state(sun, frame.weather_params, frame.env_params);
 
-    if strength <= 0.001 || atm.dim_id == DIM_UMBRA {
+    if strength <= 0.001 || atm.dim_id == DIM_UMBRA || frame.underwater_params.x > 0.5 {
         return vec4<f32>(0.0);
     }
 
     let underground_fade = select(1.0, smoothstep(-24.0, 6.0, frame.camera_pos.y), atm.dim_id == DIM_OVERWORLD);
-    let beam_energy = atm.light_energy;
+    let beam_energy = atm.direct_sun_energy;
     if underground_fade <= 0.005 || beam_energy <= 0.01 {
         return vec4<f32>(0.0);
     }

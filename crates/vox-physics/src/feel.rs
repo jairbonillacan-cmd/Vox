@@ -22,6 +22,14 @@ pub const GRAPPLE_FOV_OFFSET_DEG: f32 = 9.0;
 pub const PORTAL_DWELL_SECS: f32 = 0.65;
 /// Post-teleport cooldown preventing accidental immediate return ping-pong (`4.0s`).
 pub const PORTAL_COOLDOWN_SECS: f32 = 4.0;
+/// Post-break cooldown (`0.14s`) while holding LMB so continuous mining feels rhythmic and intentional.
+pub const POST_BREAK_COOLDOWN_SECS: f32 = 0.14;
+/// Maximum material break duration (`0.12s`) eligible for crisp single-tap instant break.
+pub const FRAGILE_TAP_MAX_DURATION_SECS: f32 = 0.12;
+/// Top Y coordinate (inclusive) of the unbreakable Overworld bedrock floor (`-256..=-252`).
+pub const OVERWORLD_BEDROCK_CEILING_Y: i64 = -252;
+/// Top Y coordinate (inclusive) of the unbreakable Umbra bedrock floor (`-128..=-124`).
+pub const UMBRA_BEDROCK_CEILING_Y: i64 = -124;
 
 /// First-person tactile camera & viewmodel feel state.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -196,15 +204,15 @@ impl CameraFeel {
 /// Returns the crisp, tactile break duration (seconds) for any voxel material.
 ///
 /// Tiers:
-/// - `0.12s`: leaves, flora, glass, snow, clouds, glowing mushrooms, torches, ash
+/// - `0.12s`: leaves, flora, portal cores, glass, snow, clouds, glowing mushrooms, torches, ash
 /// - `0.22s`: dirt, grass, sand, podzol, mud, logs, planks, crates, bookshelves
 /// - `0.38s`: stone, bricks, marble, terracotta, sandstone, ice, crystal, metals, runes
 /// - `0.65s`: obsidian, basalt, Umbra basalt, Umbra portal frames
 pub const fn material_break_duration(voxel: VoxelId) -> f32 {
-    if voxel.is_air() || voxel.is_water() || voxel.is_portal_core() {
+    if voxel.is_air() || voxel.is_water() {
         return 0.0;
     }
-    if voxel.is_tree_leaves() || voxel.is_cross_flora() {
+    if voxel.is_tree_leaves() || voxel.is_cross_flora() || voxel.is_portal_core() {
         return 0.12;
     }
     match voxel.0 {
@@ -219,12 +227,34 @@ pub const fn material_break_duration(voxel: VoxelId) -> f32 {
     }
 }
 
+/// Returns `true` if the voxel at `pos` in `dim` cannot be mined/broken (air, water, out of
+/// dimension build bounds, Overworld bedrock `y <= -252`, or Umbra bedrock `y <= -124`).
+#[inline]
+pub const fn is_unbreakable(pos: WorldPos, voxel: VoxelId, dim: DimensionId) -> bool {
+    if voxel.is_air() || voxel.is_water() {
+        return true;
+    }
+    let (min_y, max_y) = dim.y_range();
+    if pos.y < min_y || pos.y >= max_y {
+        return true;
+    }
+    match dim {
+        DimensionId::Overworld => pos.y <= OVERWORLD_BEDROCK_CEILING_Y,
+        DimensionId::Umbra => pos.y <= UMBRA_BEDROCK_CEILING_Y,
+        DimensionId::Aetherium => false,
+    }
+}
+
 /// Progressive timed voxel mining tracker driving crack overlays and break completion.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BlockBreaker {
     target: Option<(WorldPos, VoxelId)>,
     elapsed: f32,
     duration: f32,
+    /// Remaining rhythmic pause (`0.14s`) after breaking a block while continuing to hold LMB.
+    pub post_break_cooldown: f32,
+    dimension: DimensionId,
+    tap_pending: bool,
 }
 
 impl BlockBreaker {
@@ -233,11 +263,73 @@ impl BlockBreaker {
             target: None,
             elapsed: 0.0,
             duration: 0.0,
+            post_break_cooldown: 0.0,
+            dimension: DimensionId::Overworld,
+            tap_pending: false,
         }
     }
 
-    /// Cancels any active mining progress.
+    /// Returns `true` if `(pos, voxel)` is unbreakable in `dim` (e.g. Overworld bedrock `y <= -252`
+    /// or Umbra bedrock `y <= -124`).
+    #[inline]
+    pub const fn is_unbreakable(pos: WorldPos, voxel: VoxelId, dim: DimensionId) -> bool {
+        is_unbreakable(pos, voxel, dim)
+    }
+
+    /// Configures the active dimension used for bedrock/bounds unbreakability checks in [`Self::update`].
+    #[inline]
+    pub fn set_dimension(&mut self, dim: DimensionId) {
+        self.dimension = dim;
+    }
+
+    /// Returns the active dimension used for unbreakability checks.
+    #[inline]
+    pub const fn dimension(&self) -> DimensionId {
+        self.dimension
+    }
+
+    /// Signals a fresh LMB tap/press so fragile blocks (`<= 0.12s`, such as cross-flora, leaves,
+    /// glass, torches, and portal cores) break immediately and any held post-break cooldown clears.
+    pub fn on_tap_press(&mut self) {
+        self.post_break_cooldown = 0.0;
+        self.tap_pending = true;
+    }
+
+    /// Synchronously attempts a crisp single-tap break on fragile (`<= 0.12s`) blocks without
+    /// waiting for the next frame tick. Returns `Some((pos, voxel))` if immediately broken.
+    pub fn try_tap_break(
+        &mut self,
+        targeted_voxel: Option<(WorldPos, VoxelId)>,
+        dim: DimensionId,
+    ) -> Option<(WorldPos, VoxelId)> {
+        self.dimension = dim;
+        self.post_break_cooldown = 0.0;
+        self.tap_pending = false;
+        let (pos, voxel) = targeted_voxel?;
+        if Self::is_unbreakable(pos, voxel, dim) {
+            self.clear_active_target();
+            return None;
+        }
+        let duration = material_break_duration(voxel);
+        if duration > 0.0 && duration <= FRAGILE_TAP_MAX_DURATION_SECS {
+            self.clear_active_target();
+            self.post_break_cooldown = POST_BREAK_COOLDOWN_SECS;
+            return Some((pos, voxel));
+        }
+        None
+    }
+
+    /// Cancels any active mining progress, pending tap, and post-break cooldown.
     pub fn reset(&mut self) {
+        self.target = None;
+        self.elapsed = 0.0;
+        self.duration = 0.0;
+        self.post_break_cooldown = 0.0;
+        self.tap_pending = false;
+    }
+
+    #[inline]
+    fn clear_active_target(&mut self) {
         self.target = None;
         self.elapsed = 0.0;
         self.duration = 0.0;
@@ -252,7 +344,8 @@ impl BlockBreaker {
         Some((pos, (self.elapsed / self.duration).clamp(0.0, 1.0)))
     }
 
-    /// Advances mining state. Returns `Some((pos, voxel))` on the exact tick a block breaks.
+    /// Advances mining state using the currently configured [`Self::dimension`].
+    /// Returns `Some((pos, voxel))` on the exact tick a block breaks.
     pub fn update(
         &mut self,
         dt: f32,
@@ -260,27 +353,80 @@ impl BlockBreaker {
         targeted_voxel: Option<(WorldPos, VoxelId)>,
         instant_break: bool,
     ) -> Option<(WorldPos, VoxelId)> {
-        if !holding_mine {
-            self.reset();
+        self.update_in_dimension(dt, holding_mine, targeted_voxel, self.dimension, instant_break)
+    }
+
+    /// Dimension-aware mining update: skips crack progression on unbreakable blocks (such as
+    /// Overworld `y <= -252` bedrock), supports single-tap fragile breaking via [`Self::on_tap_press`],
+    /// and enforces [`POST_BREAK_COOLDOWN_SECS`] (`0.14s`) between consecutive held breaks.
+    pub fn update_in_dimension(
+        &mut self,
+        dt: f32,
+        holding_mine: bool,
+        targeted_voxel: Option<(WorldPos, VoxelId)>,
+        dim: DimensionId,
+        instant_break: bool,
+    ) -> Option<(WorldPos, VoxelId)> {
+        self.dimension = dim;
+        let step_dt = if dt.is_finite() && dt > 0.0 {
+            dt.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        let tap_fired = std::mem::take(&mut self.tap_pending);
+
+        if !holding_mine && !tap_fired {
+            self.clear_active_target();
+            self.post_break_cooldown = 0.0;
             return None;
         }
+
         let Some((pos, voxel)) = targeted_voxel else {
-            self.reset();
+            self.clear_active_target();
+            if self.post_break_cooldown > 0.0 {
+                self.post_break_cooldown = (self.post_break_cooldown - step_dt).max(0.0);
+            }
             return None;
         };
-        if voxel.is_air() {
-            self.reset();
+
+        if Self::is_unbreakable(pos, voxel, dim) {
+            self.clear_active_target();
+            if self.post_break_cooldown > 0.0 {
+                self.post_break_cooldown = (self.post_break_cooldown - step_dt).max(0.0);
+            }
             return None;
         }
 
         if instant_break {
-            self.reset();
+            self.clear_active_target();
+            self.post_break_cooldown = 0.0;
             return Some((pos, voxel));
         }
 
         let duration = material_break_duration(voxel);
         if duration <= 0.0 {
-            self.reset();
+            self.clear_active_target();
+            return None;
+        }
+
+        // Crisp tap-break: clicking once on fragile cross-flora, leaves, glass, or portal cores
+        // breaks them immediately on click instead of requiring a sustained hold.
+        if tap_fired && duration <= FRAGILE_TAP_MAX_DURATION_SECS {
+            self.clear_active_target();
+            self.post_break_cooldown = POST_BREAK_COOLDOWN_SECS;
+            return Some((pos, voxel));
+        }
+
+        if !holding_mine {
+            self.clear_active_target();
+            self.post_break_cooldown = 0.0;
+            return None;
+        }
+
+        // Rhythmic post-break pause while continuously holding LMB.
+        if self.post_break_cooldown > 0.0 {
+            self.clear_active_target();
+            self.post_break_cooldown = (self.post_break_cooldown - step_dt).max(0.0);
             return None;
         }
 
@@ -290,12 +436,13 @@ impl BlockBreaker {
             self.duration = duration;
         }
 
-        if dt.is_finite() && dt > 0.0 {
-            self.elapsed += dt.clamp(0.0, 0.25);
+        if step_dt > 0.0 {
+            self.elapsed += step_dt;
         }
 
         if self.elapsed >= self.duration {
-            self.reset();
+            self.clear_active_target();
+            self.post_break_cooldown = POST_BREAK_COOLDOWN_SECS;
             return Some((pos, voxel));
         }
 

@@ -886,7 +886,7 @@ fn make_glass(
     }
     if is_inner_rim && (!(x + y).is_multiple_of(3) || stained) {
         return Texel::new(lerp_rgb(frame_dark, frame_light, 0.55 + fbm * 0.35), 0.22, 0.92, 0.0, 0.78)
-            .with_alpha(if stained { 0.84 } else { 0.62 });
+            .with_alpha(if stained { 0.84 } else { 0.46 });
     }
     // Delicate leaded diamond mullion on stained glass
     let cx = (x as i32 - 8).abs();
@@ -900,8 +900,9 @@ fn make_glass(
         || ((x + y) == 7 && (3..=4).contains(&x))
         || ((x + y) == 22 && (10..=12).contains(&x));
     if diag_glint {
+        let glint_boost = if stained { 0.36 } else { 0.22 };
         return Texel::new(pane_glint, 0.06, 1.0, 0.0, 0.64)
-            .with_alpha((pane_alpha + 0.36).min(0.86));
+            .with_alpha((pane_alpha + glint_boost).min(0.86));
     }
     let tint = lerp_rgb(pane_mid, pane_glint, fbm * 0.32);
     Texel::new(tint, 0.08, 0.94, 0.0, 0.42).with_alpha(pane_alpha)
@@ -1972,7 +1973,7 @@ fn eval_texel(layer: u32, x: u32, y: u32) -> Texel {
             [218, 238, 246],
             [184, 220, 234],
             [244, 252, 255],
-            0.26,
+            0.11,
             false,
         ),
         tile::STAINED_GLASS_CYAN => make_glass(

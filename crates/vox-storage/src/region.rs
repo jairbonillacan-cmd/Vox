@@ -141,6 +141,10 @@ impl RegionIndexCache {
         self.regions.remove(&key);
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.regions.clear();
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.regions.len()

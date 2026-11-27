@@ -132,7 +132,7 @@ fn fs_mob(in: MobVsOut) -> @location(0) vec4<f32> {
     let sun_color = atm.sun_color * surface_sun_mask;
 
     var shadow = 1.0;
-    if ndl > 0.005 && atm.light_energy > 0.01 && surface_sun_mask > 0.005 {
+    if ndl > 0.005 && atm.direct_sun_energy > 0.01 && surface_sun_mask > 0.005 {
         if frame.render_flags.z > 0.5 {
             shadow *= eval_cloud_shadow_factor(
                 in.world_pos,
@@ -157,10 +157,12 @@ fn fs_mob(in: MobVsOut) -> @location(0) vec4<f32> {
 
     let hemi_t = n.y * 0.5 + 0.5;
     var indirect = mix(atm.ground_bounce, atm.sky_hemi, hemi_t) * 0.52;
+    var mob_sky_vis = 0.75 * surface_sun_mask;
     if frame.render_flags.w > 0.5 && probe_grid.origin_probes.w != 0 {
         let rtgi = sample_rtgi_probes(in.world_pos, n, frame.render_flags.w);
-        let rtgi_indirect = rtgi.irradiance * 0.60 + atm.sky_hemi * rtgi.sky_vis * 0.14 + vec3<f32>(0.004, 0.006, 0.010);
+        let rtgi_indirect = rtgi.irradiance * 0.72 + atm.sky_hemi * rtgi.sky_vis * 0.16 + vec3<f32>(0.008, 0.011, 0.016) * max(atm.light_energy, 0.22);
         indirect = mix(indirect, rtgi_indirect, rtgi.confidence);
+        mob_sky_vis = mix(mob_sky_vis, rtgi.sky_vis, rtgi.confidence);
     } else {
         let half_lambert = dot(n, eff_sun) * 0.5 + 0.5;
         indirect = mix(atm.ground_bounce * 0.76, atm.sky_hemi * 0.80, hemi_t) + sun_color * (0.065 * half_lambert);
@@ -172,11 +174,18 @@ fn fs_mob(in: MobVsOut) -> @location(0) vec4<f32> {
     let spec_pow = mix(96.0, 12.0, roughness * roughness);
     let spec = pow(max(dot(n, h_vec), 0.0), spec_pow) * mix(0.04, 0.14, 1.0 - roughness) * shadow * ndl;
 
+    // Subtle directional moonlight on mobs at night
+    var moon_diffuse = vec3<f32>(0.0);
+    if atm.moon_energy > 0.01 && surface_sun_mask > 0.005 {
+        let mndl = max(dot(n, atm.moon_dir), 0.0);
+        moon_diffuse = albedo * atm.moon_color * (0.16 + 0.84 * mndl) * mix(0.32, 1.0, mob_sky_vis) * surface_sun_mask;
+    }
+
     // Crisp 3D voxel face contrast (+Y brightest, +X/-X/+Z/-Z sculpted distinctly, -Y shadowed)
     let up_shade = mix(0.62, 1.08, clamp(hemi_t, 0.0, 1.0));
     let side_contrast = 1.0 + 0.11 * n.x - 0.08 * abs(n.z) + 0.04 * n.z;
     let dir_shade = clamp(up_shade * mix(side_contrast, 1.0, abs(n.y)), 0.58, 1.10);
-    var lit = (albedo * sun_color * ndl * shadow * 1.24 + albedo * indirect * dir_shade) * edge_ao + sun_color * spec;
+    var lit = (albedo * sun_color * ndl * shadow * 1.24 + moon_diffuse + albedo * indirect * dir_shade) * edge_ao + sun_color * spec;
 
     // HDR Emissive glow (Stone Golem runes, Fireflies, AbyssDrifter cores!)
     if in.emissive > 0.001 {
@@ -195,6 +204,9 @@ fn fs_mob(in: MobVsOut) -> @location(0) vec4<f32> {
         frame.volumetric_params,
         frame.weather_params,
         frame.env_params,
+        frame.underwater_params,
+        frame.camera_pos.w,
+        smoothstep(0.18, 0.72, max(n.y, 0.0)),
         1.0,
         is_iso,
     );
@@ -265,14 +277,40 @@ fn fs_viewmodel(in: VmVsOut) -> @location(0) vec4<f32> {
     let fwd_len = length(viewmodel.camera_fwd.xyz);
     let v_to_cam = select(vec3<f32>(0.0, 0.0, 1.0), -viewmodel.camera_fwd.xyz / fwd_len, fwd_len > 1e-4);
 
+    let eye_pos = frame.camera_pos.xyz;
+    let surface_mask = select(1.0, smoothstep(-28.0, 4.0, eye_pos.y), atm.dim_id == DIM_OVERWORLD);
+    let vm_sun_color = atm.sun_color * surface_mask;
     let ndl = max(dot(n, atm.eff_sun), 0.0);
     let hemi_t = n.y * 0.5 + 0.5;
-    let amb = mix(atm.ground_bounce * 1.05, atm.sky_hemi * 1.05, hemi_t) + vec3<f32>(0.045, 0.050, 0.062);
+
+    // Sample local shadow + RTGI environment at eye position so held block blends cleanly in forests, caves & night!
+    var vm_shadow = 1.0;
+    if frame.render_flags.x > 0.5 && atm.direct_sun_energy > 0.01 && surface_mask > 0.01 {
+        let hit_res = trace_brickmap_shadow(eye_pos + vec3<f32>(0.0, 0.12, 0.0), atm.eff_sun, 32, 72.0);
+        if hit_res.x < 0.5 {
+            vm_shadow = 0.24;
+        }
+    }
+
+    let cave_amb = mix(vec3<f32>(0.016, 0.024, 0.042), vec3<f32>(0.036, 0.018, 0.016), smoothstep(-145.0, -205.0, eye_pos.y));
+    let surface_amb = mix(atm.ground_bounce * 0.92, atm.sky_hemi * 0.96, hemi_t);
+    var amb = mix(cave_amb, surface_amb, surface_mask);
+    var vm_sky_vis = surface_mask;
+    if frame.render_flags.w > 0.5 && probe_grid.origin_probes.w != 0 {
+        let rtgi = sample_rtgi_probes(eye_pos, n, frame.render_flags.w);
+        let rtgi_amb = rtgi.irradiance * 0.85 + atm.sky_hemi * rtgi.sky_vis * surface_mask * 0.18;
+        amb = mix(amb, rtgi_amb, rtgi.confidence * 0.72);
+        vm_sky_vis = mix(surface_mask, rtgi.sky_vis, rtgi.confidence);
+    }
+    amb += vec3<f32>(0.012, 0.016, 0.024) * max(atm.light_energy * surface_mask, 0.18 + atm.moon_energy * 0.30);
+
+    let moon_lit = atm.moon_color * (0.20 + 0.80 * max(dot(n, atm.moon_dir), 0.0)) * mix(0.30, 1.0, vm_sky_vis) * surface_mask;
+
     let h_raw = atm.eff_sun + v_to_cam;
     let h_len = length(h_raw);
     let h_vec = select(vec3<f32>(0.0, 1.0, 0.0), h_raw / h_len, h_len > 1e-4);
     let spec_pow = mix(128.0, 12.0, roughness * roughness);
-    let spec = pow(max(dot(n, h_vec), 0.0), spec_pow) * mix(0.04, 0.14, 1.0 - roughness) * ndl;
+    let spec = pow(max(dot(n, h_vec), 0.0), spec_pow) * mix(0.04, 0.14, 1.0 - roughness) * ndl * vm_shadow;
 
     // Distinct 3-face shading + subtle bevel so all 3 visible faces of the held block read crisply in 3D
     let vm_edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
@@ -280,7 +318,15 @@ fn fs_viewmodel(in: VmVsOut) -> @location(0) vec4<f32> {
     let up_shade = mix(0.64, 1.08, clamp(hemi_t, 0.0, 1.0));
     let side_contrast = 1.0 + 0.10 * n.x - 0.07 * abs(n.z) + 0.04 * n.z;
     let dir_shade = clamp(up_shade * mix(side_contrast, 1.0, abs(n.y)), 0.60, 1.10);
-    var lit = (albedo * atm.sun_color * (0.16 + 0.84 * ndl) * 0.96 + albedo * amb) * dir_shade * micro_ao * vm_bevel + atm.sun_color * spec;
+    var lit = (albedo * vm_sun_color * (0.14 + 0.86 * ndl) * vm_shadow * 0.92 + albedo * (amb + moon_lit))
+        * dir_shade * micro_ao * vm_bevel
+        + vm_sun_color * spec;
+
+    if frame.underwater_params.x > 0.5 {
+        let is_swamp = frame.underwater_params.x > 1.5;
+        let uw_vm_tint = select(vec3<f32>(0.54, 0.90, 1.02), vec3<f32>(0.50, 0.78, 0.52), is_swamp);
+        lit *= uw_vm_tint;
+    }
 
     // Glass / Portal held-block sheen
     let mode = viewmodel.camera_up.w;

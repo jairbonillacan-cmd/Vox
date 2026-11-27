@@ -925,13 +925,28 @@ pub fn vox_nature_slider(
     step: Option<f32>,
     value_text: impl Fn(f32) -> String,
 ) -> Response {
+    vox_nature_slider_sized(ui, id_salt, value, range, step, 190.0, 92.0, value_text)
+}
+
+/// Variante de ancho configurable de `vox_nature_slider` (ideal para rejillas compactas 2×2).
+#[allow(clippy::too_many_arguments)]
+pub fn vox_nature_slider_sized(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    step: Option<f32>,
+    track_w: f32,
+    pill_w: f32,
+    value_text: impl Fn(f32) -> String,
+) -> Response {
     let min_v = *range.start();
     let max_v = *range.end();
     let span = (max_v - min_v).max(f32::EPSILON);
 
-    let track_w = 190.0_f32;
-    let pill_w = 92.0_f32;
-    let gap = 10.0_f32;
+    let track_w = track_w.max(60.0);
+    let pill_w = pill_w.max(42.0);
+    let gap = if pill_w <= 56.0 { 6.0_f32 } else { 10.0_f32 };
     let total_h = 24.0_f32;
     let desired = Vec2::new(track_w + gap + pill_w, total_h);
 

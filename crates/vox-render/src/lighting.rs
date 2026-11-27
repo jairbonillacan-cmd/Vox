@@ -896,14 +896,12 @@ impl LightingSystem {
             self.last_sun_dir = sun_dir;
         }
 
-        // Centro de la ventana deslizante de probes alineado a PROBE_SPACING (soporta Y = -256 .. +320!).
-        // En superficie (`y >= 16`): enfoca los 192m verticales hacia terreno, cumbres y torres monumentales (0..+320).
-        // Bajo tierra (`y < 16`): desliza suavemente hacia cavernas abisales y cámaras de magma hasta `y = -256`!
-        let desired_origin_y = if player_pos.y >= 16.0 {
-            ((player_pos.y / PROBE_SPACING).floor() as i32 - (PROBE_GRID_Y as i32 / 3)).max(0)
-        } else {
-            ((player_pos.y / PROBE_SPACING).floor() as i32 - (PROBE_GRID_Y as i32 / 2)).max(-34)
-        };
+        // Continuous smooth probe Y origin quantized in 4-probe steps with hysteresis:
+        // eliminates the sudden 15-layer (15,360-probe) invalidation jump when crossing `y = 16.0`!
+        let prev_y = self
+            .probe_origin_initialized
+            .then_some(self.probe_origin.y);
+        let desired_origin_y = compute_desired_probe_origin_y(player_pos.y, prev_y);
         let desired_origin = IVec3::new(
             (player_pos.x / PROBE_SPACING).floor() as i32 - (PROBE_GRID_X as i32 / 2),
             desired_origin_y,
@@ -1054,10 +1052,43 @@ impl LightingSystem {
         self.brickmap_valid
     }
 
+    /// Returns `true` when the probe grid is already initialized and has no pending GPU clear.
+    pub fn is_probe_grid_ready(&self) -> bool {
+        self.probe_origin_initialized && !self.probes_need_gpu_clear
+    }
+
     /// Capacidad actual en slots de bricks `8³` del pool de ocupación/materiales en GPU.
     #[inline]
     pub fn brick_pool_capacity_slots(&self) -> usize {
         (self.brick_occ_cap_u32 / 16).min(self.brick_mat_cap_u32 / 128)
+    }
+}
+
+/// Computes a smooth, continuous vertical origin for the toroidal RTGI probe grid quantized in
+/// 4-probe steps with hysteresis (preventing sudden multi-thousand-probe invalidation spikes at `y = 16`).
+pub(crate) fn compute_desired_probe_origin_y(player_y: f32, prev_origin_y: Option<i32>) -> i32 {
+    const MIN_ORIGIN_Y: i32 = -34;
+    const MAX_ORIGIN_Y: i32 = 48;
+    const STEP: i32 = 4;
+
+    let raw = ((player_y / PROBE_SPACING).floor() as i32 - (PROBE_GRID_Y as i32 / 3))
+        .clamp(MIN_ORIGIN_Y, MAX_ORIGIN_Y);
+    let quantized = (raw.div_euclid(STEP) * STEP).clamp(MIN_ORIGIN_Y, MAX_ORIGIN_Y);
+
+    match prev_origin_y {
+        None => quantized,
+        Some(prev) => {
+            let diff = raw - prev;
+            if diff.abs() >= STEP * 3 {
+                quantized
+            } else if diff >= STEP {
+                (prev + STEP).clamp(MIN_ORIGIN_Y, MAX_ORIGIN_Y)
+            } else if diff <= -STEP {
+                (prev - STEP).clamp(MIN_ORIGIN_Y, MAX_ORIGIN_Y)
+            } else {
+                prev
+            }
+        }
     }
 }
 
@@ -1198,5 +1229,27 @@ mod tests {
             let slot = probe_slot_index(-20, gy, 17);
             assert!(slot < PROBE_COUNT, "slot {slot} out of bounds for gy={gy}");
         }
+    }
+
+    #[test]
+    fn probe_origin_y_quantizes_smoothly_across_y16_without_huge_jump() {
+        let mut origin_y = compute_desired_probe_origin_y(64.0, None);
+        let mut y = 64.0_f32;
+        while y >= -256.0 {
+            let next_y = compute_desired_probe_origin_y(y, Some(origin_y));
+            let delta = (next_y - origin_y).abs();
+            assert!(
+                delta <= 4,
+                "probe origin_y jumped by {delta} layers at player_y={y} ({origin_y} -> {next_y})"
+            );
+            origin_y = next_y;
+            y -= 1.0;
+        }
+        // Crossing y = 16.0 back and forth must never oscillate or trigger a large jump
+        let at_18 = compute_desired_probe_origin_y(18.0, None);
+        let at_15 = compute_desired_probe_origin_y(15.0, Some(at_18));
+        let back_17 = compute_desired_probe_origin_y(17.0, Some(at_15));
+        assert_eq!(at_18, at_15);
+        assert_eq!(at_15, back_17);
     }
 }

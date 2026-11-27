@@ -287,6 +287,8 @@ pub struct WorldSession {
     use_saved_deltas: bool,
     saved_delta_positions: HashSet<ChunkPos>,
     dirty_chunks: HashSet<ChunkPos>,
+    /// Respaldo en memoria de chunks editados cuyo volcado `.voxr` falló antes de cambiar de zona/dimensión.
+    deferred_dirty_chunks: HashMap<(DimensionId, ChunkPos), Arc<Chunk64>>,
     pub generator: Arc<BaselineGenerator>,
     pub streamer: ChunkStreamer,
     pub chunks: HashMap<ChunkPos, Arc<Chunk64>>,
@@ -472,6 +474,7 @@ impl WorldSession {
             use_saved_deltas,
             saved_delta_positions,
             dirty_chunks: HashSet::new(),
+            deferred_dirty_chunks: HashMap::new(),
             generator,
             streamer,
             chunks,
@@ -536,50 +539,136 @@ impl WorldSession {
     /// Número de chunks modificados en memoria pendientes de volcar a regiones `.voxr`.
     #[inline]
     pub fn dirty_chunk_count(&self) -> usize {
-        self.dirty_chunks.len()
+        self.dirty_chunks.len() + self.deferred_dirty_chunks.len()
     }
 
-    /// Vuelca en lote todos los chunks modificados de la dimensión actual a regiones empaquetadas
-    /// `16×16` `.voxr` (`save_chunks_batch_in_dimension`) de forma atómica.
-    pub fn flush_dirty_chunks(&mut self) -> Result<usize, String> {
+    /// Conserva en `deferred_dirty_chunks` cualquier chunk sucio que no haya podido volcarse a disco
+    /// antes de limpiar `self.chunks` (evitando pérdida de ediciones ante errores transitorios de I/O).
+    fn preserve_unsaved_dirty_chunks(&mut self) {
         if self.dirty_chunks.is_empty() {
-            return Ok(0);
+            return;
         }
-        let mut batch: Vec<(ChunkPos, &Chunk64)> = Vec::with_capacity(self.dirty_chunks.len());
-        for &pos in &self.dirty_chunks {
+        let dim = self.active_dimension;
+        for pos in self.dirty_chunks.drain() {
             if let Some(chunk) = self.chunks.get(&pos) {
-                batch.push((pos, chunk.as_ref()));
+                self.deferred_dirty_chunks
+                    .insert((dim, pos), Arc::clone(chunk));
             }
         }
-        let count = batch.len();
-        if count > 0 {
-            self.storage
-                .save_chunks_batch_in_dimension(self.active_dimension, &batch)
-                .map_err(|e| {
-                    format!(
-                        "Error guardando {} chunks en regiones .voxr de {}: {e}",
-                        count,
-                        self.active_dimension.slug()
-                    )
-                })?;
+    }
+
+    /// Vuelca en lote todos los chunks modificados (activos y diferidos tras fallos de I/O) a regiones
+    /// empaquetadas `16×16` `.voxr` (`save_chunks_batch_in_dimension`) de forma atómica.
+    /// Nunca descarta la marca sucia de un chunk si el guardado falla.
+    pub fn flush_dirty_chunks(&mut self) -> Result<usize, String> {
+        if self.dirty_chunks.is_empty() && self.deferred_dirty_chunks.is_empty() {
+            return Ok(0);
         }
-        self.dirty_chunks.clear();
-        Ok(count)
+
+        let mut total_flushed = 0usize;
+        let mut first_err: Option<String> = None;
+
+        // 1. Reintentar cualquier chunk sucio diferido de dimensiones o recargas previas
+        if !self.deferred_dirty_chunks.is_empty() {
+            let mut by_dim: HashMap<DimensionId, Vec<ChunkPos>> = HashMap::new();
+            for &(dim, pos) in self.deferred_dirty_chunks.keys() {
+                by_dim.entry(dim).or_default().push(pos);
+            }
+            for (dim, positions) in by_dim {
+                let batch: Vec<(ChunkPos, &Chunk64)> = positions
+                    .iter()
+                    .filter_map(|&pos| {
+                        self.deferred_dirty_chunks
+                            .get(&(dim, pos))
+                            .map(|ch| (pos, ch.as_ref()))
+                    })
+                    .collect();
+                let count = batch.len();
+                if count > 0 {
+                    match self.storage.save_chunks_batch_in_dimension(dim, &batch) {
+                        Ok(()) => {
+                            for pos in positions {
+                                self.deferred_dirty_chunks.remove(&(dim, pos));
+                            }
+                            total_flushed += count;
+                        }
+                        Err(e) => {
+                            let msg = format!(
+                                "Error guardando {} chunks diferidos en regiones .voxr de {}: {e}",
+                                count,
+                                dim.slug()
+                            );
+                            if first_err.is_none() {
+                                first_err = Some(msg);
+                            } else {
+                                tracing::warn!("{msg}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Volcar chunks sucios de la dimensión activa (limpiando `dirty_chunks` SOLO si tuvo éxito)
+        if !self.dirty_chunks.is_empty() {
+            let mut batch: Vec<(ChunkPos, &Chunk64)> = Vec::with_capacity(self.dirty_chunks.len());
+            for &pos in &self.dirty_chunks {
+                if let Some(chunk) = self.chunks.get(&pos) {
+                    batch.push((pos, chunk.as_ref()));
+                }
+            }
+            let count = batch.len();
+            if count > 0 {
+                match self
+                    .storage
+                    .save_chunks_batch_in_dimension(self.active_dimension, &batch)
+                {
+                    Ok(()) => {
+                        self.dirty_chunks.clear();
+                        total_flushed += count;
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "Error guardando {} chunks en regiones .voxr de {}: {e}",
+                            count,
+                            self.active_dimension.slug()
+                        );
+                        if first_err.is_none() {
+                            first_err = Some(msg);
+                        } else {
+                            tracing::warn!("{msg}");
+                        }
+                    }
+                }
+            } else {
+                self.dirty_chunks.clear();
+            }
+        }
+
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(total_flushed)
+        }
     }
 
     /// Cambia la dimensión activa (`Overworld` ↔ `Aetherium` ↔ `Umbra`) de forma limpia y sin fugas:
-    /// 1. Vuelca todos los chunks modificados de la dimensión saliente a regiones `.voxr`.
+    /// 1. Vuelca todos los chunks modificados de la dimensión saliente a regiones `.voxr` (reteniéndolos si falla I/O).
     /// 2. Incrementa `epoch` y `brickmap_gen` para descartar tareas obsoletas en segundo plano.
     /// 3. Limpia mapas de chunks/mallas y llama `renderer.clear_world_chunks()` + `renderer.set_dimension(target_dim)`.
     /// 4. Reconfigura `ChunkStreamer::set_dimension(target_dim)`, genera el núcleo síncrono del destino
-    ///    y devuelve `(spawn_feet, spawn_yaw, spawn_pitch)` seguro.
+    ///    y devuelve `(spawn_feet, spawn_yaw, spawn_pitch)` seguro respetando ediciones `.voxr` en las 3 dimensiones.
     pub fn switch_dimension_world(
         &mut self,
         target_dim: DimensionId,
         renderer: &mut VoxRenderer,
     ) -> (Vec3, f32, f32) {
         if let Err(err) = self.flush_dirty_chunks() {
-            tracing::warn!("{err}");
+            tracing::warn!(
+                "{err} (conservando {} chunks sucios en respaldo de memoria para reintento)",
+                self.dirty_chunk_count()
+            );
+            self.preserve_unsaved_dirty_chunks();
         }
 
         self.epoch.fetch_add(1, Ordering::AcqRel);
@@ -601,7 +690,6 @@ impl WorldSession {
         self.mesh_in_flight.clear();
         self.ready_meshes.clear();
         self.chunk_revisions.clear();
-        self.dirty_chunks.clear();
         self.last_lod_scan_key = None;
         self.brickmap_in_flight = false;
         self.pending_brickmap_edits.clear();
@@ -619,14 +707,20 @@ impl WorldSession {
         let mut coords = Vec::with_capacity(core.len());
         for chunk in core {
             let pos = chunk.pos;
-            let final_chunk = if self.use_saved_deltas && self.saved_delta_positions.contains(&pos)
-            {
-                overlay_saved_chunk_in_dimension(&self.storage, target_dim, chunk)
+            let final_arc = if let Some(deferred) = self.deferred_dirty_chunks.remove(&(target_dim, pos)) {
+                self.dirty_chunks.insert(pos);
+                deferred
+            } else if self.use_saved_deltas && self.saved_delta_positions.contains(&pos) {
+                Arc::new(overlay_saved_chunk_in_dimension(
+                    &self.storage,
+                    target_dim,
+                    chunk,
+                ))
             } else {
-                chunk
+                Arc::new(chunk)
             };
-            let non_empty = final_chunk.non_empty_brick_count() > 0;
-            self.chunks.insert(pos, Arc::new(final_chunk));
+            let non_empty = final_arc.non_empty_brick_count() > 0;
+            self.chunks.insert(pos, final_arc);
             if non_empty {
                 coords.push(pos);
             }
@@ -639,13 +733,10 @@ impl WorldSession {
         }
         self.upload_clouds_around(spawn_feet, renderer);
 
-        let safe_feet = match target_dim {
-            DimensionId::Overworld => self.find_safe_standing_pos(
-                spawn_feet.x.round() as i64,
-                spawn_feet.z.round() as i64,
-            ),
-            DimensionId::Aetherium | DimensionId::Umbra => spawn_feet,
-        };
+        let safe_feet = self.find_safe_standing_pos(
+            spawn_feet.x.round() as i64,
+            spawn_feet.z.round() as i64,
+        );
         self.default_spawn_feet = safe_feet;
         (safe_feet, spawn_yaw, spawn_pitch)
     }
@@ -661,6 +752,7 @@ impl WorldSession {
         renderer: &mut VoxRenderer,
     ) {
         self.dirty_chunks.clear();
+        self.deferred_dirty_chunks.clear();
         self.active_dimension = target_dim;
         self.streamer.set_dimension(target_dim);
         renderer.clear_world_chunks();
@@ -795,17 +887,34 @@ impl WorldSession {
             .update(focus_pos, camera_forward, STREAMER_DRAIN_PER_FRAME);
 
         for pos in update.unloaded {
-            if self.dirty_chunks.remove(&pos)
-                && let Some(chunk) = self.chunks.get(&pos)
-                && let Err(err) = self
-                    .storage
-                    .save_chunk_in_dimension(self.active_dimension, pos, chunk)
-            {
-                tracing::warn!(
-                    "Error guardando chunk {:?} ({}) antes de descargar: {err}",
-                    pos,
-                    self.active_dimension.slug()
-                );
+            if self.dirty_chunks.contains(&pos) {
+                if let Some(chunk) = self.chunks.get(&pos) {
+                    match self
+                        .storage
+                        .save_chunk_in_dimension(self.active_dimension, pos, chunk)
+                    {
+                        Ok(()) => {
+                            self.dirty_chunks.remove(&pos);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Error guardando chunk {:?} ({}) antes de descargar; conservando en memoria para reintento: {err}",
+                                pos,
+                                self.active_dimension.slug()
+                            );
+                            // Liberar mallas GPU pero preservar el chunk y su marca sucia en memoria hasta que el guardado tenga éxito.
+                            self.uploaded_lods.remove(&pos);
+                            self.mesh_queue.remove(&pos);
+                            self.mesh_in_flight.remove(&pos);
+                            self.ready_meshes.remove(&pos);
+                            self.chunk_revisions.remove(&pos);
+                            renderer.remove_chunk(pos);
+                            continue;
+                        }
+                    }
+                } else {
+                    self.dirty_chunks.remove(&pos);
+                }
             }
             self.chunks.remove(&pos);
             self.uploaded_lods.remove(&pos);
@@ -820,14 +929,28 @@ impl WorldSession {
         let brickmap_half_y = (BRICKMAP_H * BRICK_SIZE / 2) as f32;
         for chunk in update.loaded {
             let pos = chunk.pos;
-            let final_chunk = if self.use_saved_deltas && self.saved_delta_positions.contains(&pos)
+            let final_arc = if self.dirty_chunks.contains(&pos)
+                && let Some(unsaved) = self.chunks.get(&pos)
             {
-                overlay_saved_chunk_in_dimension(&self.storage, self.active_dimension, chunk)
+                // Preservar ediciones aún no volcadas a disco si el streamer vuelve a cargar este chunk.
+                Arc::clone(unsaved)
+            } else if let Some(deferred) = self
+                .deferred_dirty_chunks
+                .remove(&(self.active_dimension, pos))
+            {
+                self.dirty_chunks.insert(pos);
+                deferred
+            } else if self.use_saved_deltas && self.saved_delta_positions.contains(&pos) {
+                Arc::new(overlay_saved_chunk_in_dimension(
+                    &self.storage,
+                    self.active_dimension,
+                    chunk,
+                ))
             } else {
-                chunk
+                Arc::new(chunk)
             };
-            let is_empty_chunk = final_chunk.non_empty_brick_count() == 0;
-            self.chunks.insert(pos, Arc::new(final_chunk));
+            let is_empty_chunk = final_arc.non_empty_brick_count() == 0;
+            self.chunks.insert(pos, final_arc);
             self.bump_chunk_revision(pos);
 
             if is_empty_chunk {
@@ -1180,6 +1303,7 @@ impl WorldSession {
         if self.active_dimension != DimensionId::Overworld {
             if let Err(err) = self.flush_dirty_chunks() {
                 tracing::warn!("{err}");
+                self.preserve_unsaved_dirty_chunks();
             }
             self.active_dimension = DimensionId::Overworld;
             self.streamer.set_dimension(DimensionId::Overworld);
@@ -1238,37 +1362,16 @@ impl WorldSession {
         (safe_feet, spawn_yaw, spawn_pitch)
     }
 
-    /// Elimina archivos `.voxc` heredados y regiones `.voxr` de todas las dimensiones (al regenerar semilla).
+    /// Elimina archivos `.voxc` heredados y regiones `.voxr` de todas las dimensiones (al regenerar semilla)
+    /// e invalida la caché en memoria `region_index_cache` de `WorldStorage`.
     fn clear_saved_chunk_deltas(&mut self) {
-        let chunks_dir = self.storage.chunks_dir();
-        if let Ok(entries) = std::fs::read_dir(chunks_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("voxc")
-                    && let Err(err) = std::fs::remove_file(&path)
-                {
-                    tracing::warn!("No se pudo eliminar delta obsoleto {}: {err}", path.display());
-                }
-            }
-        }
-        for dim in DimensionId::ALL {
-            let regions_dir = self.storage.dimension_regions_dir(dim);
-            if let Ok(entries) = std::fs::read_dir(regions_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|s| s.to_str()) == Some("voxr")
-                        && let Err(err) = std::fs::remove_file(&path)
-                    {
-                        tracing::warn!(
-                            "No se pudo eliminar región obsoleta {}: {err}",
-                            path.display()
-                        );
-                    }
-                }
-            }
+        if let Err(err) = self.storage.clear_saved_chunks() {
+            tracing::warn!("No se pudieron limpiar los chunks guardados anteriores: {err}");
+            self.storage.clear_region_index_cache();
         }
         self.saved_delta_positions.clear();
         self.dirty_chunks.clear();
+        self.deferred_dirty_chunks.clear();
     }
 
     /// Carga síncronamente un radio completo de chunks alrededor de `focus` (preservando `active_dimension`).
@@ -1280,6 +1383,7 @@ impl WorldSession {
     ) {
         if let Err(err) = self.flush_dirty_chunks() {
             tracing::warn!("{err}");
+            self.preserve_unsaved_dirty_chunks();
         }
 
         self.epoch.fetch_add(1, Ordering::AcqRel);
@@ -1329,14 +1433,16 @@ impl WorldSession {
         let dim = self.active_dimension;
         for chunk in core {
             let pos = chunk.pos;
-            let final_chunk = if self.use_saved_deltas && self.saved_delta_positions.contains(&pos)
-            {
-                overlay_saved_chunk_in_dimension(&self.storage, dim, chunk)
+            let final_arc = if let Some(deferred) = self.deferred_dirty_chunks.remove(&(dim, pos)) {
+                self.dirty_chunks.insert(pos);
+                deferred
+            } else if self.use_saved_deltas && self.saved_delta_positions.contains(&pos) {
+                Arc::new(overlay_saved_chunk_in_dimension(&self.storage, dim, chunk))
             } else {
-                chunk
+                Arc::new(chunk)
             };
-            let non_empty = final_chunk.non_empty_brick_count() > 0;
-            self.chunks.insert(pos, Arc::new(final_chunk));
+            let non_empty = final_arc.non_empty_brick_count() > 0;
+            self.chunks.insert(pos, final_arc);
             if non_empty {
                 coords.push(pos);
             }
@@ -1490,6 +1596,7 @@ impl WorldSession {
                     let head = self.get_voxel_world(wx, wy + 1, wz);
                     if !below.is_passable()
                         && !below.is_foliage()
+                        && below != VoxelId::LAVA_MAGMA
                         && feet.is_passable()
                         && !feet.is_water()
                         && head.is_passable()
@@ -1502,7 +1609,11 @@ impl WorldSession {
                     let below = self.get_voxel_world(wx, wy - 1, wz);
                     let feet = self.get_voxel_world(wx, wy, wz);
                     let head = self.get_voxel_world(wx, wy + 1, wz);
-                    if !below.is_passable() && feet.is_passable() && head.is_passable() {
+                    if !below.is_passable()
+                        && below != VoxelId::LAVA_MAGMA
+                        && feet.is_passable()
+                        && head.is_passable()
+                    {
                         return Vec3::new(wx as f32 + 0.5, wy as f32 + 0.05, wz as f32 + 0.5);
                     }
                 }
@@ -1519,6 +1630,7 @@ impl WorldSession {
                     let head = self.get_voxel_world(wx, wy + 1, wz);
                     if !below.is_passable()
                         && !below.is_foliage()
+                        && below != VoxelId::LAVA_MAGMA
                         && feet.is_passable()
                         && !feet.is_water()
                         && head.is_passable()
@@ -1536,6 +1648,7 @@ impl WorldSession {
                     let feet = self.get_voxel_world(wx, wy, wz);
                     let head = self.get_voxel_world(wx, wy + 1, wz);
                     if !below.is_passable()
+                        && !below.is_foliage()
                         && below != VoxelId::LAVA_MAGMA
                         && feet.is_passable()
                         && !feet.is_water()
@@ -1570,7 +1683,7 @@ impl WorldSession {
     }
 
     /// Vuelca los chunks modificados a regiones `.voxr` y guarda `world.toml` con el estado completo v4
-    /// (posición del jugador, hora, modo de movimiento, dimensión activa y clima).
+    /// (posición del jugador segura dentro de límites dimensionales, hora, modo de movimiento, dimensión activa y clima).
     pub fn save_metadata(
         &mut self,
         player: &PlayerController,
@@ -1580,10 +1693,20 @@ impl WorldSession {
         if let Err(err) = self.flush_dirty_chunks() {
             tracing::warn!("{err}");
         }
+        // Nunca persistir una coordenada Y en el vacío (p. ej. tras caer bajo Aetherium `y < -76`).
+        let min_safe_y = vox_physics::dimension_min_safe_y(self.active_dimension);
+        let safe_pos = if player.position.is_finite() && player.position.y >= min_safe_y {
+            player.position
+        } else {
+            self.find_safe_standing_pos(
+                self.default_spawn_feet.x.round() as i64,
+                self.default_spawn_feet.z.round() as i64,
+            )
+        };
         let meta = WorldMetadata {
             name: self.world_name.clone(),
             seed: self.seed,
-            player_pos: player.position.to_array(),
+            player_pos: safe_pos.to_array(),
             player_yaw: player.yaw,
             player_pitch: player.pitch,
             time_of_day,
@@ -2352,6 +2475,95 @@ mod tests {
         session.set_brickmap_enabled(false, Vec3::new(0.0, 56.0, 0.0));
         assert!(!session.is_brickmap_enabled());
         assert_eq!(session.brickmap.detailed_brick_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn save_metadata_never_persists_out_of_bounds_void_y_and_safe_standing_handles_builds() {
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "vox_void_safe_meta_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+
+        let mut aether = WorldSession::open_and_boot_in_dimension(
+            &tmp_saves,
+            "aether_void_guard",
+            2026,
+            DimensionId::Aetherium,
+            5,
+            [0.0, 0.0],
+            None,
+            true,
+            false,
+        )
+        .expect("boot Aetherium session");
+
+        // Simular jugador cayendo al vacío bajo AETHERIUM_MIN_SAFE_Y (-76)
+        let mut fallen_player =
+            PlayerController::new(Vec3::new(0.0, -140.0, 0.0)).with_dimension_bounds(DimensionId::Aetherium);
+        fallen_player.yaw = 0.5;
+        fallen_player.pitch = -0.2;
+        aether
+            .save_metadata(&fallen_player, 10.5, WeatherKind::Clear)
+            .expect("save metadata safely");
+
+        let loaded_meta = aether
+            .storage
+            .load_metadata()
+            .expect("load world.toml after void guard");
+        assert!(
+            loaded_meta.player_pos[1] >= vox_physics::dimension_min_safe_y(DimensionId::Aetherium),
+            "world.toml must never save void Y coordinate (got {:?})",
+            loaded_meta.player_pos
+        );
+
+        // Construir bloques sólidos directamente sobre el spawn de Aetherium: find_safe_standing_pos debe elevar al jugador
+        let sx = aether.default_spawn_feet.x.floor() as i64;
+        let sy = aether.default_spawn_feet.y.floor() as i64;
+        let sz = aether.default_spawn_feet.z.floor() as i64;
+        for dy in 0..=4 {
+            let wp = WorldPos::new(sx, sy + dy, sz);
+            let cpos = ChunkPos::from_world_pos(wp, CHUNK_SIZE as i64);
+            if let Some(ch) = aether.chunks.get_mut(&cpos) {
+                Arc::make_mut(ch).set(
+                    wp.x.rem_euclid(CHUNK_SIZE as i64) as usize,
+                    wp.y.rem_euclid(CHUNK_SIZE as i64) as usize,
+                    wp.z.rem_euclid(CHUNK_SIZE as i64) as usize,
+                    VoxelId::MARBLE,
+                );
+            }
+        }
+        let safe = aether.find_safe_standing_pos(sx, sz);
+        assert!(
+            safe.y >= (sy + 5) as f32,
+            "Aetherium find_safe_standing_pos must stand above saved blocks over spawn (got {safe:?}, base sy={sy})"
+        );
+        assert!(
+            aether
+                .get_voxel_world(sx, safe.y.floor() as i64, sz)
+                .is_passable()
+                && aether
+                    .get_voxel_world(sx, safe.y.floor() as i64 + 1, sz)
+                    .is_passable(),
+            "Safe standing pos must have clear headroom"
+        );
+
+        // Verificar que preserve_unsaved_dirty_chunks + flush_dirty_chunks retienen ediciones diferidas
+        let edit_pos = ChunkPos::new(0, 1, 0);
+        if let Some(ch) = aether.chunks.get_mut(&edit_pos) {
+            Arc::make_mut(ch).set(4, 4, 4, VoxelId::GOLD_BLOCK);
+            aether.dirty_chunks.insert(edit_pos);
+        }
+        assert_eq!(aether.dirty_chunk_count(), 1);
+        aether.preserve_unsaved_dirty_chunks();
+        assert_eq!(aether.dirty_chunk_count(), 1);
+        let flushed = aether
+            .flush_dirty_chunks()
+            .expect("flush deferred dirty chunks");
+        assert_eq!(flushed, 1);
+        assert_eq!(aether.dirty_chunk_count(), 0);
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

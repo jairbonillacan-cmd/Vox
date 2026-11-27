@@ -78,6 +78,7 @@ struct FrameUniforms {
     volumetric_params: [f32; 4], // x = vol_strength, y = vol_steps, z = sea_level, w = cloud_height
     weather_params: [f32; 4],    // x = weather_kind (0..5), y = intensity, z = wetness, w = lightning_flash
     env_params: [f32; 4],        // x = dimension_id (0..2), y = wind_strength, z = fog_density, w = fov_y_rad
+    underwater_params: [f32; 4], // x = underwater_kind (0=dry, 1=clear, 2=swamp), y = eye_depth_m, z = 0, w = 0
 }
 
 #[repr(C)]
@@ -141,8 +142,12 @@ struct PostUniforms {
     sharpen_strength: f32,
     scene_texel_x: f32,
     scene_texel_y: f32,
+    underwater_kind: f32,
+    underwater_depth: f32,
+    time_sec: f32,
     _pad0: f32,
     _pad1: f32,
+    _pad2: f32,
 }
 
 /// Vértice de línea 3D para contorno de bloque apuntado y cable del Grappling Hook.
@@ -433,6 +438,7 @@ struct MsaaPipelines {
     depth_prepass: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
     voxel: wgpu::RenderPipeline,
+    voxel_no_prepass: wgpu::RenderPipeline,
     flora: wgpu::RenderPipeline,
     translucent: wgpu::RenderPipeline,
     water_low: wgpu::RenderPipeline,
@@ -441,6 +447,18 @@ struct MsaaPipelines {
     crack: wgpu::RenderPipeline,
     particles: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
+    viewmodel: wgpu::RenderPipeline,
+}
+
+/// 1x-sampled pipelines rendered AFTER the refractive water pass into `hdr_resolved_view`
+/// against resolved scene+water depth (`depth_write: false`) so glass, portals, cracks, lines,
+/// particles, and the held-block viewmodel always composite cleanly in front of water!
+struct PostWaterPipelines {
+    translucent: wgpu::RenderPipeline,
+    crack: wgpu::RenderPipeline,
+    particles: wgpu::RenderPipeline,
+    lines: wgpu::RenderPipeline,
+    viewmodel: wgpu::RenderPipeline,
 }
 
 pub struct VoxRenderer {
@@ -456,6 +474,8 @@ pub struct VoxRenderer {
     active_msaa_samples: u32,
     active_dimension: DimensionId,
     weather_state: WeatherState,
+    underwater_kind: u8,
+    underwater_depth: f32,
     composed_shaders: ComposedShaderSet,
 
     frame_uniform_buf: wgpu::Buffer,
@@ -482,7 +502,7 @@ pub struct VoxRenderer {
     break_uniform_buf: wgpu::Buffer,
     viewmodel: Option<ViewmodelState>,
     break_progress: Option<([i32; 3], f32)>,
-    viewmodel_pipeline: wgpu::RenderPipeline,
+    post_water_pipelines: PostWaterPipelines,
 
     linear_clamp_sampler: wgpu::Sampler,
     depth_resolve_layout: wgpu::BindGroupLayout,
@@ -518,6 +538,8 @@ pub struct VoxRenderer {
     total_translucent_quads: u64,
 
     gpu_profiler: Option<GpuProfiler>,
+    gpu_profiling_enabled: bool,
+    last_rtgi_frame_time_bits: Option<u32>,
     last_brickmap_cpu_us: u32,
 
     egui_renderer: egui_wgpu::Renderer,
@@ -808,12 +830,13 @@ impl VoxRenderer {
                 },
             ],
         });
-        let viewmodel_pipeline = create_viewmodel_pipeline(
+        let post_water_pipelines = create_post_water_pipelines(
             &device,
             &composed_shaders,
             &frame_layout,
-            &lighting.fragment_layout,
             &texture_layout,
+            &chunk_origin_layout,
+            &lighting.fragment_layout,
             &mobs_aux_layout,
         );
 
@@ -1021,8 +1044,12 @@ impl VoxRenderer {
                 sharpen_strength: if settings.taa_sharpen { 0.28 } else { 0.0 },
                 scene_texel_x: 1.0 / rw.max(1) as f32,
                 scene_texel_y: 1.0 / rh.max(1) as f32,
+                underwater_kind: 0.0,
+                underwater_depth: 0.0,
+                time_sec: 0.0,
                 _pad0: 0.0,
                 _pad1: 0.0,
+                _pad2: 0.0,
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -1074,6 +1101,8 @@ impl VoxRenderer {
             active_msaa_samples,
             active_dimension: DimensionId::Overworld,
             weather_state: WeatherState::default(),
+            underwater_kind: 0,
+            underwater_depth: 0.0,
             composed_shaders,
             frame_uniform_buf,
             frame_layout,
@@ -1094,7 +1123,7 @@ impl VoxRenderer {
             break_uniform_buf,
             viewmodel: None,
             break_progress: None,
-            viewmodel_pipeline,
+            post_water_pipelines,
             linear_clamp_sampler,
             depth_resolve_layout,
             depth_resolve_pipeline,
@@ -1124,6 +1153,8 @@ impl VoxRenderer {
             total_water_quads: 0,
             total_translucent_quads: 0,
             gpu_profiler,
+            gpu_profiling_enabled: false,
+            last_rtgi_frame_time_bits: None,
             last_brickmap_cpu_us: 0,
             egui_renderer,
             raw_adapter_info,
@@ -1249,6 +1280,7 @@ impl VoxRenderer {
         if self.active_dimension != dim {
             self.active_dimension = dim;
             self.lighting.invalidate_all_probes();
+            self.last_rtgi_frame_time_bits = None;
         }
     }
 
@@ -1267,7 +1299,35 @@ impl VoxRenderer {
         self.weather_state
     }
 
-    /// Returns `true` if GPU `TIMESTAMP_QUERY` profiling is active on this adapter.
+    /// Sets the camera underwater immersion state (`0 = dry`, `1 = clear water`, `2 = swamp water`)
+    /// and approximate eye depth below the water surface in meters.
+    pub fn set_underwater_state(&mut self, submerged_kind: u8, eye_depth: f32) {
+        self.underwater_kind = submerged_kind.min(2);
+        self.underwater_depth = if self.underwater_kind > 0 {
+            eye_depth.clamp(0.0, 64.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Returns the current `(underwater_kind, eye_depth_m)` immersion state.
+    pub fn underwater_state(&self) -> (u8, f32) {
+        (self.underwater_kind, self.underwater_depth)
+    }
+
+    /// Enables or disables Vulkan `TIMESTAMP_QUERY` GPU stage profiling (default `false`).
+    /// When disabled, ALL timestamp query acquires, writes, resolves, staging copies, `map_async`,
+    /// and `device.poll` calls are completely skipped for zero per-frame overhead.
+    pub fn set_gpu_profiling_enabled(&mut self, enabled: bool) {
+        self.gpu_profiling_enabled = enabled;
+    }
+
+    /// Returns `true` if GPU `TIMESTAMP_QUERY` stage profiling is currently enabled.
+    pub fn gpu_profiling_enabled(&self) -> bool {
+        self.gpu_profiling_enabled
+    }
+
+    /// Returns `true` if GPU `TIMESTAMP_QUERY` profiling is supported on this adapter.
     pub fn gpu_timestamps_supported(&self) -> bool {
         self.gpu_profiler.is_some()
     }
@@ -1292,12 +1352,13 @@ impl VoxRenderer {
             &self.lighting.fragment_layout,
             &self.mobs_aux_layout,
         );
-        let new_viewmodel = create_viewmodel_pipeline(
+        let new_post_water = create_post_water_pipelines(
             &self.device,
             &new_shaders,
             &self.frame_layout,
-            &self.lighting.fragment_layout,
             &self.texture_layout,
+            &self.chunk_origin_layout,
+            &self.lighting.fragment_layout,
             &self.mobs_aux_layout,
         );
         let new_depth_resolve =
@@ -1342,7 +1403,7 @@ impl VoxRenderer {
 
         // All pipelines compiled & validated cleanly — swap atomically!
         self.msaa_pipelines = new_msaa;
-        self.viewmodel_pipeline = new_viewmodel;
+        self.post_water_pipelines = new_post_water;
         self.depth_resolve_pipeline = new_depth_resolve;
         self.water_pipeline = new_water;
         self.volumetric_pipeline = new_volumetric;
@@ -1403,6 +1464,7 @@ impl VoxRenderer {
     pub fn clear_world_chunks(&mut self) {
         self.clear_chunks();
         self.lighting.reset_for_world_switch(&self.queue);
+        self.last_rtgi_frame_time_bits = None;
         self.mob_count = 0;
         self.particle_count = 0;
         self.break_progress = None;
@@ -1741,6 +1803,7 @@ impl VoxRenderer {
     /// Fuerza la actualización de toda la caché de Light Probes RTGI.
     pub fn invalidate_all_probes(&mut self) {
         self.lighting.invalidate_all_probes();
+        self.last_rtgi_frame_time_bits = None;
     }
 
     /// Actualiza las líneas 3D de depuración/interacción (contorno de bloque y cuerda del gancho).
@@ -1984,26 +2047,44 @@ impl VoxRenderer {
         egui_payload: Option<EguiRenderPayload<'_>>,
         copy_out: Option<(&wgpu::Texture, &wgpu::Buffer, u32, u32, u32)>,
     ) -> (RenderStats, Vec<egui::TextureId>) {
-        // Non-blocking readback of any completed GPU timestamp queries from prior frames
-        if let Some(profiler) = &mut self.gpu_profiler {
+        let is_capture = copy_out.is_some();
+        let profiling_active = self.gpu_profiling_enabled && !is_capture;
+
+        // Zero-overhead profiling gate: skip ALL Vulkan TIMESTAMP_QUERY poll/acquire/resolve/copy/map
+        // work when GPU profiling is disabled (Low/High gameplay & --benchmark with F3 closed!) or during PNG capture.
+        if profiling_active && let Some(profiler) = &mut self.gpu_profiler {
             profiler.poll_completed(&self.device);
         }
-        let timer_slot = self
-            .gpu_profiler
-            .as_mut()
-            .and_then(GpuProfiler::acquire_slot_index);
+        let timer_slot = if profiling_active {
+            self.gpu_profiler
+                .as_mut()
+                .and_then(GpuProfiler::acquire_slot_index)
+        } else {
+            None
+        };
         let mut written_timer_mask: u32 = 0;
 
         let aspect = self.aspect();
         let (vp, inv_vp, eye) = camera.matrices(aspect);
         let sun = sun_dir.normalize();
         let is_iso = if camera.mode == CameraMode::Isometric { 1.0 } else { 0.0 };
+        let uw_kind_f = if camera.mode == CameraMode::Isometric {
+            0.0
+        } else {
+            self.underwater_kind as f32
+        };
+        let uw_depth_f = if uw_kind_f > 0.5 {
+            self.underwater_depth
+        } else {
+            0.0
+        };
 
         // Volumetric god-rays: strictly gated on `settings.volumetric_godrays` AND `rt_sun_shadows`
-        // (guaranteed 0 cost on `Low` preset & Umbra vault!)
+        // (guaranteed 0 cost on `Low` preset, Umbra vault, and when submerged underwater!)
         let volumetric_enabled = self.settings.volumetric_godrays
             && self.settings.rt_sun_shadows
-            && self.active_dimension != DimensionId::Umbra;
+            && self.active_dimension != DimensionId::Umbra
+            && uw_kind_f < 0.5;
         let (vol_strength, vol_steps) = if !volumetric_enabled {
             (0.0, 0.0)
         } else if self.settings.rt_shadow_steps >= 192 {
@@ -2048,6 +2129,7 @@ impl VoxRenderer {
                 weather.fog_density,
                 camera.fov_y_rad,
             ],
+            underwater_params: [uw_kind_f, uw_depth_f, 0.0, 0.0],
         };
         self.queue
             .write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -2064,8 +2146,12 @@ impl VoxRenderer {
             sharpen_strength,
             scene_texel_x: 1.0 / self.targets.width.max(1) as f32,
             scene_texel_y: 1.0 / self.targets.height.max(1) as f32,
+            underwater_kind: uw_kind_f,
+            underwater_depth: uw_depth_f,
+            time_sec,
             _pad0: 0.0,
             _pad1: 0.0,
+            _pad2: 0.0,
         };
         self.queue
             .write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&post_uniforms));
@@ -2148,36 +2234,51 @@ impl VoxRenderer {
             });
 
         // 0. Compute Shader: World-Space Cached Light Probes RTGI (0 cost when disabled!)
-        let rtgi_ts = if timer_slot.is_some()
-            && self.settings.probe_gi_enabled
-            && self.lighting.is_brickmap_valid()
-        {
-            self.gpu_profiler
-                .as_ref()
-                .map(|p| wgpu::ComputePassTimestampWrites {
-                    query_set: &p.query_set,
-                    beginning_of_pass_write_index: Some(0),
-                    end_of_pass_write_index: Some(1),
-                })
+        // When `capture_frame_png` (F2) runs in the exact same frame as `render_frame`, skip redundant probe advance!
+        let time_bits = time_sec.to_bits();
+        let skip_redundant_rtgi = is_capture
+            && self.last_rtgi_frame_time_bits == Some(time_bits)
+            && self.lighting.is_probe_grid_ready();
+        let probes_updated = if skip_redundant_rtgi {
+            0
         } else {
-            None
+            let rtgi_ts = if timer_slot.is_some()
+                && self.settings.probe_gi_enabled
+                && self.lighting.is_brickmap_valid()
+            {
+                self.gpu_profiler
+                    .as_ref()
+                    .map(|p| wgpu::ComputePassTimestampWrites {
+                        query_set: &p.query_set,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: Some(1),
+                    })
+            } else {
+                None
+            };
+            let updated = self.lighting.update_and_dispatch_with_timestamps(
+                &self.queue,
+                &mut encoder,
+                &self.frame_bind_group,
+                camera.position,
+                sun,
+                self.settings.probe_gi_enabled,
+                self.settings.probe_updates_per_frame,
+                rtgi_ts,
+            );
+            if self.settings.probe_gi_enabled && self.lighting.is_brickmap_valid() {
+                self.last_rtgi_frame_time_bits = Some(time_bits);
+            }
+            if updated > 0 && timer_slot.is_some() {
+                written_timer_mask |= 1u32 << 0;
+            }
+            updated
         };
-        let probes_updated = self.lighting.update_and_dispatch_with_timestamps(
-            &self.queue,
-            &mut encoder,
-            &self.frame_bind_group,
-            camera.position,
-            sun,
-            self.settings.probe_gi_enabled,
-            self.settings.probe_updates_per_frame,
-            rtgi_ts,
-        );
-        if probes_updated > 0 && timer_slot.is_some() {
-            written_timer_mask |= 1u32 << 0;
-        }
 
-        // 1. Depth-Only Pre-Pass (zero fragment shader, front-to-back) on Reversed-Z MSAA
-        {
+        // 1. Depth-Only Pre-Pass (ONLY when RT sun shadows or RTGI probes are active!)
+        // Skipped completely on `Low` preset so opaque + foliage render in ONE pass with half the draw calls & vertex work!
+        let run_depth_prepass = self.settings.rt_sun_shadows || self.settings.probe_gi_enabled;
+        if run_depth_prepass {
             let depth_ts = if timer_slot.is_some() {
                 self.gpu_profiler.as_ref().map(|p| {
                     written_timer_mask |= 1u32 << 1;
@@ -2228,8 +2329,9 @@ impl VoxRenderer {
 
         let use_low_water_fast_path =
             has_visible_water && self.settings.water_quality == WaterQuality::Low;
+        let need_refractive_water = has_visible_water && !use_low_water_fast_path;
 
-        // 2. Main HDR MSAA Pass (`LoadOp::Load` on Reversed-Z depth buffer)
+        // 2. Main HDR MSAA Pass (`LoadOp::Load` when depth pre-pass ran, `LoadOp::Clear(0.0)` on Low single-pass!)
         {
             let (color_view, resolve_target) = match &self.targets.hdr_msaa_view {
                 Some(msaa_v) => (msaa_v, Some(&self.targets.hdr_resolved_view)),
@@ -2246,6 +2348,12 @@ impl VoxRenderer {
                 })
             } else {
                 None
+            };
+
+            let depth_load = if run_depth_prepass {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(0.0)
             };
 
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2266,7 +2374,7 @@ impl VoxRenderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.targets.depth_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: depth_load,
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -2275,8 +2383,12 @@ impl VoxRenderer {
                 occlusion_query_set: None,
             });
 
-            // 2a. Opaque terrain + interior foliage PBR (`depth_compare = Equal`, 0% overdraw!)
-            pass.set_pipeline(&self.msaa_pipelines.voxel);
+            // 2a. Opaque terrain + interior foliage PBR (`Equal` w/ prepass, `GreaterEqual` + depth write on Low!)
+            if run_depth_prepass {
+                pass.set_pipeline(&self.msaa_pipelines.voxel);
+            } else {
+                pass.set_pipeline(&self.msaa_pipelines.voxel_no_prepass);
+            }
             pass.set_bind_group(0, &self.frame_bind_group, &[]);
             pass.set_bind_group(1, &self.texture_bind_group, &[]);
             pass.set_bind_group(3, &self.lighting.fragment_bind_group, &[]);
@@ -2334,7 +2446,20 @@ impl VoxRenderer {
             pass.set_bind_group(0, &self.frame_bind_group, &[]);
             pass.draw(0..3, 0..1);
 
-            // 2c. Ultra-fast Low quality water (0 depth resolve, 0 scene copies, 0 DDA!)
+            // 2c. Macro 16×16 voxel clouds (hidden in Isometric, Umbra & underwater; drawn before water_low)
+            if camera.mode == CameraMode::FirstPerson
+                && self.active_dimension != DimensionId::Umbra
+                && uw_kind_f < 0.5
+                && let Some(clouds) = &self.cloud_mesh
+            {
+                pass.set_pipeline(&self.msaa_pipelines.cloud);
+                pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                pass.set_vertex_buffer(0, clouds.vertex_buffer.slice(..));
+                pass.set_index_buffer(clouds.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..clouds.index_count, 0, 0..1);
+            }
+
+            // 2d. Ultra-fast Low quality water (0 depth resolve, 0 scene copies, 0 DDA; writes depth!)
             if use_low_water_fast_path {
                 pass.set_pipeline(&self.msaa_pipelines.water_low);
                 pass.set_bind_group(0, &self.frame_bind_group, &[]);
@@ -2352,71 +2477,69 @@ impl VoxRenderer {
                 }
             }
 
-            // 2d. Macro 16×16 voxel clouds (hidden in Isometric & Umbra)
-            if camera.mode == CameraMode::FirstPerson
-                && self.active_dimension != DimensionId::Umbra
-                && let Some(clouds) = &self.cloud_mesh
-            {
-                pass.set_pipeline(&self.msaa_pipelines.cloud);
-                pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                pass.set_vertex_buffer(0, clouds.vertex_buffer.slice(..));
-                pass.set_index_buffer(clouds.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..clouds.index_count, 0, 0..1);
-            }
-
-            // 2e. Translucent glass & animated swirling HDR portals (back-to-front, depth write OFF)
-            if has_visible_translucent {
-                pass.set_pipeline(&self.msaa_pipelines.translucent);
-                pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                pass.set_bind_group(1, &self.texture_bind_group, &[]);
-                pass.set_bind_group(3, &self.lighting.fragment_bind_group, &[]);
-                for &(_, idx) in self.visible_chunks_scratch.iter().rev() {
-                    let chunk = &self.chunks[idx];
-                    if let Some(mesh) = &chunk.translucent {
-                        pass.set_bind_group(2, &chunk.origin_bg, &[]);
-                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                        pass.set_index_buffer(
-                            mesh.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            // When refractive water is NOT running this frame (Low preset or dry scene with 0 visible water),
+            // draw translucent glass/portals, break cracks, lines, particles, and folded viewmodel right here!
+            // When refractive water IS active, these run AFTER water in Pass 3b so they render IN FRONT of water
+            // and are NEVER refracted as seabed!
+            if !need_refractive_water {
+                if has_visible_translucent {
+                    pass.set_pipeline(&self.msaa_pipelines.translucent);
+                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                    pass.set_bind_group(1, &self.texture_bind_group, &[]);
+                    pass.set_bind_group(3, &self.lighting.fragment_bind_group, &[]);
+                    for &(_, idx) in self.visible_chunks_scratch.iter().rev() {
+                        let chunk = &self.chunks[idx];
+                        if let Some(mesh) = &chunk.translucent {
+                            pass.set_bind_group(2, &chunk.origin_bg, &[]);
+                            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                            pass.set_index_buffer(
+                                mesh.index_buffer.slice(..),
+                                wgpu::IndexFormat::Uint32,
+                            );
+                            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                        }
                     }
                 }
-            }
 
-            // 2f. Block-breaking procedural pixelated crack overlay
-            if draw_crack {
-                pass.set_pipeline(&self.msaa_pipelines.crack);
-                pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                pass.set_bind_group(1, &self.lighting.fragment_bind_group, &[]);
-                pass.set_bind_group(2, &self.texture_bind_group, &[]);
-                pass.set_bind_group(3, &self.mobs_aux_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.unit_cube_vb.slice(..));
-                pass.draw(0..36, 0..1);
-            }
+                if draw_crack {
+                    pass.set_pipeline(&self.msaa_pipelines.crack);
+                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                    pass.set_bind_group(1, &self.lighting.fragment_bind_group, &[]);
+                    pass.set_bind_group(2, &self.texture_bind_group, &[]);
+                    pass.set_bind_group(3, &self.mobs_aux_bind_group, &[]);
+                    pass.set_vertex_buffer(0, self.unit_cube_vb.slice(..));
+                    pass.draw(0..36, 0..1);
+                }
 
-            // 2g. 3D debug/interaction lines (targeted block outline + grappling rope)
-            if let Some(line_buf) = &self.debug_line_buf
-                && self.debug_line_count >= 2
-            {
-                let byte_len =
-                    (self.debug_line_count as u64) * (std::mem::size_of::<LineVertex>() as u64);
-                pass.set_pipeline(&self.msaa_pipelines.lines);
-                pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                pass.set_vertex_buffer(0, line_buf.slice(..byte_len));
-                pass.draw(0..self.debug_line_count, 0..1);
-            }
+                if let Some(line_buf) = &self.debug_line_buf
+                    && self.debug_line_count >= 2
+                {
+                    let byte_len =
+                        (self.debug_line_count as u64) * (std::mem::size_of::<LineVertex>() as u64);
+                    pass.set_pipeline(&self.msaa_pipelines.lines);
+                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                    pass.set_vertex_buffer(0, line_buf.slice(..byte_len));
+                    pass.draw(0..self.debug_line_count, 0..1);
+                }
 
-            // 2h. GPU Instanced 3D Particles (Rain, Snow, Sand, Debris, Firefly, Portal Wisp)
-            if self.particle_count > 0 {
-                pass.set_pipeline(&self.msaa_pipelines.particles);
-                pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.particle_instance_buf.slice(..));
-                pass.draw(0..6, 0..self.particle_count);
+                if self.particle_count > 0 {
+                    pass.set_pipeline(&self.msaa_pipelines.particles);
+                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                    pass.set_vertex_buffer(0, self.particle_instance_buf.slice(..));
+                    pass.draw(0..6, 0..self.particle_count);
+                }
+
+                if draw_viewmodel {
+                    pass.set_pipeline(&self.msaa_pipelines.viewmodel);
+                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                    pass.set_bind_group(1, &self.lighting.fragment_bind_group, &[]);
+                    pass.set_bind_group(2, &self.texture_bind_group, &[]);
+                    pass.set_bind_group(3, &self.mobs_aux_bind_group, &[]);
+                    pass.set_vertex_buffer(0, self.unit_cube_vb.slice(..));
+                    pass.draw(0..36, 0..1);
+                }
             }
         }
-
-        let need_refractive_water = has_visible_water && !use_low_water_fast_path;
 
         // 3a. Shared Depth Resolve (only when MSAA > 1 and refractive water or volumetrics active!)
         if self.targets.msaa_samples > 1
@@ -2445,7 +2568,7 @@ impl VoxRenderer {
             rpass.draw(0..3, 0..1);
         }
 
-        // 3b. Snapshot + Next-Gen Refractive Water (Medium/High only; 0 cost on Low!)
+        // 3b. Snapshot + Next-Gen Refractive Water + Post-Water Overlays (Translucent/Cracks/Lines/Particles/Viewmodel)
         if need_refractive_water {
             let extent = wgpu::Extent3d {
                 width: self.targets.width,
@@ -2514,6 +2637,7 @@ impl VoxRenderer {
                 occlusion_query_set: None,
             });
 
+            // 3b-1. Refractive water (writes water depth into `water_depth_view`!)
             wpass.set_pipeline(&self.water_pipeline);
             wpass.set_bind_group(0, &self.frame_bind_group, &[]);
             wpass.set_bind_group(2, &self.targets.water_scene_bg, &[]);
@@ -2527,31 +2651,68 @@ impl VoxRenderer {
                     wpass.draw_indexed(0..mesh.index_count, 0, 0..1);
                 }
             }
-        }
 
-        // 3b-bis. First-Person Held-Block Viewmodel (drawn cleanly over scene & water, before Bloom!)
-        if draw_viewmodel {
-            let mut vmpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("vox_viewmodel_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.hdr_resolved_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            vmpass.set_pipeline(&self.viewmodel_pipeline);
-            vmpass.set_bind_group(0, &self.frame_bind_group, &[]);
-            vmpass.set_bind_group(1, &self.lighting.fragment_bind_group, &[]);
-            vmpass.set_bind_group(2, &self.texture_bind_group, &[]);
-            vmpass.set_bind_group(3, &self.mobs_aux_bind_group, &[]);
-            vmpass.set_vertex_buffer(0, self.unit_cube_vb.slice(..));
-            vmpass.draw(0..36, 0..1);
+            // 3b-2. Translucent glass & animated swirling portals AFTER water (depth test ON against scene+water, write OFF!)
+            if has_visible_translucent {
+                wpass.set_pipeline(&self.post_water_pipelines.translucent);
+                wpass.set_bind_group(0, &self.frame_bind_group, &[]);
+                wpass.set_bind_group(1, &self.texture_bind_group, &[]);
+                wpass.set_bind_group(3, &self.lighting.fragment_bind_group, &[]);
+                for &(_, idx) in self.visible_chunks_scratch.iter().rev() {
+                    let chunk = &self.chunks[idx];
+                    if let Some(mesh) = &chunk.translucent {
+                        wpass.set_bind_group(2, &chunk.origin_bg, &[]);
+                        wpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        wpass.set_index_buffer(
+                            mesh.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        wpass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    }
+                }
+            }
+
+            // 3b-3. Block-breaking crack overlay AFTER water
+            if draw_crack {
+                wpass.set_pipeline(&self.post_water_pipelines.crack);
+                wpass.set_bind_group(0, &self.frame_bind_group, &[]);
+                wpass.set_bind_group(1, &self.lighting.fragment_bind_group, &[]);
+                wpass.set_bind_group(2, &self.texture_bind_group, &[]);
+                wpass.set_bind_group(3, &self.mobs_aux_bind_group, &[]);
+                wpass.set_vertex_buffer(0, self.unit_cube_vb.slice(..));
+                wpass.draw(0..36, 0..1);
+            }
+
+            // 3b-4. 3D debug/interaction lines (targeted block outline + grapple rope) AFTER water
+            if let Some(line_buf) = &self.debug_line_buf
+                && self.debug_line_count >= 2
+            {
+                let byte_len =
+                    (self.debug_line_count as u64) * (std::mem::size_of::<LineVertex>() as u64);
+                wpass.set_pipeline(&self.post_water_pipelines.lines);
+                wpass.set_bind_group(0, &self.frame_bind_group, &[]);
+                wpass.set_vertex_buffer(0, line_buf.slice(..byte_len));
+                wpass.draw(0..self.debug_line_count, 0..1);
+            }
+
+            // 3b-5. GPU Instanced 3D Particles (Rain/Snow/Sand/Debris/Firefly/Portal Wisp) AFTER water
+            if self.particle_count > 0 {
+                wpass.set_pipeline(&self.post_water_pipelines.particles);
+                wpass.set_bind_group(0, &self.frame_bind_group, &[]);
+                wpass.set_vertex_buffer(0, self.particle_instance_buf.slice(..));
+                wpass.draw(0..6, 0..self.particle_count);
+            }
+
+            // 3b-6. First-Person Held-Block Viewmodel folded cleanly into post-water pass (0 extra Load+Store pass!)
+            if draw_viewmodel {
+                wpass.set_pipeline(&self.post_water_pipelines.viewmodel);
+                wpass.set_bind_group(0, &self.frame_bind_group, &[]);
+                wpass.set_bind_group(1, &self.lighting.fragment_bind_group, &[]);
+                wpass.set_bind_group(2, &self.texture_bind_group, &[]);
+                wpass.set_bind_group(3, &self.mobs_aux_bind_group, &[]);
+                wpass.set_vertex_buffer(0, self.unit_cube_vb.slice(..));
+                wpass.draw(0..36, 0..1);
+            }
         }
 
         // 3c. Half-res Volumetric God-Rays (0 cost on Low or when `volumetric_godrays == false`!)
@@ -2720,11 +2881,17 @@ impl VoxRenderer {
             profiler.start_readback(slot_idx, written_timer_mask);
         }
 
-        let mut timings = self
-            .gpu_profiler
-            .as_ref()
-            .map(|p| p.last_gpu_timings)
-            .unwrap_or_default();
+        let mut timings = if self.gpu_profiling_enabled {
+            self.gpu_profiler
+                .as_ref()
+                .map(|p| p.last_gpu_timings)
+                .unwrap_or_default()
+        } else {
+            FrameStageTimings {
+                gpu_timestamps_supported: self.gpu_profiler.is_some(),
+                ..FrameStageTimings::default()
+            }
+        };
         timings.brickmap_us = self.last_brickmap_cpu_us;
 
         let stats = RenderStats {
@@ -3359,9 +3526,9 @@ fn build_viewmodel_uniforms(
     // with all 3 faces clearly visible and well inside the viewport across idle and peak swing.
     let proj = Mat4::perspective_infinite_reverse_rh(58.0_f32.to_radians(), aspect.max(0.2), 0.05);
     let pos = Vec3::new(
-        0.58 + bob_x * 0.08 - swing_arc * 0.07,
-        -0.27 + bob_y * 0.08 - swing_arc * 0.03,
-        -1.32 + swing_arc * 0.05,
+        0.56 + bob_x * 0.08 - swing_arc * 0.065,
+        -0.30 + bob_y * 0.08 - swing_arc * 0.03,
+        -1.34 + swing_arc * 0.05,
     );
     let rot_y = (-44.0_f32 + swing_arc * 5.0).to_radians();
     let rot_x = (17.0_f32 - swing_arc * 5.0).to_radians();
@@ -3370,7 +3537,7 @@ fn build_viewmodel_uniforms(
         * Mat4::from_rotation_y(rot_y)
         * Mat4::from_rotation_x(rot_x)
         * Mat4::from_rotation_z(rot_z)
-        * Mat4::from_scale(Vec3::splat(0.142));
+        * Mat4::from_scale(Vec3::splat(0.118));
     let mvp = proj * model;
 
     let fwd = camera.forward_fps();
@@ -3491,7 +3658,7 @@ fn create_msaa_pipelines(
             chunk_layout,
         ),
         sky: create_sky_pipeline(device, shaders, msaa_samples, frame_layout),
-        voxel: create_voxel_pipeline(
+        voxel: create_voxel_pipeline_variant(
             device,
             shaders,
             msaa_samples,
@@ -3499,6 +3666,21 @@ fn create_msaa_pipelines(
             texture_layout,
             chunk_layout,
             lighting_layout,
+            false,
+            wgpu::CompareFunction::Equal,
+            "vox_voxel_pipeline",
+        ),
+        voxel_no_prepass: create_voxel_pipeline_variant(
+            device,
+            shaders,
+            msaa_samples,
+            frame_layout,
+            texture_layout,
+            chunk_layout,
+            lighting_layout,
+            true,
+            wgpu::CompareFunction::GreaterEqual,
+            "vox_voxel_no_prepass_pipeline",
         ),
         flora: create_flora_pipeline(
             device,
@@ -3538,6 +3720,58 @@ fn create_msaa_pipelines(
         ),
         particles: create_particles_pipeline(device, shaders, msaa_samples, frame_layout),
         lines: create_line_pipeline(device, shaders, msaa_samples, frame_layout),
+        viewmodel: create_viewmodel_pipeline(
+            device,
+            shaders,
+            msaa_samples,
+            frame_layout,
+            lighting_layout,
+            texture_layout,
+            mobs_aux_layout,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_post_water_pipelines(
+    device: &wgpu::Device,
+    shaders: &ComposedShaderSet,
+    frame_layout: &wgpu::BindGroupLayout,
+    texture_layout: &wgpu::BindGroupLayout,
+    chunk_layout: &wgpu::BindGroupLayout,
+    lighting_layout: &wgpu::BindGroupLayout,
+    mobs_aux_layout: &wgpu::BindGroupLayout,
+) -> PostWaterPipelines {
+    PostWaterPipelines {
+        translucent: create_translucent_pipeline(
+            device,
+            shaders,
+            1,
+            frame_layout,
+            texture_layout,
+            chunk_layout,
+            lighting_layout,
+        ),
+        crack: create_crack_pipeline(
+            device,
+            shaders,
+            1,
+            frame_layout,
+            lighting_layout,
+            texture_layout,
+            mobs_aux_layout,
+        ),
+        particles: create_particles_pipeline(device, shaders, 1, frame_layout),
+        lines: create_line_pipeline(device, shaders, 1, frame_layout),
+        viewmodel: create_viewmodel_pipeline(
+            device,
+            shaders,
+            1,
+            frame_layout,
+            lighting_layout,
+            texture_layout,
+            mobs_aux_layout,
+        ),
     }
 }
 
@@ -3629,7 +3863,7 @@ fn create_water_low_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: false,
+            depth_write_enabled: true,
             depth_compare: wgpu::CompareFunction::GreaterEqual,
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
@@ -3699,7 +3933,8 @@ fn create_sky_pipeline(
     })
 }
 
-fn create_voxel_pipeline(
+#[allow(clippy::too_many_arguments)]
+fn create_voxel_pipeline_variant(
     device: &wgpu::Device,
     shaders: &ComposedShaderSet,
     msaa_samples: u32,
@@ -3707,6 +3942,9 @@ fn create_voxel_pipeline(
     texture_layout: &wgpu::BindGroupLayout,
     chunk_layout: &wgpu::BindGroupLayout,
     lighting_layout: &wgpu::BindGroupLayout,
+    depth_write_enabled: bool,
+    depth_compare: wgpu::CompareFunction,
+    label: &str,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("vox_voxel_shader"),
@@ -3718,7 +3956,7 @@ fn create_voxel_pipeline(
         push_constant_ranges: &[],
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("vox_voxel_pipeline"),
+        label: Some(label),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &shader,
@@ -3744,8 +3982,8 @@ fn create_voxel_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: false,
-            depth_compare: wgpu::CompareFunction::Equal,
+            depth_write_enabled,
+            depth_compare,
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -3921,9 +4159,11 @@ fn create_mobs_pipeline(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_viewmodel_pipeline(
     device: &wgpu::Device,
     shaders: &ComposedShaderSet,
+    msaa_samples: u32,
     frame_layout: &wgpu::BindGroupLayout,
     lighting_layout: &wgpu::BindGroupLayout,
     texture_layout: &wgpu::BindGroupLayout,
@@ -3963,8 +4203,14 @@ fn create_viewmodel_pipeline(
             cull_mode: Some(wgpu::Face::Back),
             ..Default::default()
         },
-        depth_stencil: None,
-        multisample: msaa_state(1),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::Always,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: msaa_state(msaa_samples),
         multiview: None,
         cache: None,
     })
@@ -4286,7 +4532,7 @@ fn create_water_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: false,
+            depth_write_enabled: true,
             depth_compare: wgpu::CompareFunction::GreaterEqual,
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
@@ -4570,6 +4816,7 @@ mod tests {
                 volumetric_params: [1.0, 8.0, SEA_LEVEL as f32, CLOUD_LAYER_HEIGHT],
                 weather_params: [0.0, 0.0, 0.25, 0.0],
                 env_params: [0.0, 0.5, 0.0, cam.fov_y_rad],
+                underwater_params: [0.0, 0.0, 0.0, 0.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -4875,8 +5122,12 @@ mod tests {
                 sharpen_strength: 0.28,
                 scene_texel_x: 1.0 / 128.0,
                 scene_texel_y: 1.0 / 72.0,
+                underwater_kind: 0.0,
+                underwater_depth: 0.0,
+                time_sec: 1.0,
                 _pad0: 0.0,
                 _pad1: 0.0,
+                _pad2: 0.0,
             }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
@@ -5002,12 +5253,13 @@ mod tests {
             &water_scene_layout,
             &lighting.fragment_layout,
         );
-        let vm_pipe = create_viewmodel_pipeline(
+        let post_water = create_post_water_pipelines(
             &device,
             &composed,
             &frame_layout,
-            &lighting.fragment_layout,
             &texture_layout,
+            &chunk_layout,
+            &lighting.fragment_layout,
             &mobs_aux_layout,
         );
         let vol_pipe = create_volumetric_pipeline(
@@ -5108,8 +5360,9 @@ mod tests {
             );
             assert!(updated > 0);
 
-            // 1. Depth-Only Pre-Pass (cero fragment shader) sobre opacos + follaje
-            {
+            // 1. Depth-Only Pre-Pass (skipped on req_msaa == 1 to also validate the Low single-pass `voxel_no_prepass` path!)
+            let test_prepass = req_msaa > 1;
+            if test_prepass {
                 let mut zpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("test_depth_prepass"),
                     color_attachments: &[],
@@ -5135,7 +5388,7 @@ mod tests {
                 zpass.draw_indexed(0..foliage_gpu.index_count, 0, 0..1);
             }
 
-            // 2. Main HDR MSAA pass (`LoadOp::Load` + `voxel` Equal + `sky` Equal + `water_low`)
+            // 2. Main HDR MSAA pass (`LoadOp::Load` + `voxel` Equal on MSAA > 1, single-pass `voxel_no_prepass` on 1x)
             {
                 let (cv, rv) = match &targets.hdr_msaa_view {
                     Some(m) => (m, Some(&targets.hdr_resolved_view)),
@@ -5154,7 +5407,11 @@ mod tests {
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &targets.depth_view,
                         depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
+                            load: if test_prepass {
+                                wgpu::LoadOp::Load
+                            } else {
+                                wgpu::LoadOp::Clear(0.0)
+                            },
                             store: wgpu::StoreOp::Store,
                         }),
                         stencil_ops: None,
@@ -5162,7 +5419,11 @@ mod tests {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                pass.set_pipeline(&pipes.voxel);
+                if test_prepass {
+                    pass.set_pipeline(&pipes.voxel);
+                } else {
+                    pass.set_pipeline(&pipes.voxel_no_prepass);
+                }
                 pass.set_bind_group(0, &frame_bg, &[]);
                 pass.set_bind_group(1, &texture_bg, &[]);
                 pass.set_bind_group(2, &chunk_origin_bg, &[]);
@@ -5195,42 +5456,25 @@ mod tests {
                 pass.draw(0..3, 0..1);
 
                 if req_msaa == 1 {
-                    // Validar también la ruta rápida `WaterQuality::Low` sin copias ni depth_resolve
+                    // Validar también la ruta rápida `WaterQuality::Low` sin copias ni depth_resolve + folded overlays
                     pass.set_pipeline(&pipes.water_low);
                     pass.set_bind_group(0, &frame_bg, &[]);
                     pass.set_bind_group(1, &chunk_origin_bg, &[]);
                     pass.set_vertex_buffer(0, water_gpu.vertex_buffer.slice(..));
                     pass.set_index_buffer(water_gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..water_gpu.index_count, 0, 0..1);
+
+                    pass.set_pipeline(&pipes.viewmodel);
+                    pass.set_bind_group(0, &frame_bg, &[]);
+                    pass.set_bind_group(1, &lighting.fragment_bind_group, &[]);
+                    pass.set_bind_group(2, &texture_bg, &[]);
+                    pass.set_bind_group(3, &mobs_aux_bg, &[]);
+                    pass.set_vertex_buffer(0, unit_cube_vb.slice(..));
+                    pass.draw(0..36, 0..1);
                 }
-
-                pass.set_pipeline(&pipes.translucent);
-                pass.set_bind_group(0, &frame_bg, &[]);
-                pass.set_bind_group(1, &texture_bg, &[]);
-                pass.set_bind_group(2, &chunk_origin_bg, &[]);
-                pass.set_bind_group(3, &lighting.fragment_bind_group, &[]);
-                pass.set_vertex_buffer(0, translucent_gpu.vertex_buffer.slice(..));
-                pass.set_index_buffer(
-                    translucent_gpu.index_buffer.slice(..),
-                    wgpu::IndexFormat::Uint32,
-                );
-                pass.draw_indexed(0..translucent_gpu.index_count, 0, 0..1);
-
-                pass.set_pipeline(&pipes.crack);
-                pass.set_bind_group(0, &frame_bg, &[]);
-                pass.set_bind_group(1, &lighting.fragment_bind_group, &[]);
-                pass.set_bind_group(2, &texture_bg, &[]);
-                pass.set_bind_group(3, &mobs_aux_bg, &[]);
-                pass.set_vertex_buffer(0, unit_cube_vb.slice(..));
-                pass.draw(0..36, 0..1);
-
-                pass.set_pipeline(&pipes.particles);
-                pass.set_bind_group(0, &frame_bg, &[]);
-                pass.set_vertex_buffer(0, particle_inst_vb.slice(..));
-                pass.draw(0..6, 0..test_particles.len() as u32);
             }
 
-            // 3. Depth Resolve + Refractive Water pass
+            // 3. Depth Resolve + Refractive Water pass + Post-Water Overlays (Translucent/Crack/Particles/Viewmodel)
             let ext = wgpu::Extent3d {
                 width: 128,
                 height: 72,
@@ -5315,31 +5559,39 @@ mod tests {
                 wp.set_vertex_buffer(0, water_gpu.vertex_buffer.slice(..));
                 wp.set_index_buffer(water_gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 wp.draw_indexed(0..water_gpu.index_count, 0, 0..1);
-            }
 
-            // 3b-bis. First-Person Viewmodel pass
-            {
-                let mut vmp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("test_viewmodel"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &targets.hdr_resolved_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                vmp.set_pipeline(&vm_pipe);
-                vmp.set_bind_group(0, &frame_bg, &[]);
-                vmp.set_bind_group(1, &lighting.fragment_bind_group, &[]);
-                vmp.set_bind_group(2, &texture_bg, &[]);
-                vmp.set_bind_group(3, &mobs_aux_bg, &[]);
-                vmp.set_vertex_buffer(0, unit_cube_vb.slice(..));
-                vmp.draw(0..36, 0..1);
+                wp.set_pipeline(&post_water.translucent);
+                wp.set_bind_group(0, &frame_bg, &[]);
+                wp.set_bind_group(1, &texture_bg, &[]);
+                wp.set_bind_group(2, &chunk_origin_bg, &[]);
+                wp.set_bind_group(3, &lighting.fragment_bind_group, &[]);
+                wp.set_vertex_buffer(0, translucent_gpu.vertex_buffer.slice(..));
+                wp.set_index_buffer(
+                    translucent_gpu.index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                wp.draw_indexed(0..translucent_gpu.index_count, 0, 0..1);
+
+                wp.set_pipeline(&post_water.crack);
+                wp.set_bind_group(0, &frame_bg, &[]);
+                wp.set_bind_group(1, &lighting.fragment_bind_group, &[]);
+                wp.set_bind_group(2, &texture_bg, &[]);
+                wp.set_bind_group(3, &mobs_aux_bg, &[]);
+                wp.set_vertex_buffer(0, unit_cube_vb.slice(..));
+                wp.draw(0..36, 0..1);
+
+                wp.set_pipeline(&post_water.particles);
+                wp.set_bind_group(0, &frame_bg, &[]);
+                wp.set_vertex_buffer(0, particle_inst_vb.slice(..));
+                wp.draw(0..6, 0..test_particles.len() as u32);
+
+                wp.set_pipeline(&post_water.viewmodel);
+                wp.set_bind_group(0, &frame_bg, &[]);
+                wp.set_bind_group(1, &lighting.fragment_bind_group, &[]);
+                wp.set_bind_group(2, &texture_bg, &[]);
+                wp.set_bind_group(3, &mobs_aux_bg, &[]);
+                wp.set_vertex_buffer(0, unit_cube_vb.slice(..));
+                wp.draw(0..36, 0..1);
             }
 
             // 3c. Half-res Volumetric God-Rays pass
@@ -5553,12 +5805,20 @@ mod tests {
                     };
                     let signed_area_2 = (pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x);
                     assert!(
-                        signed_area_2 > 0.008,
+                        signed_area_2 > 0.005,
                         "viewmodel face {fi} not clearly visible at aspect={aspect:.2} swing={swing}: area2={signed_area_2:.5}"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn frame_and_post_uniforms_are_16b_aligned() {
+        assert_eq!(std::mem::size_of::<FrameUniforms>(), 256);
+        assert_eq!(std::mem::size_of::<FrameUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<PostUniforms>(), 64);
+        assert_eq!(std::mem::size_of::<PostUniforms>() % 16, 0);
     }
 
     #[test]

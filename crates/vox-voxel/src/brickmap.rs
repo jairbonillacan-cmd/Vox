@@ -8,7 +8,8 @@
 //!   - `(v & UNIFORM_BRICK_FLAG) != 0`: brick sólido uniforme con material `v & 0xFFFF`.
 //!   - en otro caso: `slot = v - 1` hacia `brick_occupancy` y `brick_materials`.
 //! - `brick_occupancy`: 16 `u32` (512 bits) por slot detallado; bit `lx + (lz << 3) + (ly << 6)`,
-//!   donde `1` = sólido/hojas/emisivo (`VoxelId::is_opaque()`) y `0` = aire/agua/flora cruzada (`is_cross_flora()`).
+//!   donde `1` = sólido/hojas/emisivo/núcleo de portal (`VoxelId::is_opaque() || VoxelId::is_portal_core()`)
+//!   y `0` = aire/agua/vidrio/flora cruzada (`is_cross_flora()`).
 //! - `brick_materials`: 128 `u32` (512 bytes `u8`, 4 por `u32`) por slot detallado;
 //!   material en índice `i` = `(word >> ((i & 3) * 8)) & 0xFF`.
 //! - `materials_lut`: tabla fija de `128` (`MAX_GPU_MATERIALS`) entradas [`GpuMaterialEntry`].
@@ -73,6 +74,14 @@ pub struct GpuBrickmapVolume {
 }
 
 impl GpuBrickmapVolume {
+    /// Determina si un voxel marca el bit de ocupación del Brickmap para DDA / RTGI.
+    /// Incluye todos los bloques opacos y los núcleos emisivos de portal dimensional
+    /// (`PORTAL_AETHER_CORE`, `PORTAL_UMBRA_CORE`) para que inyecten luz RTGI real.
+    #[inline]
+    pub const fn is_brickmap_occupied(id: VoxelId) -> bool {
+        id.is_opaque() || id.is_portal_core()
+    }
+
     /// Índice lineal dentro de `brick_grid` para coordenadas locales `(gx, gy, gz)`.
     /// Orden X más rápido, luego Z, luego Y (idéntico a `Chunk64::brick_index` y `local_voxel_index`).
     #[inline]
@@ -195,11 +204,11 @@ impl GpuBrickmapVolume {
                                 if id.is_air() {
                                     continue;
                                 }
-                                if id.is_opaque() {
+                                if Self::is_brickmap_occupied(*id) {
                                     volume.brick_grid[g_idx] =
                                         UNIFORM_BRICK_FLAG | (Self::encode_mat_u8(*id) as u32);
                                 } else {
-                                    // Agua o flora cruzada uniforme: slot detallado compartido con occupancy = 0
+                                    // Agua, vidrio o flora cruzada uniforme: slot detallado compartido con occupancy = 0
                                     // para que rayos DDA atraviesen sin perder paridad en sample_voxel.
                                     let slot = volume.get_or_alloc_shared_non_occluding_slot(*id);
                                     volume.brick_grid[g_idx] = slot + 1;
@@ -222,14 +231,14 @@ impl GpuBrickmapVolume {
 
                                         for lx in 0..4 {
                                             let id = detailed.get(lx, ly, lz);
-                                            if id.is_opaque() {
+                                            if Self::is_brickmap_occupied(id) {
                                                 occ_row_bits |= 1u32 << lx;
                                             }
                                             m_lo |= (Self::encode_mat_u8(id) as u32) << (lx * 8);
                                         }
                                         for lx in 4..8 {
                                             let id = detailed.get(lx, ly, lz);
-                                            if id.is_opaque() {
+                                            if Self::is_brickmap_occupied(id) {
                                                 occ_row_bits |= 1u32 << lx;
                                             }
                                             m_hi |=
@@ -285,7 +294,11 @@ impl GpuBrickmapVolume {
             let slot = self.alloc_detailed_slot();
             let occ_base = (slot as usize) * OCCUPANCY_WORDS_PER_BRICK;
             let mat_base = (slot as usize) * MATERIAL_WORDS_PER_BRICK;
-            let occ_fill = if prev_id.is_opaque() { u32::MAX } else { 0 };
+            let occ_fill = if Self::is_brickmap_occupied(prev_id) {
+                u32::MAX
+            } else {
+                0
+            };
             let mat_fill = u32::from_ne_bytes([prev_byte; 4]);
             self.brick_occupancy[occ_base..occ_base + OCCUPANCY_WORDS_PER_BRICK].fill(occ_fill);
             self.brick_materials[mat_base..mat_base + MATERIAL_WORDS_PER_BRICK].fill(mat_fill);
@@ -341,8 +354,8 @@ impl GpuBrickmapVolume {
         self.read_detailed_voxel(entry - 1, local_idx)
     }
 
-    /// Consulta el bit de ocupación DDA exacto visto por GPU (`true` = sólido/hojas/emisivo,
-    /// `false` = aire/agua/flora cruzada/fuera).
+    /// Consulta el bit de ocupación DDA exacto visto por GPU (`true` = sólido/hojas/emisivo/portal core,
+    /// `false` = aire/agua/vidrio/flora cruzada/fuera).
     pub fn is_occupied(&self, wx: i64, wy: i64, wz: i64) -> bool {
         let Some((g_idx, local_idx)) = self.world_to_indices(wx, wy, wz) else {
             return false;
@@ -353,7 +366,7 @@ impl GpuBrickmapVolume {
         }
         if (entry & UNIFORM_BRICK_FLAG) != 0 {
             let mat = VoxelId((entry & 0xFFFF) as u16);
-            return mat.is_opaque();
+            return Self::is_brickmap_occupied(mat);
         }
         let slot = (entry - 1) as usize;
         let word = self.brick_occupancy[slot * OCCUPANCY_WORDS_PER_BRICK + (local_idx >> 5)];
@@ -489,7 +502,7 @@ impl GpuBrickmapVolume {
     fn write_detailed_voxel(&mut self, slot: u32, local_idx: usize, voxel: VoxelId, mat_byte: u8) {
         let occ_word = (slot as usize) * OCCUPANCY_WORDS_PER_BRICK + (local_idx >> 5);
         let occ_bit = 1u32 << (local_idx & 31);
-        if voxel.is_opaque() {
+        if Self::is_brickmap_occupied(voxel) {
             self.brick_occupancy[occ_word] |= occ_bit;
         } else {
             self.brick_occupancy[occ_word] &= !occ_bit;
@@ -625,7 +638,7 @@ mod tests {
                         );
                         assert_eq!(
                             bm.is_occupied(wx, wy, wz),
-                            expected.is_opaque(),
+                            GpuBrickmapVolume::is_brickmap_occupied(expected),
                             "occupancy bit mismatch at ({wx}, {wy}, {wz}) for {expected:?}"
                         );
                     }
@@ -788,5 +801,75 @@ mod tests {
         assert_eq!(bm.sample_voxel(25, 18, 25), VoxelId::GLOW_RUNE_CYAN);
         assert_eq!(bm.sample_voxel(1, 10, 1), VoxelId::AIR);
         assert_eq!(bm.sample_voxel(9, 10, 1), VoxelId::AIR);
+    }
+
+    #[test]
+    fn portal_cores_populate_brickmap_occupancy_and_emissive_materials() {
+        let mut chunks = HashMap::new();
+        let mut c0 = Chunk64::new_empty(ChunkPos::ZERO);
+        // Detailed brick with both portal cores + non-occluding glass/water controls
+        c0.set(10, 12, 10, VoxelId::PORTAL_AETHER_CORE);
+        c0.set(11, 12, 10, VoxelId::PORTAL_UMBRA_CORE);
+        c0.set(12, 12, 10, VoxelId::GLASS);
+        c0.set(13, 12, 10, VoxelId::STAINED_GLASS_CYAN);
+        // Uniform portal core bricks
+        c0.fill_brick(3, 1, 1, VoxelId::PORTAL_AETHER_CORE);
+        c0.fill_brick(4, 1, 1, VoxelId::PORTAL_UMBRA_CORE);
+        chunks.insert(c0.pos, c0);
+
+        let mut bm = GpuBrickmapVolume::build_from_chunks([0, 32, 0], &chunks);
+
+        // 1. Full build: detailed portal cores MUST set brickmap occupancy & preserve emissive material IDs
+        assert!(bm.is_occupied(10, 12, 10));
+        assert_eq!(bm.sample_voxel(10, 12, 10), VoxelId::PORTAL_AETHER_CORE);
+        assert!(bm.is_occupied(11, 12, 10));
+        assert_eq!(bm.sample_voxel(11, 12, 10), VoxelId::PORTAL_UMBRA_CORE);
+
+        // Non-emissive translucent glass MUST remain non-occluding in DDA while preserving material parity
+        assert!(!bm.is_occupied(12, 12, 10));
+        assert_eq!(bm.sample_voxel(12, 12, 10), VoxelId::GLASS);
+        assert!(!bm.is_occupied(13, 12, 10));
+        assert_eq!(bm.sample_voxel(13, 12, 10), VoxelId::STAINED_GLASS_CYAN);
+
+        // Uniform portal core bricks MUST also report occupied & preserve material IDs
+        assert!(bm.is_occupied(25, 10, 9));
+        assert_eq!(bm.sample_voxel(25, 10, 9), VoxelId::PORTAL_AETHER_CORE);
+        assert!(bm.is_occupied(33, 10, 9));
+        assert_eq!(bm.sample_voxel(33, 10, 9), VoxelId::PORTAL_UMBRA_CORE);
+
+        // 2. Materials LUT MUST carry strong emissive radiance for RTGI probe gathering
+        let aether_lut = bm.materials_lut[VoxelId::PORTAL_AETHER_CORE.0 as usize];
+        assert!(
+            aether_lut.emissive_flags[1] > 1.5 && aether_lut.emissive_flags[2] > 2.0,
+            "PORTAL_AETHER_CORE must emit bright cyan-aqua RTGI radiance, got {:?}",
+            aether_lut.emissive_flags
+        );
+        let umbra_lut = bm.materials_lut[VoxelId::PORTAL_UMBRA_CORE.0 as usize];
+        assert!(
+            umbra_lut.emissive_flags[0] > 1.5 && umbra_lut.emissive_flags[2] > 2.0,
+            "PORTAL_UMBRA_CORE must emit bright violet-magenta RTGI radiance, got {:?}",
+            umbra_lut.emissive_flags
+        );
+
+        // 3. Incremental patch_voxel: placing portal cores into empty air, expanding uniform brick, and clearing back to AIR
+        assert!(bm.patch_voxel(42, 14, 18, VoxelId::PORTAL_AETHER_CORE));
+        assert!(bm.is_occupied(42, 14, 18));
+        assert_eq!(bm.sample_voxel(42, 14, 18), VoxelId::PORTAL_AETHER_CORE);
+
+        assert!(bm.patch_voxel(43, 14, 18, VoxelId::PORTAL_UMBRA_CORE));
+        assert!(bm.is_occupied(43, 14, 18));
+        assert_eq!(bm.sample_voxel(43, 14, 18), VoxelId::PORTAL_UMBRA_CORE);
+
+        // Expanding a uniform portal core brick preserves occupancy of untouched sibling voxels
+        assert!(bm.patch_voxel(25, 10, 9, VoxelId::AIR));
+        assert!(!bm.is_occupied(25, 10, 9));
+        assert!(bm.is_occupied(26, 10, 9));
+        assert_eq!(bm.sample_voxel(26, 10, 9), VoxelId::PORTAL_AETHER_CORE);
+
+        // Removing patched portal cores clears occupancy cleanly
+        assert!(bm.patch_voxel(42, 14, 18, VoxelId::AIR));
+        assert!(bm.patch_voxel(43, 14, 18, VoxelId::AIR));
+        assert!(!bm.is_occupied(42, 14, 18));
+        assert!(!bm.is_occupied(43, 14, 18));
     }
 }

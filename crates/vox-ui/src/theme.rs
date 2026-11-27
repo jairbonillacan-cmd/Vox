@@ -143,8 +143,15 @@ pub fn apply_vox_theme(ctx: &egui::Context) {
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.window_margin = Margin::same(14);
     style.spacing.slider_width = 190.0;
-    style.spacing.scroll.bar_width = 8.0;
-    style.spacing.scroll.floating = false;
+    let mut scroll = egui::style::ScrollStyle::solid();
+    scroll.bar_width = 7.0;
+    scroll.handle_min_length = 28.0;
+    scroll.bar_inner_margin = 5.0;
+    scroll.bar_outer_margin = 2.0;
+    // Usa `widgets.{inactive,hovered,active}.bg_fill` (roble cálido / bronce / musgo)
+    // en lugar de `fg_stroke` blanco crema, sobre el riel `extreme_bg_color` de piedra oscura.
+    scroll.foreground_color = false;
+    style.spacing.scroll = scroll;
 
     style.text_styles.insert(
         TextStyle::Heading,

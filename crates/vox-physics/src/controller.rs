@@ -67,10 +67,39 @@ pub const MIN_GRAVITY_SCALE: f32 = 0.2;
 pub const MAX_GRAVITY_SCALE: f32 = 2.0;
 /// Grounded horizontal stride distance (meters) between rhythmic footstep triggers.
 pub const FOOTSTEP_STRIDE_METERS: f32 = 2.15;
+/// Safe void-rescue floor threshold for Overworld (`16m` below `-256` world min).
+pub const OVERWORLD_MIN_SAFE_Y: f32 = -272.0;
+/// Safe void-rescue floor threshold for Aetherium (`12m` below `-64` floating island min).
+pub const AETHERIUM_MIN_SAFE_Y: f32 = -76.0;
+/// Safe void-rescue floor threshold for Umbra (`16m` below `-128` cavern min).
+pub const UMBRA_MIN_SAFE_Y: f32 = -144.0;
+/// Maximum eye water depth scanned upward above the camera in meters.
+pub const MAX_HEAD_WATER_DEPTH: f32 = 16.0;
+/// Upward thermal updraft bounce velocity when touching `VoxelId::LAVA_MAGMA` (`m/s`).
+pub const LAVA_BOUNCE_VELOCITY: f32 = 10.5;
+/// Horizontal backward recoil nudge applied on `VoxelId::LAVA_MAGMA` contact (`m/s`).
+pub const LAVA_BACKWARD_NUDGE: f32 = 2.8;
+/// Cooldown between consecutive `VoxelId::LAVA_MAGMA` thermal bounces (`s`).
+pub const LAVA_BOUNCE_COOLDOWN_SECS: f32 = 0.35;
+
+/// Returns the default void-rescue floor `Y` coordinate for a given dimension.
+#[inline]
+pub const fn dimension_min_safe_y(dim: DimensionId) -> f32 {
+    match dim {
+        DimensionId::Overworld => OVERWORLD_MIN_SAFE_Y,
+        DimensionId::Aetherium => AETHERIUM_MIN_SAFE_Y,
+        DimensionId::Umbra => UMBRA_MIN_SAFE_Y,
+    }
+}
 
 #[inline]
 const fn default_gravity_scale() -> f32 {
     1.0
+}
+
+#[inline]
+const fn default_min_safe_y() -> f32 {
+    OVERWORLD_MIN_SAFE_Y
 }
 
 /// Active locomotion mode of `PlayerController`.
@@ -163,6 +192,13 @@ pub struct PlayerController {
     pub on_ground: bool,
     pub in_water: bool,
     pub head_submerged: bool,
+    /// Exact water voxel at the camera eye position (`VoxelId::WATER`, `VoxelId::SWAMP_WATER`,
+    /// or `VoxelId::AIR` when dry). Computed in BOTH Walk and Fly modes.
+    #[serde(skip)]
+    pub head_submerged_voxel: VoxelId,
+    /// Approximate meters of continuous water column above the camera eye (`0.0..=16.0`).
+    #[serde(skip)]
+    pub head_water_depth: f32,
     pub coyote_timer: f32,
     pub jump_buffer_timer: f32,
     pub grapple: GrappleState,
@@ -171,6 +207,15 @@ pub struct PlayerController {
     /// Dimension-aware gravity multiplier (`1.0` Overworld/Umbra, `0.65` Aetherium, clamped `0.2..=2.0`).
     #[serde(default = "default_gravity_scale")]
     pub gravity_scale: f32,
+    /// Dimension-aware minimum safe Y threshold below which Walk-mode void rescue triggers.
+    #[serde(default = "default_min_safe_y")]
+    pub min_safe_y: f32,
+    /// Set to `true` on the tick Walk-mode position drops below `min_safe_y` (reset each update).
+    #[serde(skip)]
+    pub void_rescue_triggered: bool,
+    /// Set to `true` on the tick the player's feet/body trigger a `VoxelId::LAVA_MAGMA` bounce.
+    #[serde(skip)]
+    pub just_touched_lava: bool,
     /// Downward impact speed (`m/s`) recorded on the exact frame the player landed (`0.0` otherwise).
     #[serde(skip)]
     pub just_landed_speed: f32,
@@ -183,6 +228,8 @@ pub struct PlayerController {
     /// Surface voxel directly supporting the player's feet (`VoxelId::WATER` when swimming, `VoxelId::AIR` airborne).
     #[serde(skip)]
     pub ground_voxel: VoxelId,
+    #[serde(skip)]
+    lava_bounce_cooldown: f32,
     #[serde(skip)]
     prev_jump_held: bool,
 }
@@ -198,15 +245,21 @@ impl PlayerController {
             on_ground: false,
             in_water: false,
             head_submerged: false,
+            head_submerged_voxel: VoxelId::AIR,
+            head_water_depth: 0.0,
             coyote_timer: 0.0,
             jump_buffer_timer: 0.0,
             grapple: GrappleState::default(),
             speed_mps: 0.0,
             gravity_scale: 1.0,
+            min_safe_y: OVERWORLD_MIN_SAFE_Y,
+            void_rescue_triggered: false,
+            just_touched_lava: false,
             just_landed_speed: 0.0,
             step_distance_accum: 0.0,
             footstep_triggered: false,
             ground_voxel: VoxelId::AIR,
+            lava_bounce_cooldown: 0.0,
             prev_jump_held: false,
         };
         ctrl.grapple.hand_pos = ctrl.hand_position();
@@ -230,6 +283,39 @@ impl PlayerController {
     /// Convenience helper aligning gravity with the active dimension (`Aetherium = 0.65×`).
     pub fn set_dimension_gravity(&mut self, dim: DimensionId) {
         self.set_gravity_scale(dim.gravity_scale());
+    }
+
+    /// Configures `min_safe_y` void-rescue bounds for `dim` (`-76` Aetherium, `-272` Overworld, `-144` Umbra).
+    pub fn set_dimension_bounds(&mut self, dim: DimensionId) {
+        self.min_safe_y = dimension_min_safe_y(dim);
+    }
+
+    /// Builder variant configuring dimension void-rescue bounds.
+    pub fn with_dimension_bounds(mut self, dim: DimensionId) -> Self {
+        self.set_dimension_bounds(dim);
+        self
+    }
+
+    /// Sets an explicit finite minimum safe Y threshold for void rescue.
+    pub fn set_min_safe_y(&mut self, min_y: f32) {
+        self.min_safe_y = if min_y.is_finite() {
+            min_y
+        } else {
+            OVERWORLD_MIN_SAFE_Y
+        };
+    }
+
+    /// Returns the underwater kind code expected by `vox-render`:
+    /// `0 = dry`, `1 = clear WATER`, `2 = SWAMP_WATER`.
+    #[inline]
+    pub const fn underwater_kind(&self) -> u8 {
+        if !self.head_submerged {
+            0
+        } else if self.head_submerged_voxel.0 == VoxelId::SWAMP_WATER.0 {
+            2
+        } else {
+            1
+        }
     }
 
     pub fn with_mode(mut self, mode: MovementMode) -> Self {
@@ -332,8 +418,15 @@ impl PlayerController {
         self.velocity = Vec3::ZERO;
         self.speed_mps = 0.0;
         self.on_ground = false;
+        self.in_water = false;
+        self.head_submerged = false;
+        self.head_submerged_voxel = VoxelId::AIR;
+        self.head_water_depth = 0.0;
         self.coyote_timer = 0.0;
         self.jump_buffer_timer = 0.0;
+        self.void_rescue_triggered = false;
+        self.just_touched_lava = false;
+        self.lava_bounce_cooldown = 0.0;
         self.just_landed_speed = 0.0;
         self.step_distance_accum = 0.0;
         self.footstep_triggered = false;
@@ -435,7 +528,12 @@ impl PlayerController {
     pub fn update(&mut self, input: &PlayerInput, dt: f32, world: &impl VoxelQuery) {
         self.just_landed_speed = 0.0;
         self.footstep_triggered = false;
+        self.void_rescue_triggered = false;
+        self.just_touched_lava = false;
         self.set_gravity_scale(self.gravity_scale);
+        if !self.min_safe_y.is_finite() {
+            self.min_safe_y = OVERWORLD_MIN_SAFE_Y;
+        }
 
         // Hard guard against NaN/Inf state so swept voxel loops can never hang or poison position.
         if !self.yaw.is_finite() {
@@ -477,7 +575,8 @@ impl PlayerController {
 
         match self.mode {
             MovementMode::Fly => {
-                self.update_fly(input, dt);
+                self.lava_bounce_cooldown = (self.lava_bounce_cooldown - dt).max(0.0);
+                self.update_fly(input, dt, world);
                 self.step_distance_accum = 0.0;
                 self.ground_voxel = VoxelId::AIR;
             }
@@ -496,6 +595,13 @@ impl PlayerController {
                     }
                 }
                 self.update_walk_substepped(input, dt, world);
+
+                // Refresh exact eye underwater state after final position update.
+                let (submerged, eye_voxel, water_depth) =
+                    sample_eye_water_state(self.eye_position(), world);
+                self.head_submerged = submerged;
+                self.head_submerged_voxel = eye_voxel;
+                self.head_water_depth = water_depth;
 
                 // Sample surface material under feet for audio footsteps & landing response.
                 if self.on_ground {
@@ -537,7 +643,7 @@ impl PlayerController {
         self.position + Vec3::new(0.0, PLAYER_HEIGHT * 0.72, 0.0)
     }
 
-    fn update_fly(&mut self, input: &PlayerInput, dt: f32) {
+    fn update_fly(&mut self, input: &PlayerInput, dt: f32, world: &impl VoxelQuery) {
         let fwd = self.forward();
         let right = self.flat_right();
         let mut wish = Vec3::ZERO;
@@ -571,7 +677,13 @@ impl PlayerController {
         self.position += self.velocity * dt;
         self.on_ground = false;
         self.in_water = false;
-        self.head_submerged = false;
+
+        // Compute true eye underwater state in Fly mode too so diving cameras render underwater!
+        let (submerged, eye_voxel, water_depth) =
+            sample_eye_water_state(self.eye_position(), world);
+        self.head_submerged = submerged;
+        self.head_submerged_voxel = eye_voxel;
+        self.head_water_depth = water_depth;
     }
 
     fn update_walk_substepped(&mut self, input: &PlayerInput, dt: f32, world: &impl VoxelQuery) {
@@ -600,15 +712,15 @@ impl PlayerController {
     }
 
     fn step_walk(&mut self, input: &PlayerInput, dt: f32, world: &impl VoxelQuery) {
+        self.lava_bounce_cooldown = (self.lava_bounce_cooldown - dt).max(0.0);
+
         // 1. Sample water submersion across player height.
         let submersion = sample_water_submersion(self.position, world);
         self.in_water = submersion > 0.0;
-        let eye = self.eye_position();
-        self.head_submerged = world.is_water(
-            eye.x.floor() as i64,
-            eye.y.floor() as i64,
-            eye.z.floor() as i64,
-        );
+        let (submerged, eye_voxel, water_depth) = sample_eye_water_state(self.eye_position(), world);
+        self.head_submerged = submerged;
+        self.head_submerged_voxel = eye_voxel;
+        self.head_water_depth = water_depth;
 
         // 2. Update coyote time and jump buffer timers.
         if self.on_ground {
@@ -729,6 +841,31 @@ impl PlayerController {
                     self.velocity -= dir_to_anchor * radial_vel;
                 }
             }
+        }
+
+        // 8. LAVA_MAGMA hazard: forgiving thermal updraft bounce + gentle backward nudge so
+        // players never stroll casually over magma or get trapped inside Umbra magma canyons.
+        if self.lava_bounce_cooldown <= 0.0 && is_touching_lava(self.position, world) {
+            self.just_touched_lava = true;
+            self.lava_bounce_cooldown = LAVA_BOUNCE_COOLDOWN_SECS;
+            self.velocity.y = self.velocity.y.max(LAVA_BOUNCE_VELOCITY);
+            let back = -self.flat_forward();
+            self.velocity.x += back.x * LAVA_BACKWARD_NUDGE;
+            self.velocity.z += back.z * LAVA_BACKWARD_NUDGE;
+            self.on_ground = false;
+            self.coyote_timer = 0.0;
+            self.jump_buffer_timer = 0.0;
+        }
+
+        // 9. Dimension void rescue guard (prevents plummeting to -infinity in Aetherium/Overworld/Umbra).
+        if self.position.y < self.min_safe_y {
+            self.position.y = self.min_safe_y;
+            if self.velocity.y < 0.0 {
+                self.velocity.y = 0.0;
+            }
+            self.grapple.active = false;
+            self.on_ground = false;
+            self.void_rescue_triggered = true;
         }
     }
 
@@ -869,6 +1006,69 @@ impl PlayerController {
 
         self.velocity = self.velocity.clamp_length_max(GRAPPLE_MAX_SPEED);
     }
+}
+
+/// Samples whether the camera eye sits inside a water voxel, which water voxel (`WATER` vs
+/// `SWAMP_WATER`), and approximate depth in meters below the water surface (`0.0..=16.0`).
+fn sample_eye_water_state(eye: Vec3, world: &impl VoxelQuery) -> (bool, VoxelId, f32) {
+    let ex = eye.x.floor() as i64;
+    let ey = eye.y.floor() as i64;
+    let ez = eye.z.floor() as i64;
+    let eye_voxel = world.get_voxel(ex, ey, ez);
+    if !eye_voxel.is_water() {
+        return (false, VoxelId::AIR, 0.0);
+    }
+
+    let mut depth = ((ey + 1) as f32 - eye.y).clamp(0.0, 1.0);
+    for dy in 1..=16 {
+        if world.is_water(ex, ey + dy, ez) {
+            depth += 1.0;
+        } else {
+            break;
+        }
+    }
+    (true, eye_voxel, depth.clamp(0.0, MAX_HEAD_WATER_DEPTH))
+}
+
+/// Returns `true` if the player's feet stand on or lower body touches `VoxelId::LAVA_MAGMA`.
+fn is_touching_lava(feet_pos: Vec3, world: &impl VoxelQuery) -> bool {
+    let aabb = player_aabb(feet_pos);
+
+    // 1. Standing directly on top of magma.
+    let floor_vy = (feet_pos.y - 0.06).floor() as i64;
+    let dist_to_top = feet_pos.y - (floor_vy + 1) as f32;
+    if (-0.06..=0.06).contains(&dist_to_top) {
+        let min_x = (aabb.min.x + COLLISION_EPS).floor() as i64;
+        let max_x = (aabb.max.x - COLLISION_EPS).floor() as i64;
+        let min_z = (aabb.min.z + COLLISION_EPS).floor() as i64;
+        let max_z = (aabb.max.z - COLLISION_EPS).floor() as i64;
+        for vz in min_z..=max_z {
+            for vx in min_x..=max_x {
+                if world.get_voxel(vx, floor_vy, vz) == VoxelId::LAVA_MAGMA {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. Brushing against or embedded in magma alongside the lower/mid body.
+    const TOUCH_MARGIN: f32 = 0.025;
+    let min_x = (aabb.min.x - TOUCH_MARGIN).floor() as i64;
+    let max_x = (aabb.max.x + TOUCH_MARGIN).floor() as i64;
+    let min_z = (aabb.min.z - TOUCH_MARGIN).floor() as i64;
+    let max_z = (aabb.max.z + TOUCH_MARGIN).floor() as i64;
+    let min_y = (feet_pos.y + 0.02).floor() as i64;
+    let max_y = (feet_pos.y + 1.15).floor() as i64;
+    for vy in min_y..=max_y {
+        for vz in min_z..=max_z {
+            for vx in min_x..=max_x {
+                if world.get_voxel(vx, vy, vz) == VoxelId::LAVA_MAGMA {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Samples what fraction `[0.0..=1.0]` of the player's vertical span is immersed in water.
