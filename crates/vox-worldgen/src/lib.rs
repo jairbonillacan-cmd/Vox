@@ -31,12 +31,15 @@ use vox_core::ChunkPos;
 use vox_voxel::{BRICKS_PER_AXIS, CHUNK_SIZE, Chunk64, VoxelId};
 
 pub use biomes::{
-    BiomeBlend, BiomePalette, CaveStyle, Climate5D, ColumnSample, evaluate_column,
-    evaluate_columns_x8, evaluate_surface_height, locate_biome, max_possible_biome_y,
-    palette_for_biome, sample_biome, sample_biome_blend, sample_climate_5d, sample_climate_5d_x8,
+    BiomeBlend, BiomePalette, CaveStyle, Climate5D, ColumnSample, SPAWN_CRATER_LAKE_ISLETS,
+    SPAWN_CRATER_LAKE_POS, evaluate_column, evaluate_columns_x8, evaluate_surface_height,
+    locate_biome, max_possible_biome_y, palette_for_biome, sample_biome, sample_biome_blend,
+    sample_climate_5d, sample_climate_5d_x8,
 };
+pub use flora::{SPAWN_ELDER_BIRCH_POS, SPAWN_ELDER_GROVE_POS};
 pub use noise::{fbm_2d_x8, ridged_2d_x8, simplex_2d_x8};
 pub use streamer::{ChunkStreamer, StreamUpdate, StreamerConfig};
+pub use structures::{SPAWN_ABBEY_POS, SPAWN_MOSSY_ARCH_POS};
 
 use noise::{
     fbm_2d, hash_f32_2, hash_f32_3, lerp, ridged_3d, simplex_2d, simplex_3d, smoothstep,
@@ -947,6 +950,47 @@ impl BaselineGenerator {
             }
         }
 
+        // 4b. Forested Amphitheater Crater Lake stepped white-sand shelves, turquoise white-sand shallows & rocky islet rims (Ref Photo 2!)
+        if col.lake_shore_factor > 0.22 {
+            if h < col.water_level {
+                return if depth <= 2 {
+                    if h >= col.water_level - 4 {
+                        VoxelId::WHITE_SAND
+                    } else if h >= col.water_level - 8 {
+                        if surface_roll > 0.35 {
+                            VoxelId::SAND
+                        } else {
+                            VoxelId::WHITE_SAND
+                        }
+                    } else if surface_roll > 0.45 {
+                        VoxelId::SLATE
+                    } else {
+                        VoxelId::SAND
+                    }
+                } else {
+                    palette.deep_stone
+                };
+            }
+            if steep && h >= col.water_level {
+                return if surface_roll > 0.45 {
+                    VoxelId::MOSS_STONE
+                } else {
+                    VoxelId::SLATE
+                };
+            }
+            if h <= col.water_level + 3 {
+                return if depth <= 3 {
+                    if h <= col.water_level + 1 || surface_roll > 0.28 {
+                        VoxelId::WHITE_SAND
+                    } else {
+                        VoxelId::SAND
+                    }
+                } else {
+                    palette.deep_stone
+                };
+            }
+        }
+
         // 5. Desert oasis emerald ring inside `GoldenSandDunes`
         if col.biome == BiomeId::GoldenSandDunes
             && col.oasis_factor > 0.45
@@ -1056,6 +1100,45 @@ impl BaselineGenerator {
         // 9. Solid opaque surface cap (`wy == h`) — cross-flora sits cleanly on top at `h + 1`!
         if depth == 0 {
             return match col.biome {
+                BiomeId::BirchWhisperForest => {
+                    // Photos 1, 3, 4: Dappled golden fallen-leaf floor (`GRASS_AUTUMN`, `PODZOL`)
+                    // blended organically with rich mossy emerald fern-meadow grass (`GRASS_LUSH`)!
+                    let leaf_macro =
+                        fbm_2d(wx as f32 * 0.026, wz as f32 * 0.026, self.seed.0 ^ 0xA070_F100, 2)
+                            * 0.5
+                            + 0.5;
+                    let leaf_dapple =
+                        simplex_2d(wx as f32 * 0.11, wz as f32 * 0.11, self.seed.0 ^ 0xA070_F101)
+                            * 0.5
+                            + 0.5;
+                    let gold_mix = leaf_macro * 0.68 + leaf_dapple * 0.32;
+                    if gold_mix > 0.56 {
+                        if surface_roll > 0.80 {
+                            VoxelId::PODZOL
+                        } else {
+                            VoxelId::GRASS_AUTUMN
+                        }
+                    } else if gold_mix > 0.48 && surface_roll > 0.58 {
+                        VoxelId::PODZOL
+                    } else if surface_roll > 0.88 {
+                        VoxelId::GRASS_TAIGA
+                    } else {
+                        VoxelId::GRASS_LUSH
+                    }
+                }
+                BiomeId::GoldenAutumnWoodland => {
+                    let leaf_macro =
+                        fbm_2d(wx as f32 * 0.028, wz as f32 * 0.028, self.seed.0 ^ 0xA070_F200, 2)
+                            * 0.5
+                            + 0.5;
+                    if leaf_macro < 0.28 && surface_roll > 0.38 {
+                        VoxelId::GRASS_LUSH
+                    } else if surface_roll > 0.74 {
+                        VoxelId::PODZOL
+                    } else {
+                        VoxelId::GRASS_AUTUMN
+                    }
+                }
                 BiomeId::AlpineSnowPeaks => {
                     if wy >= 138 {
                         VoxelId::SNOW
@@ -1213,6 +1296,7 @@ impl BaselineGenerator {
             waterfall_top: 0,
             sea_stack_factor: 0.0,
             crater_cliff_factor: 0.0,
+            lake_shore_factor: 0.0,
             climate: Climate5D {
                 temperature: 0.0,
                 moisture: 0.0,
@@ -2980,5 +3064,300 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn v5_cathedral_birches_gnarled_elders_crater_lake_abbey_and_mossy_arches() {
+        let generator = BaselineGenerator::new(2026);
+        let mut chunk_cache: std::collections::HashMap<ChunkPos, Chunk64> =
+            std::collections::HashMap::new();
+        let mut sample_world = |wx: i64, wy: i64, wz: i64| -> VoxelId {
+            let pos = ChunkPos::new(
+                wx.div_euclid(CHUNK_SIZE as i64) as i32,
+                wy.div_euclid(CHUNK_SIZE as i64) as i32,
+                wz.div_euclid(CHUNK_SIZE as i64) as i32,
+            );
+            let chunk = chunk_cache
+                .entry(pos)
+                .or_insert_with(|| generator.generate_chunk(pos));
+            chunk.get(
+                (wx - pos.0.x as i64 * CHUNK_SIZE as i64) as usize,
+                (wy - pos.0.y as i64 * CHUNK_SIZE as i64) as usize,
+                (wz - pos.0.z as i64 * CHUNK_SIZE as i64) as usize,
+            )
+        };
+
+        // 1. Tall Slender Cathedral Birches (>= 22 blocks tall + weathered OAK_LOG lower bark base + sunlit plumes!)
+        let mut tall_cathedral_birches = 0usize;
+        let mut max_birch_trunk_h = 0i64;
+        let mut dappled_autumn_floor = 0usize;
+        let mut fern_count = 0usize;
+        let mut bluebell_count = 0usize;
+        for wz in 0i64..64 {
+            for wx in 0i64..64 {
+                let col = evaluate_column(2026, wx, wz);
+                let ground_v = sample_world(wx, col.height, wz);
+                if matches!(ground_v, VoxelId::GRASS_AUTUMN | VoxelId::PODZOL) {
+                    dappled_autumn_floor += 1;
+                }
+                match sample_world(wx, col.height + 1, wz) {
+                    VoxelId::FERN => fern_count += 1,
+                    VoxelId::WILDFLOWER_BLUE => bluebell_count += 1,
+                    _ => {}
+                }
+                // Check for a weathered dark OAK_LOG lower base transitioning upward into tall BIRCH_LOG column!
+                if sample_world(wx, col.height + 1, wz) == VoxelId::OAK_LOG
+                    && sample_world(wx, col.height + 2, wz) == VoxelId::OAK_LOG
+                {
+                    let mut top_birch_dy = 0i64;
+                    let mut birch_logs = 0usize;
+                    for dy in 3i64..=42 {
+                        let wy = col.height + dy;
+                        let mut found_here = false;
+                        for oz in -2i64..=2 {
+                            for ox in -2i64..=2 {
+                                if sample_world(wx + ox, wy, wz + oz) == VoxelId::BIRCH_LOG {
+                                    found_here = true;
+                                }
+                            }
+                        }
+                        if found_here {
+                            birch_logs += 1;
+                            top_birch_dy = dy;
+                        }
+                    }
+                    if birch_logs >= 18 && top_birch_dy >= 22 {
+                        tall_cathedral_birches += 1;
+                        max_birch_trunk_h = max_birch_trunk_h.max(top_birch_dy);
+                    }
+                }
+            }
+        }
+        assert!(
+            tall_cathedral_birches >= 3,
+            "BirchWhisperForest must grow tall >=22m cathedral birches with dark OAK_LOG bases (found {tall_cathedral_birches}, max_h={max_birch_trunk_h})"
+        );
+        assert!(
+            dappled_autumn_floor > 400,
+            "BirchWhisperForest floor should feature dappled GRASS_AUTUMN/PODZOL leaf litter (found {dappled_autumn_floor})"
+        );
+        assert!(
+            fern_count > 120 && bluebell_count > 40,
+            "BirchWhisperForest should feature rich FERN ({fern_count}) & WILDFLOWER_BLUE ({bluebell_count}) drifts"
+        );
+        assert!(
+            flora::max_flora_height_for_biome(BiomeId::BirchWhisperForest) >= 44
+                && flora::max_flora_height_for_biome(BiomeId::GoldenAutumnWoodland) >= 44,
+            "max_flora_height_for_biome must cover 22–38m cathedral birches + crowns without vertical chunk clipping"
+        );
+
+        // 2. Monumental Gnarled Ancient Oak (`SPAWN_ELDER_GROVE_POS`) & Pale Elder Birch (`SPAWN_ELDER_BIRCH_POS`)
+        for &(ex, ez, expected_log, label) in &[
+            (SPAWN_ELDER_GROVE_POS[0], SPAWN_ELDER_GROVE_POS[1], VoxelId::OAK_LOG, "Gnarled Ancient Oak"),
+            (SPAWN_ELDER_BIRCH_POS[0], SPAWN_ELDER_BIRCH_POS[1], VoxelId::BIRCH_LOG, "Pale Elder Birch"),
+        ] {
+            let ey = evaluate_surface_height(2026, ex, ez);
+            let mut max_bough_radius_sq = 0i64;
+            let mut max_bough_y = 0i64;
+            let mut bough_voxels = 0usize;
+            let mut canopy_leaves = 0usize;
+            for dy in 1i64..=28 {
+                for dz in -15i64..=15 {
+                    for dx in -15i64..=15 {
+                        let v = sample_world(ex + dx, ey + dy, ez + dz);
+                        if v == expected_log {
+                            bough_voxels += 1;
+                            if dy >= 6 {
+                                max_bough_radius_sq = max_bough_radius_sq.max(dx * dx + dz * dz);
+                                max_bough_y = max_bough_y.max(dy);
+                            }
+                        } else if v.is_tree_leaves() {
+                            canopy_leaves += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                bough_voxels >= 80 && max_bough_radius_sq >= 49 && max_bough_y >= 11,
+                "{label} at ({ex}, {ez}) must have wide arching crooked boughs (voxels={bough_voxels}, max_r={}, max_y={max_bough_y})",
+                (max_bough_radius_sq as f32).sqrt()
+            );
+            assert!(
+                canopy_leaves >= 400,
+                "{label} at ({ex}, {ez}) must carry a broad airy sunlit canopy (leaves={canopy_leaves})"
+            );
+        }
+
+        // 3. Forested Amphitheater Crater Lake (`SPAWN_CRATER_LAKE_POS`) + 2 Wooded Islets + Stepped White-Sand Shores + SIMD parity!
+        let [lx, lz] = SPAWN_CRATER_LAKE_POS;
+        let mut deep_water_cols = 0usize;
+        let mut white_sand_shore = 0usize;
+        let mut white_sand_bed = 0usize;
+        for dz in -44i64..=44 {
+            // Verify SIMD evaluate_columns_x8 matches scalar evaluate_column right across the Crater Lake!
+            for dx0 in (-40i64..=40).step_by(8) {
+                let batch = evaluate_columns_x8(2026, lx + dx0, lz + dz);
+                for (lane, simd_col) in batch.iter().enumerate() {
+                    let sc = evaluate_column(2026, lx + dx0 + lane as i64, lz + dz);
+                    assert_eq!(
+                        simd_col.height, sc.height,
+                        "Crater Lake SIMD/scalar height parity mismatch at ({}, {})",
+                        lx + dx0 + lane as i64,
+                        lz + dz
+                    );
+                }
+            }
+            for dx in -44i64..=44 {
+                let wx = lx + dx;
+                let wz = lz + dz;
+                let col = evaluate_column(2026, wx, wz);
+                if col.height <= SEA_LEVEL - 8 && sample_world(wx, SEA_LEVEL, wz) == VoxelId::WATER {
+                    deep_water_cols += 1;
+                }
+                if col.height < SEA_LEVEL && sample_world(wx, col.height, wz) == VoxelId::WHITE_SAND {
+                    white_sand_bed += 1;
+                }
+                if (SEA_LEVEL..=SEA_LEVEL + 3).contains(&col.height)
+                    && matches!(sample_world(wx, col.height, wz), VoxelId::WHITE_SAND | VoxelId::SAND)
+                {
+                    white_sand_shore += 1;
+                }
+            }
+        }
+        assert!(deep_water_cols > 400, "Amphitheater Crater Lake must have a deep sapphire basin (cols={deep_water_cols})");
+        assert!(white_sand_bed > 250, "Amphitheater Crater Lake must have luminous WHITE_SAND turquoise shallows (cols={white_sand_bed})");
+        assert!(white_sand_shore > 300, "Amphitheater Crater Lake must feature stepped WHITE_SAND/SAND beaches (cols={white_sand_shore})");
+
+        // Verify BOTH wooded islets rise cleanly out of the lake with trees crowning them!
+        for (idx, &[ix, iz]) in SPAWN_CRATER_LAKE_ISLETS.iter().enumerate() {
+            let ih = evaluate_surface_height(2026, ix, iz);
+            assert!(
+                ih >= SEA_LEVEL + 2,
+                "Crater Lake Islet {} at ({ix}, {iz}) must rise cleanly above SEA_LEVEL (got h={ih})",
+                idx + 1
+            );
+            let mut islet_logs = 0usize;
+            for dy in 1i64..=24 {
+                for dz in -4i64..=4 {
+                    for dx in -4i64..=4 {
+                        if matches!(
+                            sample_world(ix + dx, ih + dy, iz + dz),
+                            VoxelId::BIRCH_LOG | VoxelId::OAK_LOG
+                        ) {
+                            islet_logs += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                islet_logs >= 12,
+                "Crater Lake Islet {} at ({ix}, {iz}) must be crowned with woodland trees (logs={islet_logs})",
+                idx + 1
+            );
+        }
+
+        // 4. Grand Lakeside Stone Abbey (`SPAWN_ABBEY_POS`) + Bell Tower + Stained Glass + Pier + Zero Roof Clipping!
+        let [ax, az] = SPAWN_ABBEY_POS;
+        let a_ground = evaluate_surface_height(2026, ax, az).clamp(SEA_LEVEL + 6, SEA_LEVEL + 20);
+        let mut abbey_counts: std::collections::HashMap<VoxelId, usize> =
+            std::collections::HashMap::new();
+        let mut abbey_max_y = 0i64;
+        let mut abbey_clipping_leaves = 0usize;
+        for dy in 0i64..=38 {
+            let wy = a_ground + dy;
+            for dz in -15i64..=14 {
+                for dx in -35i64..=15 {
+                    let v = sample_world(ax + dx, wy, az + dz);
+                    if !v.is_air() {
+                        *abbey_counts.entry(v).or_insert(0) += 1;
+                        if matches!(
+                            v,
+                            VoxelId::STONE_BRICKS
+                                | VoxelId::SLATE
+                                | VoxelId::GOLD_TEMPLE_BRICK
+                                | VoxelId::GLOW_RUNE_GOLD
+                        ) {
+                            abbey_max_y = abbey_max_y.max(wy);
+                        }
+                        if v.is_tree_leaves() && (-14..=14).contains(&dx) && (-14..=13).contains(&dz) {
+                            abbey_clipping_leaves += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for required in [
+            VoxelId::STONE_BRICKS,
+            VoxelId::CHISELED_STONE,
+            VoxelId::CRACKED_BRICKS,
+            VoxelId::ANCIENT_PILLAR,
+            VoxelId::COBBLESTONE,
+            VoxelId::STAINED_GLASS_AMBER,
+            VoxelId::STAINED_GLASS_CYAN,
+            VoxelId::GLASS,
+            VoxelId::SLATE,
+            VoxelId::REDWOOD_PLANKS,
+            VoxelId::OAK_PLANKS,
+            VoxelId::MARBLE,
+            VoxelId::BOOKSHELF,
+            VoxelId::WOOD_CRATE,
+            VoxelId::LANTERN_WARM,
+            VoxelId::GOLD_TEMPLE_BRICK,
+            VoxelId::GLOW_RUNE_GOLD,
+            VoxelId::BRAZIER_FIRE,
+            VoxelId::CAMPFIRE,
+        ] {
+            assert!(
+                abbey_counts.get(&required).copied().unwrap_or(0) > 0,
+                "Grand Lakeside Stone Abbey must include handcrafted block {required:?}"
+            );
+        }
+        assert!(
+            abbey_max_y >= a_ground + 34,
+            "Abbey Bell Tower spire must soar >=34 blocks above ground (got +{})",
+            abbey_max_y - a_ground
+        );
+        assert_eq!(
+            abbey_clipping_leaves, 0,
+            "Zero tree leaves should clip through the Grand Lakeside Stone Abbey roof/cloister"
+        );
+        // Verify wooden lakeside pier deck sits cleanly over Crater Lake water at `dx = -32`!
+        assert!(
+            matches!(
+                sample_world(ax - 32, SEA_LEVEL + 1, az),
+                VoxelId::OAK_PLANKS | VoxelId::BIRCH_PLANKS | VoxelId::REDWOOD_PLANKS
+            ),
+            "Abbey wooden lakeside pier must extend to the water at (ax-32, SEA_LEVEL+1, az)"
+        );
+        assert_eq!(
+            sample_world(ax - 32, SEA_LEVEL, az),
+            VoxelId::WATER,
+            "Abbey wooden lakeside pier must hover directly over Crater Lake water"
+        );
+
+        // 5. Weathered Mossy Standing-Arch Ruin (`SPAWN_MOSSY_ARCH_POS`)
+        let [mx, mz] = SPAWN_MOSSY_ARCH_POS;
+        let mg = evaluate_surface_height(2026, mx, mz);
+        let mut ruin_stones = 0usize;
+        for dy in 1i64..=10 {
+            for dz in -4i64..=4 {
+                for dx in -4i64..=4 {
+                    if matches!(
+                        sample_world(mx + dx, mg + dy, mz + dz),
+                        VoxelId::RUIN_BRICK
+                            | VoxelId::MOSS_STONE
+                            | VoxelId::CRACKED_BRICKS
+                            | VoxelId::STONE_BRICKS
+                            | VoxelId::ANCIENT_PILLAR
+                    ) {
+                        ruin_stones += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            ruin_stones >= 35 && sample_world(mx, mg + 2, mz).is_air(),
+            "Mossy Standing-Arch Ruin at ({mx}, {mz}) must have weathered stone masonry ({ruin_stones}) with open pointed arch center"
+        );
     }
 }

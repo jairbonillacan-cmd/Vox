@@ -758,8 +758,9 @@ fn draw_pause_controls_legend(ui: &mut egui::Ui) {
                         .strong()
                         .color(VoxPalette::GOLD_SUN),
                 );
-                let rows: [&[(&str, &str)]; 4] = [
-                    &[("WASD", "Mover"), ("Espacio", "Saltar"), ("Shift", "Correr")],
+                let rows: [&[(&str, &str)]; 5] = [
+                    &[("WASD", "Mover"), ("Shift / W×2", "Correr"), ("Ctrl / C", "Agacharse")],
+                    &[("Espacio", "Saltar / Trepar 2 bloques")],
                     &[("LMB/RMB", "Minar/Colocar"), ("E/Tab", "Bloques")],
                     &[("F", "Gancho"), ("V", "Volar/Caminar"), ("I", "Isométrico")],
                     &[("F2", "Captura"), ("F3", "Diagnóstico"), ("F5", "Shaders"), ("ESC", "Pausa")],
@@ -796,10 +797,11 @@ fn draw_pause_controls_legend(ui: &mut egui::Ui) {
 
 /// Referencia compacta de controles reales para la sección de Ajustes Avanzados.
 fn draw_controls_reference_strip(ui: &mut egui::Ui) {
-    const KEYBINDS: [(&str, &str); 12] = [
+    const KEYBINDS: [(&str, &str); 13] = [
         ("WASD", "Mover"),
-        ("Espacio", "Saltar"),
-        ("Shift", "Correr"),
+        ("Shift / W×2", "Correr"),
+        ("Ctrl / C", "Agacharse"),
+        ("Espacio", "Saltar / Trepar 2 bloques"),
         ("LMB/RMB", "Minar/Colocar"),
         ("E/Tab", "Bloques"),
         ("F", "Gancho"),
@@ -827,8 +829,8 @@ fn draw_controls_reference_strip(ui: &mut egui::Ui) {
                         .color(VoxPalette::GOLD_SUN),
                 );
                 egui::Grid::new("vox_adv_controls_keybinds_grid")
-                    .num_columns(3)
-                    .spacing(Vec2::new(12.0, 4.0))
+                    .num_columns(2)
+                    .spacing(Vec2::new(16.0, 4.0))
                     .show(ui, |ui| {
                         for (idx, (key, action)) in KEYBINDS.iter().enumerate() {
                             ui.horizontal(|ui| {
@@ -853,7 +855,7 @@ fn draw_controls_reference_strip(ui: &mut egui::Ui) {
                                         .color(VoxPalette::TEXT_PRIMARY),
                                 );
                             });
-                            if idx % 3 == 2 {
+                            if idx % 2 == 1 {
                                 ui.end_row();
                             }
                         }

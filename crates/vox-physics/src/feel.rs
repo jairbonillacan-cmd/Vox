@@ -1,6 +1,7 @@
-//! First-person game feel systems for Vox Engine v4:
-//! - [`CameraFeel`]: smooth walk view-bobbing, damped landing dip spring, sprint/grapple FOV surge,
-//!   and first-person held-block swing + sway offsets.
+//! First-person game feel systems for Vox Engine v5:
+//! - [`CameraFeel`]: smooth walk view-bobbing, damped landing dip & jump/mantle kick springs,
+//!   subtle strafe bank roll, sprint/grapple FOV surge, living idle breathing sway, and
+//!   first-person held-block swing + sway offsets.
 //! - [`BlockBreaker`]: progressive timed voxel mining with material-specific durations and crack progress.
 //! - [`PortalTracker`]: dimension portal dwell detection with anti-ping-pong teleport cooldown.
 
@@ -17,6 +18,8 @@ pub const HAND_SWING_SECS: f32 = 0.22;
 pub const SPRINT_FOV_OFFSET_DEG: f32 = 5.5;
 /// Grappling hook FOV surge in degrees (`+9.0°`).
 pub const GRAPPLE_FOV_OFFSET_DEG: f32 = 9.0;
+/// Maximum subtle first-person strafe bank roll angle in radians (`±0.018 rad` ≈ `±1.03°`).
+pub const MAX_STRAFE_ROLL_RAD: f32 = 0.018;
 
 /// Dwell duration inside a portal core before triggering a dimension transition (`0.65s`).
 pub const PORTAL_DWELL_SECS: f32 = 0.65;
@@ -44,12 +47,22 @@ pub struct CameraFeel {
     pub swing_progress: f32,
     /// Held-block viewmodel sway `[x, y]` in camera-local space.
     pub viewmodel_bob: [f32; 2],
+    /// Subtle smooth first-person strafe bank roll in radians (`±0.018 rad` ≈ `±1.0°`, damped to `0.0` when idle/flying).
+    #[serde(default)]
+    pub roll_rad: f32,
+    /// Gentle tactile vertical camera kick on jump takeoff & mantle hoist (meters, damped smoothly to `0.0`).
+    #[serde(default)]
+    pub jump_kick_y: f32,
     #[serde(skip)]
     bob_phase: f32,
     #[serde(skip)]
     bob_amp: f32,
     #[serde(skip)]
     dip_velocity: f32,
+    #[serde(skip)]
+    jump_kick_velocity: f32,
+    #[serde(skip)]
+    idle_breath_phase: f32,
     #[serde(skip)]
     swing_active: bool,
 }
@@ -68,9 +81,13 @@ impl CameraFeel {
             fov_offset_deg: 0.0,
             swing_progress: 0.0,
             viewmodel_bob: [0.0, 0.0],
+            roll_rad: 0.0,
+            jump_kick_y: 0.0,
             bob_phase: 0.0,
             bob_amp: 0.0,
             dip_velocity: 0.0,
+            jump_kick_velocity: 0.0,
+            idle_breath_phase: 0.0,
             swing_active: false,
         }
     }
@@ -92,13 +109,17 @@ impl CameraFeel {
         *self = Self::new();
     }
 
-    /// Computes the world-space eye displacement (`flat_right * bob.x + Y * (bob.y + landing_dip)`).
+    /// Computes the world-space eye displacement
+    /// (`flat_right * bob.x + Y * (bob.y + landing_dip + jump_kick_y)`).
     #[inline]
     pub fn eye_world_offset(&self, flat_right: Vec3) -> Vec3 {
-        flat_right * self.bob_offset.x + Vec3::Y * (self.bob_offset.y + self.landing_dip)
+        flat_right * self.bob_offset.x
+            + Vec3::Y * (self.bob_offset.y + self.landing_dip + self.jump_kick_y)
     }
 
-    /// Advances view-bob, landing dip spring, dynamic FOV offset, and hand swing.
+    /// Backwards-compatible v4 feel update advancing view-bob, landing dip spring, dynamic FOV
+    /// offset, and hand swing. For full v5 strafe roll, crouch gait, jump/mantle kick, and living
+    /// idle sway, call [`Self::update_v5`].
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
@@ -110,6 +131,42 @@ impl CameraFeel {
         grappling: bool,
         landed_speed: f32,
     ) {
+        self.update_v5(
+            dt,
+            horizontal_speed,
+            0.0,
+            grounded,
+            walk_mode,
+            sprinting,
+            false,
+            grappling,
+            landed_speed,
+            false,
+            false,
+        );
+    }
+
+    /// Full v5 first-person feel update:
+    /// - Walk/sprint/crouch figure-8 view-bobbing + living idle breathing sway on `viewmodel_bob`
+    /// - Critically damped landing dip spring (`landing_dip`)
+    /// - Tactile jump takeoff & ledge mantle hoist spring (`jump_kick_y`)
+    /// - Subtle smooth strafe bank roll (`roll_rad`, `±0.018 rad` ≈ `±1.0°`, damped cleanly when idle/flying)
+    /// - Smooth dynamic sprint/grapple FOV offset and held-item swing progression
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_v5(
+        &mut self,
+        dt: f32,
+        horizontal_speed: f32,
+        lateral_speed: f32,
+        grounded: bool,
+        walk_mode: bool,
+        sprinting: bool,
+        crouching: bool,
+        grappling: bool,
+        landed_speed: f32,
+        just_jumped: bool,
+        just_mantled: bool,
+    ) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
@@ -119,23 +176,41 @@ impl CameraFeel {
         } else {
             0.0
         };
+        let lat_speed = if lateral_speed.is_finite() {
+            lateral_speed
+        } else {
+            0.0
+        };
         let impact = if landed_speed.is_finite() {
             landed_speed.max(0.0)
         } else {
             0.0
         };
 
-        // 1. Walk view-bobbing (figure-8 gait when grounded in Walk mode).
+        // 1. Walk view-bobbing (figure-8 gait when grounded in Walk mode, damped softly when crouching).
+        let crouch_scale = if crouching { 0.55 } else { 1.0 };
         let target_amp = if walk_mode && grounded && !grappling && speed > 0.25 {
-            (speed / 8.5).clamp(0.0, 1.15)
+            ((speed / 8.5) * crouch_scale).clamp(0.0, 1.15)
         } else {
             0.0
         };
         let amp_blend = (1.0 - (-10.0 * dt).exp()).clamp(0.0, 1.0);
         self.bob_amp += (target_amp - self.bob_amp) * amp_blend;
 
+        // Subtle living idle breathing sway on held viewmodel (calm ~4.3s breath cycle).
+        self.idle_breath_phase =
+            (self.idle_breath_phase + dt * 1.45).rem_euclid(std::f32::consts::TAU);
+        let idle_weight = if walk_mode {
+            (1.0 - self.bob_amp).clamp(0.0, 1.0)
+        } else {
+            0.45
+        };
+        let breath_x = (self.idle_breath_phase * 0.5).sin() * 0.0028 * idle_weight;
+        let breath_y = self.idle_breath_phase.sin() * 0.0042 * idle_weight;
+
         if self.bob_amp > 1e-4 {
-            let cadence = 5.0 + speed.min(14.0) * 0.72;
+            let cadence_scale = if crouching { 0.85 } else { 1.0 };
+            let cadence = (5.0 + speed.min(14.0) * 0.72) * cadence_scale;
             self.bob_phase = (self.bob_phase + dt * cadence).rem_euclid(std::f32::consts::TAU);
             let s = self.bob_phase.sin();
             let c = self.bob_phase.cos();
@@ -145,13 +220,13 @@ impl CameraFeel {
                 (double_s.abs() * 0.036 - 0.018) * self.bob_amp,
             );
             self.viewmodel_bob = [
-                c * 0.030 * self.bob_amp,
-                s.abs() * -0.022 * self.bob_amp,
+                c * 0.030 * self.bob_amp + breath_x,
+                s.abs() * -0.022 * self.bob_amp + breath_y,
             ];
         } else {
             self.bob_amp = 0.0;
             self.bob_offset = Vec2::ZERO;
-            self.viewmodel_bob = [0.0, 0.0];
+            self.viewmodel_bob = [breath_x, breath_y];
         }
 
         // 2. Critically damped landing dip spring impulse.
@@ -173,13 +248,62 @@ impl CameraFeel {
             self.landing_dip = 0.0;
             self.dip_velocity = 0.0;
         }
-        // Carry subtle landing weight into the held-block viewmodel.
-        self.viewmodel_bob[1] = (self.viewmodel_bob[1] + self.landing_dip * 0.35).clamp(-0.12, 0.04);
 
-        // 3. Smooth dynamic FOV offset (+9.0° grapple, +5.5° sprint).
+        // 3. Gentle tactile jump takeoff & mantle hoist camera kick spring.
+        if walk_mode {
+            if just_mantled {
+                self.jump_kick_velocity -= 1.15;
+            } else if just_jumped {
+                self.jump_kick_velocity -= 0.72;
+            }
+        }
+        const KICK_K: f32 = 180.0;
+        const KICK_DAMP: f32 = 26.8; // ~critically damped (2 * sqrt(180) ≈ 26.83)
+        for _ in 0..substeps {
+            let accel = -KICK_K * self.jump_kick_y - KICK_DAMP * self.jump_kick_velocity;
+            self.jump_kick_velocity += accel * sub_dt;
+            self.jump_kick_y =
+                (self.jump_kick_y + self.jump_kick_velocity * sub_dt).clamp(-0.08, 0.04);
+        }
+        if !walk_mode {
+            self.jump_kick_y *= (-14.0 * dt).exp();
+            self.jump_kick_velocity *= (-14.0 * dt).exp();
+        }
+        if self.jump_kick_y.abs() < 1e-4 && self.jump_kick_velocity.abs() < 1e-4 {
+            self.jump_kick_y = 0.0;
+            self.jump_kick_velocity = 0.0;
+        }
+
+        // Carry subtle landing & jump/mantle weight into the held-block viewmodel.
+        self.viewmodel_bob[1] =
+            (self.viewmodel_bob[1] + (self.landing_dip + self.jump_kick_y) * 0.35)
+                .clamp(-0.12, 0.04);
+
+        // 4. Subtle smooth strafe bank roll (±0.018 rad ≈ ±1.0°), damped cleanly when idle/flying.
+        let target_roll = if walk_mode && lat_speed.abs() > 0.08 {
+            let norm_denom = if grappling { 10.0 } else { 7.5 };
+            let crouch_roll = if crouching { 0.65 } else { 1.0 };
+            ((lat_speed / norm_denom) * MAX_STRAFE_ROLL_RAD * crouch_roll)
+                .clamp(-MAX_STRAFE_ROLL_RAD, MAX_STRAFE_ROLL_RAD)
+        } else {
+            0.0
+        };
+        let roll_rate = if target_roll.abs() > self.roll_rad.abs() {
+            9.5
+        } else {
+            11.5
+        };
+        let roll_blend = (1.0 - (-roll_rate * dt).exp()).clamp(0.0, 1.0);
+        self.roll_rad = (self.roll_rad + (target_roll - self.roll_rad) * roll_blend)
+            .clamp(-MAX_STRAFE_ROLL_RAD, MAX_STRAFE_ROLL_RAD);
+        if self.roll_rad.abs() < 1e-5 && target_roll == 0.0 {
+            self.roll_rad = 0.0;
+        }
+
+        // 5. Smooth dynamic FOV offset (+9.0° grapple, +5.5° sprint).
         let target_fov = if grappling {
             GRAPPLE_FOV_OFFSET_DEG
-        } else if sprinting && speed > 1.0 {
+        } else if sprinting && !crouching && speed > 1.0 {
             SPRINT_FOV_OFFSET_DEG
         } else {
             0.0
@@ -190,7 +314,7 @@ impl CameraFeel {
             self.fov_offset_deg = 0.0;
         }
 
-        // 4. First-person swing progression.
+        // 6. First-person swing progression.
         if self.swing_active {
             self.swing_progress += dt / HAND_SWING_SECS;
             if self.swing_progress >= 1.0 {

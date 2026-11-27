@@ -1,6 +1,9 @@
 //! Fluid voxel player controller: swept AABB axis-by-axis collision with high-speed
-//! substepping, 1-block auto-step, coyote time, jump buffering, water buoyancy,
-//! grappling hook pendulum + reel-in physics, and free-fly toggle.
+//! substepping, 1-block auto-step with velvet-smooth camera smoothing, automatic 2-block
+//! ledge mantle/vault, asymmetric athletic gravity with apex hang & variable jump height,
+//! crouch eye-height interpolation & cliff ledge-guard, coyote time, jump buffering,
+//! water buoyancy + shoreline exit hop, grappling hook pendulum + reel-in physics,
+//! and free-fly toggle.
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -16,21 +19,53 @@ pub const PLAYER_WIDTH: f32 = 0.62;
 pub const PLAYER_HALF_WIDTH: f32 = PLAYER_WIDTH * 0.5;
 /// Player bounding box total height (`1.78`).
 pub const PLAYER_HEIGHT: f32 = 1.78;
-/// Eye offset above feet position (`1.60`).
+/// Standing eye offset above feet position (`1.60`).
 pub const PLAYER_EYE_HEIGHT: f32 = 1.60;
+/// Crouching eye offset above feet position (`1.24`).
+pub const CROUCH_EYE_HEIGHT: f32 = 1.24;
 
-/// Gravity acceleration in Walk mode (`m/s²`).
-pub const GRAVITY: f32 = -26.0;
+/// Ascending gravity acceleration in Walk mode (`m/s²`).
+pub const GRAVITY: f32 = -29.0;
+/// Heavier downward descent gravity multiplier (`1.38×`) eliminating floaty balloon falls.
+pub const FALL_GRAVITY_MULT: f32 = 1.38;
+/// Vertical speed threshold (`m/s`) around jump apex where holding jump grants subtle hang-time.
+pub const APEX_HANG_SPEED_THRESHOLD: f32 = 2.2;
+/// Gravity multiplier applied near jump apex while holding `input.jump` (`0.78×`).
+pub const APEX_HANG_GRAVITY_MULT: f32 = 0.78;
+/// Minimum upward velocity (`m/s`) eligible for variable jump short-hop cut on Space release.
+pub const VARIABLE_JUMP_CUT_SPEED: f32 = 4.2;
+/// Upward velocity multiplier applied on Space falling-edge release (`0.58×`).
+pub const VARIABLE_JUMP_CUT_MULT: f32 = 0.58;
 /// Terminal falling speed (`m/s`).
 pub const MAX_FALL_SPEED: f32 = -56.0;
-/// Instant vertical jump launch velocity (`m/s`).
-pub const JUMP_VELOCITY: f32 = 9.4;
+/// Instant vertical jump launch velocity (`m/s`) cleanly clearing 2 full voxel blocks (`~2.2m` peak).
+pub const JUMP_VELOCITY: f32 = 11.4;
+/// Forward horizontal velocity boost (`m/s`) added when jumping while sprinting.
+pub const SPRINT_JUMP_BOOST: f32 = 1.25;
 /// Grace period after leaving a ledge where jumping is still allowed (`s`).
 pub const COYOTE_TIME_SECS: f32 = 0.12;
 /// Input buffer window before landing where a queued jump triggers immediately (`s`).
 pub const JUMP_BUFFER_SECS: f32 = 0.12;
 /// Maximum step height for automatic 1-voxel ledge climbing (`m`).
 pub const MAX_STEP_HEIGHT: f32 = 1.05;
+/// Minimum ledge height above feet eligible for automatic airborne ledge mantle (`m`).
+pub const MANTLE_MIN_HEIGHT: f32 = 1.1;
+/// Maximum ledge height above feet eligible for automatic airborne ledge mantle (`m`).
+pub const MANTLE_MAX_HEIGHT: f32 = 2.45;
+/// Upward vault velocity (`m/s`) applied upon mantling onto a ledge.
+pub const MANTLE_EXIT_VELOCITY_Y: f32 = 3.2;
+/// Cooldown between consecutive ledge mantles (`s`).
+pub const MANTLE_COOLDOWN_SECS: f32 = 0.35;
+/// Maximum safe drop depth (`m`) allowed when crouching near ledges.
+pub const CROUCH_LEDGE_MAX_DROP: f32 = 1.2;
+/// Upward boost velocity (`m/s`) applied for shoreline water-exit hops.
+pub const WATER_EXIT_HOP_VELOCITY: f32 = 7.4;
+/// Minimum clamped camera step-up smoothing offset (`m`).
+const CAMERA_STEP_MIN_OFFSET: f32 = -1.6;
+/// Exponential decay rate (`1/s`) for velvet-smooth camera step/mantle offset recovery.
+const CAMERA_STEP_DECAY_RATE: f32 = 15.5;
+/// Exponential interpolation rate (`1/s`) for smooth crouch/stand eye height transitions.
+const CROUCH_EYE_INTERP_RATE: f32 = 14.0;
 /// Speed threshold above which physics subdivides the frame into substeps (`m/s`).
 pub const SUBSTEP_SPEED_THRESHOLD: f32 = 12.0;
 /// Maximum distance per physics substep when substepping (`m`).
@@ -41,18 +76,18 @@ pub const GRAPPLE_MAX_RANGE: f32 = 48.0;
 /// Maximum grappling swing/reel velocity (`m/s`).
 const GRAPPLE_MAX_SPEED: f32 = 42.0;
 
-const WALK_SPEED: f32 = 6.5;
-const SPRINT_SPEED: f32 = 10.2;
-const CROUCH_SPEED: f32 = 3.2;
+const WALK_SPEED: f32 = 5.8;
+const SPRINT_SPEED: f32 = 9.4;
+const CROUCH_SPEED: f32 = 2.8;
 const SWIM_SPEED: f32 = 5.0;
 const SWIM_SPRINT_SPEED: f32 = 6.8;
 const FLY_SPEED: f32 = 24.0;
 const FLY_SPRINT_SPEED: f32 = 68.0;
 
-const GROUND_ACCEL: f32 = 58.0;
-const GROUND_FRICTION: f32 = 14.0;
-const AIR_ACCEL: f32 = 22.0;
-const AIR_DRAG: f32 = 0.35;
+const GROUND_ACCEL: f32 = 42.0;
+const GROUND_FRICTION: f32 = 11.5;
+const AIR_ACCEL: f32 = 18.0;
+const AIR_DRAG: f32 = 0.25;
 
 /// Skin/epsilon inset used during voxel overlap tests to avoid floating-point boundary snagging.
 const COLLISION_EPS: f32 = 1e-4;
@@ -100,6 +135,11 @@ const fn default_gravity_scale() -> f32 {
 #[inline]
 const fn default_min_safe_y() -> f32 {
     OVERWORLD_MIN_SAFE_Y
+}
+
+#[inline]
+const fn default_eye_height() -> f32 {
+    PLAYER_EYE_HEIGHT
 }
 
 /// Active locomotion mode of `PlayerController`.
@@ -228,6 +268,32 @@ pub struct PlayerController {
     /// Surface voxel directly supporting the player's feet (`VoxelId::WATER` when swimming, `VoxelId::AIR` airborne).
     #[serde(skip)]
     pub ground_voxel: VoxelId,
+    /// Vertical camera smoothing offset (`-1.6..=0.0` m) absorbing 1-block auto-steps and ledge mantles.
+    #[serde(skip)]
+    pub camera_step_offset_y: f32,
+    /// Smoothly interpolated eye height above feet (`CROUCH_EYE_HEIGHT..=PLAYER_EYE_HEIGHT`).
+    #[serde(default = "default_eye_height")]
+    pub current_eye_height: f32,
+    /// Set to `true` on the tick the player launches a jump (reset at start of `update`).
+    #[serde(skip)]
+    pub just_jumped: bool,
+    /// Set to `true` on the tick the player automatically mantles/vaults onto a ledge (reset at start of `update`).
+    #[serde(skip)]
+    pub just_mantled: bool,
+    /// Set to `true` on the tick the player enters water from dry air/ground (reset at start of `update`).
+    #[serde(skip)]
+    pub just_entered_water: bool,
+    /// Set to `true` on the tick the player leaves water into dry air/ground (reset at start of `update`).
+    #[serde(skip)]
+    pub just_exited_water: bool,
+    /// Impact speed (`m/s`) recorded on the tick the player splashes into water (`0.0` otherwise).
+    #[serde(skip)]
+    pub water_impact_speed: f32,
+    /// Signed lateral speed (`m/s`, dot product of horizontal velocity with `flat_right`) for camera strafe roll.
+    #[serde(skip)]
+    pub lateral_speed_signed: f32,
+    #[serde(skip)]
+    mantle_cooldown: f32,
     #[serde(skip)]
     lava_bounce_cooldown: f32,
     #[serde(skip)]
@@ -259,6 +325,15 @@ impl PlayerController {
             step_distance_accum: 0.0,
             footstep_triggered: false,
             ground_voxel: VoxelId::AIR,
+            camera_step_offset_y: 0.0,
+            current_eye_height: PLAYER_EYE_HEIGHT,
+            just_jumped: false,
+            just_mantled: false,
+            just_entered_water: false,
+            just_exited_water: false,
+            water_impact_speed: 0.0,
+            lateral_speed_signed: 0.0,
+            mantle_cooldown: 0.0,
             lava_bounce_cooldown: 0.0,
             prev_jump_held: false,
         };
@@ -330,10 +405,10 @@ impl PlayerController {
         self
     }
 
-    /// World-space eye/camera position (`feet + (0, 1.60, 0)`).
+    /// World-space eye/camera position (`feet + (0, current_eye_height + camera_step_offset_y, 0)`).
     #[inline]
     pub fn eye_position(&self) -> Vec3 {
-        self.position + Vec3::new(0.0, PLAYER_EYE_HEIGHT, 0.0)
+        self.position + Vec3::Y * (self.current_eye_height + self.camera_step_offset_y)
     }
 
     /// World-space hand position used as the 3D grappling rope attachment origin.
@@ -409,6 +484,7 @@ impl PlayerController {
             self.on_ground = false;
             self.coyote_timer = 0.0;
             self.jump_buffer_timer = 0.0;
+            self.mantle_cooldown = 0.0;
         }
     }
 
@@ -431,6 +507,15 @@ impl PlayerController {
         self.step_distance_accum = 0.0;
         self.footstep_triggered = false;
         self.ground_voxel = VoxelId::AIR;
+        self.camera_step_offset_y = 0.0;
+        self.current_eye_height = PLAYER_EYE_HEIGHT;
+        self.just_jumped = false;
+        self.just_mantled = false;
+        self.just_entered_water = false;
+        self.just_exited_water = false;
+        self.water_impact_speed = 0.0;
+        self.lateral_speed_signed = 0.0;
+        self.mantle_cooldown = 0.0;
         self.grapple.active = false;
         self.grapple.hand_pos = self.hand_position();
     }
@@ -530,9 +615,31 @@ impl PlayerController {
         self.footstep_triggered = false;
         self.void_rescue_triggered = false;
         self.just_touched_lava = false;
+        self.just_jumped = false;
+        self.just_mantled = false;
+        self.just_entered_water = false;
+        self.just_exited_water = false;
+        self.water_impact_speed = 0.0;
         self.set_gravity_scale(self.gravity_scale);
         if !self.min_safe_y.is_finite() {
             self.min_safe_y = OVERWORLD_MIN_SAFE_Y;
+        }
+        if !self.camera_step_offset_y.is_finite() {
+            self.camera_step_offset_y = 0.0;
+        } else {
+            self.camera_step_offset_y = self
+                .camera_step_offset_y
+                .clamp(CAMERA_STEP_MIN_OFFSET, 0.0);
+        }
+        if !self.current_eye_height.is_finite() || self.current_eye_height <= 0.0 {
+            self.current_eye_height = PLAYER_EYE_HEIGHT;
+        } else {
+            self.current_eye_height = self
+                .current_eye_height
+                .clamp(CROUCH_EYE_HEIGHT, PLAYER_EYE_HEIGHT);
+        }
+        if !self.mantle_cooldown.is_finite() {
+            self.mantle_cooldown = 0.0;
         }
 
         // Hard guard against NaN/Inf state so swept voxel loops can never hang or poison position.
@@ -547,6 +654,7 @@ impl PlayerController {
         if !self.velocity.is_finite() {
             self.velocity = Vec3::ZERO;
             self.speed_mps = 0.0;
+            self.lateral_speed_signed = 0.0;
         } else {
             self.velocity = self.velocity.clamp(
                 Vec3::splat(-MAX_SAFE_VELOCITY_COMPONENT),
@@ -561,6 +669,7 @@ impl PlayerController {
             );
             self.velocity = Vec3::ZERO;
             self.speed_mps = 0.0;
+            self.lateral_speed_signed = 0.0;
             self.grapple.active = false;
             return;
         }
@@ -571,12 +680,30 @@ impl PlayerController {
         let dt = dt.clamp(0.0001, 0.1);
 
         let jump_triggered = input.jump_pressed || (input.jump && !self.prev_jump_held);
+        let jump_released = self.prev_jump_held && !input.jump;
         self.prev_jump_held = input.jump;
 
         match self.mode {
             MovementMode::Fly => {
+                let was_in_water = self.in_water;
                 self.lava_bounce_cooldown = (self.lava_bounce_cooldown - dt).max(0.0);
+                self.mantle_cooldown = (self.mantle_cooldown - dt).max(0.0);
+                if self.camera_step_offset_y != 0.0 {
+                    self.camera_step_offset_y *= (-CAMERA_STEP_DECAY_RATE * dt).exp();
+                    if self.camera_step_offset_y.abs() < 1e-4 {
+                        self.camera_step_offset_y = 0.0;
+                    }
+                }
+                let eye_blend = (1.0 - (-CROUCH_EYE_INTERP_RATE * dt).exp()).clamp(0.0, 1.0);
+                self.current_eye_height +=
+                    (PLAYER_EYE_HEIGHT - self.current_eye_height) * eye_blend;
+                if (self.current_eye_height - PLAYER_EYE_HEIGHT).abs() < 1e-4 {
+                    self.current_eye_height = PLAYER_EYE_HEIGHT;
+                }
                 self.update_fly(input, dt, world);
+                if was_in_water {
+                    self.just_exited_water = true;
+                }
                 self.step_distance_accum = 0.0;
                 self.ground_voxel = VoxelId::AIR;
             }
@@ -590,13 +717,37 @@ impl PlayerController {
                         self.on_ground = false;
                         self.coyote_timer = 0.0;
                         self.jump_buffer_timer = 0.0;
+                        self.just_jumped = true;
                     } else {
                         self.jump_buffer_timer = JUMP_BUFFER_SECS;
                     }
                 }
+                // Variable jump height: releasing Space while still rising cuts upward speed cleanly.
+                if jump_released
+                    && !self.in_water
+                    && !self.grapple.active
+                    && self.velocity.y > VARIABLE_JUMP_CUT_SPEED
+                {
+                    self.velocity.y *= VARIABLE_JUMP_CUT_MULT;
+                }
+
                 self.update_walk_substepped(input, dt, world);
 
-                // Refresh exact eye underwater state after final position update.
+                // Smooth crouch/stand eye-height interpolation (checking overhead clearance before uncrouching).
+                let wants_crouch = input.crouch && !self.in_water;
+                let effective_crouch = wants_crouch || !has_standing_clearance(self.position, world);
+                let target_eye = if effective_crouch {
+                    CROUCH_EYE_HEIGHT
+                } else {
+                    PLAYER_EYE_HEIGHT
+                };
+                let eye_blend = (1.0 - (-CROUCH_EYE_INTERP_RATE * dt).exp()).clamp(0.0, 1.0);
+                self.current_eye_height += (target_eye - self.current_eye_height) * eye_blend;
+                if (self.current_eye_height - target_eye).abs() < 1e-4 {
+                    self.current_eye_height = target_eye;
+                }
+
+                // Refresh exact eye underwater state after final position & eye height update.
                 let (submerged, eye_voxel, water_depth) =
                     sample_eye_water_state(self.eye_position(), world);
                 self.head_submerged = submerged;
@@ -616,7 +767,7 @@ impl PlayerController {
                 if self.on_ground && !self.in_water && !self.grapple.active {
                     let horiz_dist =
                         (self.position.x - start_pos.x).hypot(self.position.z - start_pos.z);
-                    let stride = if input.crouch {
+                    let stride = if effective_crouch {
                         FOOTSTEP_STRIDE_METERS * 0.78
                     } else if input.sprint {
                         FOOTSTEP_STRIDE_METERS * 1.15
@@ -635,6 +786,8 @@ impl PlayerController {
         }
 
         self.speed_mps = self.velocity.length();
+        let flat_right = self.flat_right();
+        self.lateral_speed_signed = self.velocity.x * flat_right.x + self.velocity.z * flat_right.z;
         self.grapple.hand_pos = self.hand_position();
     }
 
@@ -687,8 +840,8 @@ impl PlayerController {
     }
 
     fn update_walk_substepped(&mut self, input: &PlayerInput, dt: f32, world: &impl VoxelQuery) {
-        // Estimate peak speed including gravity/grapple impulse to guarantee zero tunneling.
-        let effective_gravity = GRAVITY * self.gravity_scale;
+        // Estimate peak speed including asymmetric fall gravity/grapple impulse to guarantee zero tunneling.
+        let effective_gravity = GRAVITY * self.gravity_scale * FALL_GRAVITY_MULT;
         let estimated_speed = self
             .velocity
             .length()
@@ -713,10 +866,28 @@ impl PlayerController {
 
     fn step_walk(&mut self, input: &PlayerInput, dt: f32, world: &impl VoxelQuery) {
         self.lava_bounce_cooldown = (self.lava_bounce_cooldown - dt).max(0.0);
+        self.mantle_cooldown = (self.mantle_cooldown - dt).max(0.0);
 
-        // 1. Sample water submersion across player height.
+        // Smoothly decay previous camera step/mantle offset BEFORE resolving new steps so
+        // any step-up or mantle on this tick absorbs its full +dy without an instant eye snap.
+        if self.camera_step_offset_y != 0.0 {
+            self.camera_step_offset_y *= (-CAMERA_STEP_DECAY_RATE * dt).exp();
+            if self.camera_step_offset_y.abs() < 1e-4 {
+                self.camera_step_offset_y = 0.0;
+            }
+        }
+
+        // 1. Sample water submersion across player height and emit enter/exit splash transitions.
+        let prev_in_water = self.in_water;
+        let pre_water_speed = self.velocity.length();
         let submersion = sample_water_submersion(self.position, world);
         self.in_water = submersion > 0.0;
+        if !prev_in_water && self.in_water {
+            self.just_entered_water = true;
+            self.water_impact_speed = self.water_impact_speed.max(pre_water_speed);
+        } else if prev_in_water && !self.in_water {
+            self.just_exited_water = true;
+        }
         let (submerged, eye_voxel, water_depth) = sample_eye_water_state(self.eye_position(), world);
         self.head_submerged = submerged;
         self.head_submerged_voxel = eye_voxel;
@@ -752,18 +923,25 @@ impl PlayerController {
         }
 
         // 4. Horizontal & vertical acceleration depending on water / ground / air.
+        let forced_crouch = self.current_eye_height < PLAYER_EYE_HEIGHT - 0.05
+            && !has_standing_clearance(self.position, world);
         if self.in_water {
             self.apply_water_forces(input, wish_dir, has_wish, submersion, dt);
         } else {
-            self.apply_ground_air_forces(input, wish_dir, has_wish, dt);
+            self.apply_ground_air_forces(input, forced_crouch, wish_dir, has_wish, dt);
         }
 
-        // 5. Execute buffered jump if within coyote window.
+        // 5. Execute buffered jump if within coyote window (with sprint-jump forward momentum boost).
         if self.jump_buffer_timer > 0.0 && self.coyote_timer > 0.0 && !self.in_water {
             self.velocity.y = JUMP_VELOCITY;
+            if input.sprint && !input.crouch && !forced_crouch && has_wish {
+                self.velocity.x += wish_dir.x * SPRINT_JUMP_BOOST;
+                self.velocity.z += wish_dir.z * SPRINT_JUMP_BOOST;
+            }
             self.on_ground = false;
             self.coyote_timer = 0.0;
             self.jump_buffer_timer = 0.0;
+            self.just_jumped = true;
         }
         self.jump_buffer_timer = (self.jump_buffer_timer - dt).max(0.0);
 
@@ -772,17 +950,34 @@ impl PlayerController {
             self.apply_grapple_forces(input, dt, world);
         }
 
-        // 7. Swept AABB axis-by-axis collision resolution with automatic 1-block step-up.
+        // 7. Swept AABB axis-by-axis collision resolution with crouch ledge-guard,
+        // automatic 1-block step-up, 2-block airborne ledge mantle, and shoreline exit hop.
         let was_on_ground = self.on_ground;
-        let dx = self.velocity.x * dt;
-        let dz = self.velocity.z * dt;
-        let dy = self.velocity.y * dt;
+        let mut dx = self.velocity.x * dt;
+        let mut dz = self.velocity.z * dt;
+        let mut dy = self.velocity.y * dt;
 
-        // Resolve horizontal movement, attempting 1-block auto-step if obstructed while grounded.
         let start_pos = self.position;
+
+        // Crouch ledge-guard: when grounded & holding crouch, test X and Z independently so
+        // the player slides smoothly along cliff edges without stepping over a drop > 1.2m.
+        if was_on_ground && input.crouch && !self.in_water && !self.grapple.active {
+            let (guarded_dx, guarded_dz, blocked_x, blocked_z) =
+                apply_crouch_ledge_guard(start_pos, dx, dz, CROUCH_LEDGE_MAX_DROP, world);
+            dx = guarded_dx;
+            dz = guarded_dz;
+            if blocked_x {
+                self.velocity.x = 0.0;
+            }
+            if blocked_z {
+                self.velocity.z = 0.0;
+            }
+        }
+
         let (normal_pos, hit_x, hit_z) = resolve_horizontal(start_pos, dx, dz, world);
 
         let mut stepped_up = false;
+        let mut mantled = false;
         let horiz_blocked = (hit_x && dx.abs() > 1e-6) || (hit_z && dz.abs() > 1e-6);
         if horiz_blocked
             && (was_on_ground || self.in_water)
@@ -790,6 +985,11 @@ impl PlayerController {
             && let Some(step_pos) =
                 try_step_up(start_pos, normal_pos, dx, dz, MAX_STEP_HEIGHT, world)
         {
+            let step_dy = (step_pos.y - start_pos.y).max(0.0);
+            if step_dy > 0.0 {
+                self.camera_step_offset_y =
+                    (self.camera_step_offset_y - step_dy).clamp(CAMERA_STEP_MIN_OFFSET, 0.0);
+            }
             self.position = step_pos;
             self.on_ground = true;
             if self.velocity.y < 0.0 {
@@ -798,7 +998,39 @@ impl PlayerController {
             stepped_up = true;
         }
 
-        if !stepped_up {
+        // Automatic 2-block ledge mantle / vault when airborne & pressing into a climbable wall.
+        if !stepped_up
+            && horiz_blocked
+            && !was_on_ground
+            && !self.in_water
+            && !self.grapple.active
+            && has_wish
+            && self.mantle_cooldown <= 0.0
+            && self.velocity.y > -12.0
+            && let Some(mantle_pos) = try_ledge_mantle(start_pos, wish_dir, world)
+        {
+            let mantle_dy = (mantle_pos.y - start_pos.y).max(0.0);
+            if mantle_dy > 0.0 {
+                self.camera_step_offset_y =
+                    (self.camera_step_offset_y - mantle_dy).clamp(CAMERA_STEP_MIN_OFFSET, 0.0);
+            }
+            self.position = mantle_pos;
+            self.velocity.y = MANTLE_EXIT_VELOCITY_Y;
+            let fwd_proj = self.velocity.x * wish_dir.x + self.velocity.z * wish_dir.z;
+            let min_fwd = 2.6;
+            if fwd_proj < min_fwd {
+                self.velocity.x += wish_dir.x * (min_fwd - fwd_proj);
+                self.velocity.z += wish_dir.z * (min_fwd - fwd_proj);
+            }
+            self.on_ground = false;
+            self.coyote_timer = 0.0;
+            self.jump_buffer_timer = 0.0;
+            self.just_mantled = true;
+            self.mantle_cooldown = MANTLE_COOLDOWN_SECS;
+            mantled = true;
+        }
+
+        if !stepped_up && !mantled {
             self.position = normal_pos;
             if hit_x {
                 self.velocity.x = 0.0;
@@ -806,10 +1038,25 @@ impl PlayerController {
             if hit_z {
                 self.velocity.z = 0.0;
             }
+
+            // Water-exit shoreline hop: crisp upward boost when pressing jump against a dry shore block.
+            if horiz_blocked && self.in_water && input.jump && !self.grapple.active {
+                let probe_dir = if has_wish {
+                    wish_dir
+                } else {
+                    Vec3::new(dx, 0.0, dz).normalize_or_zero()
+                };
+                if has_shoreline_exit_clearance(start_pos, probe_dir, world)
+                    && self.velocity.y < WATER_EXIT_HOP_VELOCITY
+                {
+                    self.velocity.y = WATER_EXIT_HOP_VELOCITY;
+                    dy = self.velocity.y * dt;
+                }
+            }
         }
 
-        // Resolve vertical movement (skip redundant downward settle on the substep we stepped up).
-        if !stepped_up || dy > 0.0 {
+        // Resolve vertical movement (skip redundant downward settle on step-up or mantle hoist).
+        if !mantled && (!stepped_up || dy > 0.0) {
             let pre_impact_vy = self.velocity.y;
             let (new_y, hit_y) = resolve_y(self.position, dy, world);
             self.position.y = new_y;
@@ -825,7 +1072,7 @@ impl PlayerController {
             } else if dy > 0.0 {
                 self.on_ground = false;
             } else {
-                self.on_ground = has_ground_support(self.position, world);
+                self.on_ground = was_on_ground && has_ground_support(self.position, world);
             }
         }
 
@@ -872,11 +1119,12 @@ impl PlayerController {
     fn apply_ground_air_forces(
         &mut self,
         input: &PlayerInput,
+        forced_crouch: bool,
         wish_dir: Vec3,
         has_wish: bool,
         dt: f32,
     ) {
-        let max_speed = if input.crouch {
+        let max_speed = if input.crouch || forced_crouch {
             CROUCH_SPEED
         } else if input.sprint {
             SPRINT_SPEED
@@ -903,7 +1151,7 @@ impl PlayerController {
                 }
             }
         } else {
-            // Quake/Source-style momentum-preserving air control so grapple swings stay fast.
+            // Quake/Source-style momentum-preserving air control so sprint-jumps & grapple swings stay fluid.
             if has_wish {
                 let current_proj = horiz.dot(wish_dir);
                 let add_speed = (max_speed - current_proj).max(0.0);
@@ -916,7 +1164,22 @@ impl PlayerController {
 
         self.velocity.x = horiz.x;
         self.velocity.z = horiz.z;
-        let scaled_gravity = GRAVITY * self.gravity_scale;
+
+        // True asymmetric athletic gravity: crisp ascent, gentle apex hang while holding jump,
+        // and heavier 1.38× descent eliminating floaty balloon physics.
+        let base_gravity = GRAVITY * self.gravity_scale;
+        let gravity_mult = if !self.on_ground
+            && !self.grapple.active
+            && self.velocity.y.abs() < APEX_HANG_SPEED_THRESHOLD
+            && input.jump
+        {
+            APEX_HANG_GRAVITY_MULT
+        } else if self.velocity.y < 0.0 {
+            FALL_GRAVITY_MULT
+        } else {
+            1.0
+        };
+        let scaled_gravity = base_gravity * gravity_mult;
         let max_fall = MAX_FALL_SPEED * self.gravity_scale.sqrt().clamp(0.70, 1.35);
         self.velocity.y = (self.velocity.y + scaled_gravity * dt).max(max_fall);
     }
@@ -946,9 +1209,9 @@ impl PlayerController {
         self.velocity.x = horiz.x;
         self.velocity.z = horiz.z;
 
-        // Buoyancy balances reduced gravity around waist/chest submersion (~0.40)
+        // Buoyancy balances reduced gravity around waist/chest submersion (~0.44)
         // and briskly floats a submerged player back to the surface with eyes clear of water.
-        let water_gravity = GRAVITY * self.gravity_scale * 0.24; // -6.24 m/s² at 1.0× gravity
+        let water_gravity = GRAVITY * self.gravity_scale * 0.24; // -6.96 m/s² at 1.0× gravity
         let buoyancy = submersion * 15.8; // up to +15.8 m/s² when fully submerged
         let swim_vert = if input.jump {
             16.0
@@ -960,7 +1223,7 @@ impl PlayerController {
 
         self.velocity.y += (water_gravity + buoyancy + swim_vert) * dt;
         self.velocity.y *= (-3.4 * dt).exp();
-        self.velocity.y = self.velocity.y.clamp(-8.5, 7.5);
+        self.velocity.y = self.velocity.y.clamp(-8.5, 7.8);
     }
 
     fn apply_grapple_forces(&mut self, input: &PlayerInput, dt: f32, world: &impl VoxelQuery) {
@@ -1343,4 +1606,187 @@ fn try_step_up(
     }
 
     Some(settled_pos)
+}
+
+/// Returns `true` if there is unobstructed overhead headroom to stand upright at `feet_pos`.
+fn has_standing_clearance(feet_pos: Vec3, world: &impl VoxelQuery) -> bool {
+    let head_box = Aabb::new(
+        Vec3::new(
+            feet_pos.x - PLAYER_HALF_WIDTH,
+            feet_pos.y + CROUCH_EYE_HEIGHT,
+            feet_pos.z - PLAYER_HALF_WIDTH,
+        ),
+        Vec3::new(
+            feet_pos.x + PLAYER_HALF_WIDTH,
+            feet_pos.y + PLAYER_HEIGHT,
+            feet_pos.z + PLAYER_HALF_WIDTH,
+        ),
+    );
+    !aabb_overlaps_solid(&head_box, world)
+}
+
+/// Returns `true` if `feet_pos` has solid ground within `max_drop` meters below it.
+fn has_safe_ledge_floor(feet_pos: Vec3, max_drop: f32, world: &impl VoxelQuery) -> bool {
+    let (_, landed) = resolve_y(feet_pos, -max_drop, world);
+    landed
+}
+
+/// Independently tests X and Z horizontal displacements while crouched on ground so the player
+/// never walks off a drop deeper than `max_drop` (`1.2m`), while sliding smoothly along cliff edges.
+fn apply_crouch_ledge_guard(
+    start_pos: Vec3,
+    dx: f32,
+    dz: f32,
+    max_drop: f32,
+    world: &impl VoxelQuery,
+) -> (f32, f32, bool, bool) {
+    if !has_safe_ledge_floor(start_pos, max_drop, world) {
+        return (dx, dz, false, false);
+    }
+
+    let mut out_dx = dx;
+    let mut blocked_x = false;
+    if dx.abs() > 1e-6 {
+        let (cand_x, _) = resolve_x(start_pos, dx, world);
+        if !has_safe_ledge_floor(Vec3::new(cand_x, start_pos.y, start_pos.z), max_drop, world) {
+            let mut safe = start_pos.x;
+            let mut unsafe_x = cand_x;
+            for _ in 0..5 {
+                let mid = 0.5 * (safe + unsafe_x);
+                if has_safe_ledge_floor(Vec3::new(mid, start_pos.y, start_pos.z), max_drop, world) {
+                    safe = mid;
+                } else {
+                    unsafe_x = mid;
+                }
+            }
+            out_dx = safe - start_pos.x;
+            blocked_x = true;
+        }
+    }
+
+    let pos_after_x = Vec3::new(start_pos.x + out_dx, start_pos.y, start_pos.z);
+    let mut out_dz = dz;
+    let mut blocked_z = false;
+    if dz.abs() > 1e-6 {
+        let (cand_z, _) = resolve_z(pos_after_x, dz, world);
+        if !has_safe_ledge_floor(Vec3::new(pos_after_x.x, start_pos.y, cand_z), max_drop, world) {
+            let mut safe = pos_after_x.z;
+            let mut unsafe_z = cand_z;
+            for _ in 0..5 {
+                let mid = 0.5 * (safe + unsafe_z);
+                if has_safe_ledge_floor(Vec3::new(pos_after_x.x, start_pos.y, mid), max_drop, world)
+                {
+                    safe = mid;
+                } else {
+                    unsafe_z = mid;
+                }
+            }
+            out_dz = safe - pos_after_x.z;
+            blocked_z = true;
+        }
+    }
+
+    (out_dx, out_dz, blocked_x, blocked_z)
+}
+
+/// Attempts an automatic airborne 2-block ledge mantle/vault when moving into a solid wall
+/// whose top lies `MANTLE_MIN_HEIGHT..=MANTLE_MAX_HEIGHT` (`1.1..=2.45m`) above current feet
+/// with at least 2 full empty voxel blocks of headroom above the ledge.
+fn try_ledge_mantle(start_pos: Vec3, wish_dir: Vec3, world: &impl VoxelQuery) -> Option<Vec3> {
+    if wish_dir.length_squared() < 1e-6 {
+        return None;
+    }
+
+    let min_vy = (start_pos.y + MANTLE_MIN_HEIGHT - 1.0 - 1e-4).ceil() as i64;
+    let max_vy = (start_pos.y + MANTLE_MAX_HEIGHT - 1.0 + 1e-4).floor() as i64;
+    const LEDGE_NUDGE: f32 = 0.46;
+
+    for vy in min_vy..=max_vy {
+        let ledge_top = (vy + 1) as f32;
+        let rise = ledge_top - start_pos.y;
+        if !(MANTLE_MIN_HEIGHT..=MANTLE_MAX_HEIGHT).contains(&rise) {
+            continue;
+        }
+
+        // Verify clear vertical headroom above current position up to the ledge height.
+        let (lifted_y, _) = resolve_y(start_pos, rise, world);
+        if lifted_y < ledge_top - 0.05 {
+            continue;
+        }
+
+        // Attempt gentle forward nudge onto the ledge at `ledge_top`.
+        let lifted_pos = Vec3::new(start_pos.x, ledge_top, start_pos.z);
+        let (candidate, _, _) = resolve_horizontal(
+            lifted_pos,
+            wish_dir.x * LEDGE_NUDGE,
+            wish_dir.z * LEDGE_NUDGE,
+            world,
+        );
+
+        let progress = (candidate.x - start_pos.x) * wish_dir.x
+            + (candidate.z - start_pos.z) * wish_dir.z;
+        if progress <= 0.08 {
+            continue;
+        }
+
+        let cand_aabb = player_aabb(candidate);
+        if aabb_overlaps_solid(&cand_aabb, world) {
+            continue;
+        }
+
+        // Confirm standable solid ledge voxel(s) at `vy` with 2 full empty blocks above (`vy+1`, `vy+2`).
+        let min_x = (cand_aabb.min.x + COLLISION_EPS).floor() as i64;
+        let max_x = (cand_aabb.max.x - COLLISION_EPS).floor() as i64;
+        let min_z = (cand_aabb.min.z + COLLISION_EPS).floor() as i64;
+        let max_z = (cand_aabb.max.z - COLLISION_EPS).floor() as i64;
+        let mut found_ledge = false;
+        let mut headroom_clear = true;
+        for vz in min_z..=max_z {
+            for vx in min_x..=max_x {
+                if world.is_solid(vx, vy, vz) {
+                    found_ledge = true;
+                    if world.is_solid(vx, vy + 1, vz) || world.is_solid(vx, vy + 2, vz) {
+                        headroom_clear = false;
+                        break;
+                    }
+                }
+            }
+            if !headroom_clear {
+                break;
+            }
+        }
+        if found_ledge && headroom_clear {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+/// Returns `true` if a solid shoreline block immediately ahead along `probe_dir` has open dry air
+/// above it, enabling an effortless water-exit hop onto creeks and lake banks.
+fn has_shoreline_exit_clearance(
+    start_pos: Vec3,
+    probe_dir: Vec3,
+    world: &impl VoxelQuery,
+) -> bool {
+    if probe_dir.length_squared() < 1e-6 {
+        return false;
+    }
+    let probe_dist = PLAYER_HALF_WIDTH + 0.25;
+    let px = (start_pos.x + probe_dir.x * probe_dist).floor() as i64;
+    let pz = (start_pos.z + probe_dir.z * probe_dist).floor() as i64;
+
+    let min_vy = start_pos.y.floor() as i64;
+    let max_vy = (start_pos.y + 2.1).floor() as i64;
+    for vy in min_vy..=max_vy {
+        if world.is_solid(px, vy, pz)
+            && !world.is_solid(px, vy + 1, pz)
+            && !world.is_water(px, vy + 1, pz)
+            && !world.is_solid(px, vy + 2, pz)
+        {
+            return true;
+        }
+    }
+    false
 }

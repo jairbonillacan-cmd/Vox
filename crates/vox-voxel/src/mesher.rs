@@ -31,6 +31,10 @@ pub mod vertex_flags {
     pub const ALPHA_CUTOUT: u32 = 1 << 3;
     /// Bloques translúcidos con alpha-blending (vidrios, vitrales y núcleos de portal).
     pub const TRANSLUCENT: u32 = 1 << 4;
+    /// Flora volumétrica estrellada de 3 planos (`0°`, `60°`, `120°`) para `FERN`, `TALL_GRASS` y
+    /// `WILDFLOWER_BLUE`: `face_dir ∈ {2, 6, 7}` selecciona el plano y `voxel.wgsl::vs_main` aplica
+    /// altura determinista (`0.72m..1.25m`), inclinación suave y apertura exterior de frondas en helechos.
+    pub const FLORA_STAR: u32 = 1 << 5;
 }
 
 /// Vértice ultracompacto de 8 bytes por vértice (32 bytes por quad).
@@ -934,7 +938,58 @@ impl MesherScratch {
                 continue;
             }
 
-            // Plantas terrestres y corales: 2 quads diagonales verticales formando una X 3D nítida.
+            // Sotobosque volumétrico estrellado de 3 planos (`0°`, `60°`, `120°`) para helechos, pasto alto
+            // y campanillas azules (`FERN`, `TALL_GRASS`, `WILDFLOWER_BLUE`):
+            // - Bit `FLORA_STAR` (1<<5) habilita expansión sub-voxel determinista en `voxel.wgsl::vs_main`
+            //   (altura `0.72m..1.25m`, jitter `±0.14m`, inclinación natural y apertura de frondas en `FERN`).
+            // - `face_dir` codifica el plano (`2` = 0°, `6` = 60°, `7` = 120°; todos decodifican normal `+Y`).
+            // - Las coordenadas enteras `0..=64` siguen formando 3 planos válidos no degenerados dentro de la celda
+            //   y permiten reconstruir la celda exacta `(x0, y0, z0)` por vértice sin alterar los 8 B de `PackedVoxelVertex`.
+            if matches!(
+                id,
+                VoxelId::FERN | VoxelId::TALL_GRASS | VoxelId::WILDFLOWER_BLUE
+            ) {
+                let bot_flag = vertex_flags::ALPHA_CUTOUT | vertex_flags::FLORA_STAR;
+                let top_flag =
+                    vertex_flags::ALPHA_CUTOUT | vertex_flags::WIND_SWAY | vertex_flags::FLORA_STAR;
+                let uvs = [(0, 1), (1, 1), (1, 0), (0, 0)];
+
+                // Plano 0 (0°, face_dir = 2): cx = lx - u, cz = lz - u
+                emit_flora_quad(
+                    flora,
+                    [(x0, y0, z0), (x1, y0, z1), (x1, y1, z1), (x0, y1, z0)],
+                    uvs,
+                    2,
+                    [2, 2, 3, 3],
+                    [bot_flag, bot_flag, top_flag, top_flag],
+                    tile,
+                );
+
+                // Plano 1 (60°, face_dir = 6): cx = lx - (1 - u), cz = lz - u
+                emit_flora_quad(
+                    flora,
+                    [(x1, y0, z0), (x0, y0, z1), (x0, y1, z1), (x1, y1, z0)],
+                    uvs,
+                    6,
+                    [2, 2, 3, 3],
+                    [bot_flag, bot_flag, top_flag, top_flag],
+                    tile,
+                );
+
+                // Plano 2 (120°, face_dir = 7): cx = lx - u, cz = lz - is_top
+                emit_flora_quad(
+                    flora,
+                    [(x0, y0, z0), (x1, y0, z0), (x1, y1, z1), (x0, y1, z1)],
+                    uvs,
+                    7,
+                    [2, 2, 3, 3],
+                    [bot_flag, bot_flag, top_flag, top_flag],
+                    tile,
+                );
+                continue;
+            }
+
+            // Otras plantas terrestres y corales: 2 quads diagonales verticales formando una X 3D nítida.
             // Normal `+Y` (face_dir = 2) para iluminación solar/SSS uniforme sin costura oscura en cruz.
             // Base (y0) anclada al suelo (`ao = 2`, sin WIND_SWAY), puntas (y1) libres (`ao = 3`, WIND_SWAY).
             let bot_flag = vertex_flags::ALPHA_CUTOUT;
@@ -3019,20 +3074,41 @@ mod tests {
         });
         assert!(has_top_grass, "terrain beneath cross-flora must remain unoccluded");
 
-        // 5 plantas × 2 quads cruzados = 10 quads en `mesh.flora`
-        assert_eq!(mesh.flora.quad_count(), plants.len() * 2);
-        assert_eq!(mesh.flora.vertices.len(), plants.len() * 8);
+        // 3 plantas estrelladas de 3 planos (`TALL_GRASS`, `WILDFLOWER_BLUE`, `FERN`) × 3 = 9 quads
+        // + 2 plantas en cruz (`WILDFLOWER_GOLD`, `LAVENDER_TUFT`) × 2 = 4 quads => 13 quads totales!
+        let expected_quad_tiles: Vec<(u16, bool)> = plants
+            .iter()
+            .flat_map(|&(plant, tile)| {
+                let is_star = matches!(
+                    plant,
+                    VoxelId::FERN | VoxelId::TALL_GRASS | VoxelId::WILDFLOWER_BLUE
+                );
+                let count = if is_star { 3 } else { 2 };
+                std::iter::repeat_n((tile, is_star), count)
+            })
+            .collect();
+        assert_eq!(mesh.flora.quad_count(), expected_quad_tiles.len());
+        assert_eq!(mesh.flora.vertices.len(), expected_quad_tiles.len() * 4);
 
-        for q in 0..mesh.flora.quad_count() {
+        for (q, &(expected_tile, is_star)) in expected_quad_tiles.iter().enumerate() {
             let verts = &mesh.flora.vertices[q * 4..q * 4 + 4];
-            let expected_tile = plants[q / 2].1;
             for v in verts {
                 let p = v.decode_pos();
                 let flags = v.decode_flags();
                 let uv = v.decode_uv();
+                let dir = v.decode_face_dir();
                 assert!(p[0] <= 64 && p[1] <= 64 && p[2] <= 64);
                 assert_eq!(v.decode_tex_layer(), expected_tile);
-                assert_eq!(v.decode_face_dir(), 2);
+                if is_star {
+                    assert!(
+                        matches!(dir, 2 | 6 | 7),
+                        "3-plane star flora face_dir must be 2/6/7 (got {dir})"
+                    );
+                    assert_ne!(flags & vertex_flags::FLORA_STAR, 0);
+                } else {
+                    assert_eq!(dir, 2);
+                    assert_eq!(flags & vertex_flags::FLORA_STAR, 0);
+                }
                 assert_ne!(flags & vertex_flags::ALPHA_CUTOUT, 0);
                 if p[1] == 11 {
                     assert_eq!(flags & vertex_flags::WIND_SWAY, 0, "plant roots must stay anchored");
@@ -3050,6 +3126,72 @@ mod tests {
                 assert_ne!(p_flags & vertex_flags::ALPHA_CUTOUT, 0);
                 assert_ne!(p_flags & vertex_flags::WIND_SWAY, 0);
             }
+        }
+    }
+
+    #[test]
+    fn star_fan_undergrowth_emits_three_planes_with_exact_cell_reconstruction() {
+        let mut scratch = MesherScratch::new();
+        for (plant, expected_tile) in [
+            (VoxelId::FERN, crate::tile::FERN),
+            (VoxelId::TALL_GRASS, crate::tile::TALL_GRASS),
+            (VoxelId::WILDFLOWER_BLUE, crate::tile::WILDFLOWER_BLUE),
+        ] {
+            let mut chunk = Chunk64::new_empty(ChunkPos::ZERO);
+            let (tx, ty, tz) = (17usize, 23usize, 31usize);
+            chunk.set(tx, ty - 1, tz, VoxelId::GRASS_AUTUMN);
+            chunk.set(tx, ty, tz, plant);
+
+            let mesh = scratch.mesh_chunk(&chunk, &ChunkNeighbors::default());
+            assert_eq!(
+                mesh.flora.quad_count(),
+                3,
+                "{plant:?} must emit exactly 3 star/fan planes"
+            );
+            assert_eq!(mesh.flora.vertices.len(), 12);
+            assert_eq!(mesh.flora.indices.len(), 18);
+
+            let mut seen_dirs = [false; 3];
+            for q in 0..3 {
+                let verts = &mesh.flora.vertices[q * 4..q * 4 + 4];
+                let dir = verts[0].decode_face_dir();
+                match dir {
+                    2 => seen_dirs[0] = true,
+                    6 => seen_dirs[1] = true,
+                    7 => seen_dirs[2] = true,
+                    other => panic!("unexpected star-flora plane face_dir={other}"),
+                }
+
+                for v in verts {
+                    let p = v.decode_pos();
+                    let uv = v.decode_uv();
+                    let flags = v.decode_flags();
+                    assert_eq!(v.decode_face_dir(), dir);
+                    assert_eq!(v.decode_tex_layer(), expected_tile);
+                    assert_ne!(flags & vertex_flags::ALPHA_CUTOUT, 0);
+                    assert_ne!(flags & vertex_flags::FLORA_STAR, 0);
+
+                    // Exact voxel.wgsl::vs_main cell reconstruction parity!
+                    let u = uv[0] as i32;
+                    let is_top = if (flags & vertex_flags::WIND_SWAY) != 0 { 1i32 } else { 0 };
+                    let (cx, cz) = match dir {
+                        6 => (p[0] as i32 - (1 - u), p[2] as i32 - u),
+                        7 => (p[0] as i32 - u, p[2] as i32 - is_top),
+                        _ => (p[0] as i32 - u, p[2] as i32 - u),
+                    };
+                    let cy = p[1] as i32 - is_top;
+                    assert_eq!(
+                        (cx, cy, cz),
+                        (tx as i32, ty as i32, tz as i32),
+                        "{plant:?} plane face_dir={dir} vertex {p:?} uv={uv:?} failed exact cell reconstruction"
+                    );
+                }
+            }
+            assert_eq!(
+                seen_dirs,
+                [true, true, true],
+                "{plant:?} must emit all 3 star planes (0°=dir2, 60°=dir6, 120°=dir7)"
+            );
         }
     }
 

@@ -1,11 +1,12 @@
-//! Modos automatizados de verificación en GPU real (Vulkan) para **Vox Engine v4.1**:
-//! - `--capture-shots <dir>`: genera las **18 capturas PNG `1280×720`** de QA visual v4.1 cubriendo
+//! Modos automatizados de verificación en GPU real (Vulkan) para **Vox Engine v5**:
+//! - `--capture-shots <dir>`: genera las **21 capturas PNG `1280×720`** de QA visual v5 cubriendo
 //!   Overworld (Ciudadela, Outpost+Mobs, Portales, Lluvia, Tormenta, Nieve Alpina, Tormenta de Arena,
 //!   Cáusticas de Agua + Peces), **Aetherium** (Islas Flotantes + Templo del Sol + Gólem),
 //!   **Umbra** (Catedral Volcánica + AbyssDrifters), HUD con Viewmodel 3D + Grietas de minado + Debris,
 //!   ESC Dimensiones+Biomas, ESC Ajustes v4 sin scroll, F3 Profiler CPU/GPU + Toast F5,
-//!   **Noche con Luz Lunar + Emisivos RTGI (16)**, **Cámara Submarina + Ventana de Snell (17)** y
-//!   **Cofre Creativo de 105 Bloques (18)**.
+//!   **Noche con Luz Lunar + Emisivos RTGI (16)**, **Cámara Submarina + Ventana de Snell (17)**,
+//!   **Cofre Creativo de 105 Bloques (18)**, **Catedral de Abedules + Cielo Cobalto (19)**,
+//!   **Pradera de Roble y Abedul Ancestrales (20)** y **Lago de Cráter + Gran Abadía (21)**.
 //! - `--benchmark <frames>`: vuela suavemente en streaming infinito 3D y reporta boot ms, FPS, p50/p95/p99.
 
 use std::path::Path;
@@ -27,7 +28,8 @@ use vox_render::{
 use vox_ui::{HudState, InventorySort, PauseView, UiTelemetry, apply_vox_theme, draw_game_ui};
 use vox_voxel::VoxelId;
 use vox_worldgen::{
-    SEA_LEVEL, WORLD_MAX_Y,
+    SEA_LEVEL, SPAWN_ABBEY_POS, SPAWN_CRATER_LAKE_ISLETS, SPAWN_CRATER_LAKE_POS,
+    SPAWN_ELDER_BIRCH_POS, SPAWN_ELDER_GROVE_POS, SPAWN_MOSSY_ARCH_POS, WORLD_MAX_Y,
     aetherium::{AETHERIUM_MAX_Y, AETHERIUM_SUN_TEMPLE_POS, central_island_surface_y},
     locate_biome,
     structures::{SPAWN_AETHER_PORTAL_POS, SPAWN_CITADEL_POS, SPAWN_OUTPOST_POS},
@@ -63,6 +65,7 @@ enum ShotOverlay {
 enum LoadedScene {
     None,
     OverworldSpawn,
+    OverworldCraterLake,
     Biome(BiomeId),
     Aetherium,
     Umbra,
@@ -84,6 +87,9 @@ enum ShotTarget {
     HudViewmodelGameplay,
     NightMoonlightEmissives,
     UnderwaterReefSnell,
+    BirchCathedralSky,
+    GnarledOakMeadow,
+    CraterLakeAbbey,
 }
 
 struct ShotSpec {
@@ -313,9 +319,36 @@ const QA_SHOTS: &[ShotSpec] = &[
         overlay: ShotOverlay::CreativeInventory105,
         target: ShotTarget::OverworldCitadelClear,
     },
+    ShotSpec {
+        filename: "19_birch_cathedral_sky.png",
+        label: "Cathedral Birch Grove: 25-38m White Birch Colonnades, Golden-Olive Crowns, 3-Plane Ferns & Bluebells Against Cobalt Mackerel Sky",
+        dimension: DimensionId::Overworld,
+        weather: WEATHER_CLEAR,
+        time_of_day: 9.5,
+        overlay: ShotOverlay::None,
+        target: ShotTarget::BirchCathedralSky,
+    },
+    ShotSpec {
+        filename: "20_gnarled_oak_meadow.png",
+        label: "Gnarled Ancient Oak & Pale Elder Birch Meadow: Sweeping Bare Boughs, Backlit Chartreuse Canopies, Ferns & Bluebells",
+        dimension: DimensionId::Overworld,
+        weather: WEATHER_CLEAR,
+        time_of_day: 10.2,
+        overlay: ShotOverlay::None,
+        target: ShotTarget::GnarledOakMeadow,
+    },
+    ShotSpec {
+        filename: "21_crater_lake_abbey.png",
+        label: "Amphitheater Crater Lake & Grand Lakeside Stone Abbey: Turquoise Crescent Bay, 2 Wooded Islets, White-Sand Beaches, Bell Tower, Pier & Golden Horizon Cumulus",
+        dimension: DimensionId::Overworld,
+        weather: WEATHER_CLEAR,
+        time_of_day: 8.4,
+        overlay: ShotOverlay::None,
+        target: ShotTarget::CraterLakeAbbey,
+    },
 ];
 
-/// Ejecuta la suite completa v4.1 de 18 capturas PNG `1280×720` en GPU Vulkan real.
+/// Ejecuta la suite completa v5 de 21 capturas PNG `1280×720` en GPU Vulkan real.
 pub fn run_capture_shots_suite(
     out_dir: &Path,
     world: &mut WorldSession,
@@ -340,7 +373,7 @@ pub fn run_capture_shots_suite(
     };
 
     tracing::info!(
-        "[CAPTURE SHOTS] Iniciando suite v4 de {} capturas ({}×{}) en {} ({}) | modo={} | LOD={}/{}/{} -> {}",
+        "[CAPTURE SHOTS] Iniciando suite v5 de {} capturas ({}×{}) en {} ({}) | modo={} | LOD={}/{}/{} -> {}",
         QA_SHOTS.len(),
         w,
         h,
@@ -400,6 +433,7 @@ pub fn run_capture_shots_suite(
         72.0,
         SPAWN_CITADEL_POS[1] as f32 + 44.0,
     );
+    let crater_lake_anchor = Vec3::new(-80.0, 68.0, 64.0);
 
     for (idx, shot) in QA_SHOTS.iter().enumerate() {
         let shot_start = Instant::now();
@@ -686,6 +720,72 @@ pub fn run_capture_shots_suite(
                 underwater_state = (1, eye_depth);
                 spawn_underwater_snell_fish(&mut mobs, world, pos, y);
                 (pos, y, p, BiomeId::TurquoiseCoralAtoll, Some(reef_anchor))
+            }
+            ShotTarget::BirchCathedralSky => {
+                if loaded_scene != LoadedScene::OverworldCraterLake {
+                    world.switch_dimension_for_qa(
+                        DimensionId::Overworld,
+                        crater_lake_anchor,
+                        full_r,
+                        lod2_r,
+                        lod4_r,
+                        renderer,
+                    );
+                    loaded_scene = LoadedScene::OverworldCraterLake;
+                    reloaded_world = true;
+                }
+                let (pos, y, p, focus) = frame_birch_cathedral_sky(world, sun_dir);
+                (pos, y, p, BiomeId::BirchWhisperForest, Some(focus))
+            }
+            ShotTarget::GnarledOakMeadow => {
+                if loaded_scene != LoadedScene::OverworldCraterLake {
+                    world.switch_dimension_for_qa(
+                        DimensionId::Overworld,
+                        crater_lake_anchor,
+                        full_r,
+                        lod2_r,
+                        lod4_r,
+                        renderer,
+                    );
+                    loaded_scene = LoadedScene::OverworldCraterLake;
+                    reloaded_world = true;
+                }
+                let (pos, y, p, focus) = frame_gnarled_oak_meadow(world, sun_dir);
+                (pos, y, p, BiomeId::BirchWhisperForest, Some(focus))
+            }
+            ShotTarget::CraterLakeAbbey => {
+                if loaded_scene != LoadedScene::OverworldCraterLake {
+                    world.switch_dimension_for_qa(
+                        DimensionId::Overworld,
+                        crater_lake_anchor,
+                        full_r,
+                        lod2_r,
+                        lod4_r,
+                        renderer,
+                    );
+                    loaded_scene = LoadedScene::OverworldCraterLake;
+                    reloaded_world = true;
+                }
+                let (pos, y, p, focus) = frame_crater_lake_abbey(world, sun_dir);
+                // Distant soaring skybirds over the amphitheater lake for panoramic scale
+                for &(dx, dy, dz, byaw) in &[
+                    (-6.0_f32, 26.0_f32, -8.0_f32, 0.4_f32),
+                    (10.0, 31.0, -4.0, 1.1),
+                    (22.0, 28.0, 6.0, 0.8),
+                    (-14.0, 34.0, 10.0, 1.5),
+                ] {
+                    mobs.spawn_mob_in_dimension(
+                        MobKind::SkyBird,
+                        Vec3::new(
+                            SPAWN_CRATER_LAKE_POS[0] as f32 + dx,
+                            SEA_LEVEL as f32 + dy,
+                            SPAWN_CRATER_LAKE_POS[1] as f32 + dz,
+                        ),
+                        byaw,
+                        DimensionId::Overworld,
+                    );
+                }
+                (pos, y, p, BiomeId::BirchWhisperForest, Some(focus))
             }
         };
 
@@ -1195,15 +1295,15 @@ fn spawn_outpost_showcase_mobs(
     let fwd = to_flock.normalize_or_zero();
     let right = Vec3::new(-fwd.z, 0.0, fwd.x);
 
-    // 3 MeadowSheep + 2 ForestStags on the sunlit front terrace/patio (`9.8..11.6m` ahead so ALL 5
+    // 3 MeadowSheep + 2 ForestStags on the sunlit front terrace/patio (`9.8..11.2m` ahead so ALL 5
     // stand FULL-BODY above the bottom border of the camera frustum while staying strictly at ground
     // level, NEVER on the cabin roof, and facing 3/4 TOWARD the camera!)
     let placements = [
-        (MobKind::MeadowSheep, 10.0_f32, -1.6_f32, 0.58_f32),
-        (MobKind::MeadowSheep, 10.8, 0.8, -0.54),
-        (MobKind::MeadowSheep, 10.6, 2.8, -0.66),
-        (MobKind::ForestStag, 10.4, -3.6, 0.55),
-        (MobKind::ForestStag, 11.4, 4.2, -0.58),
+        (MobKind::MeadowSheep, 9.8_f32, -1.5_f32, 0.58_f32),
+        (MobKind::MeadowSheep, 10.4, 0.7, -0.54),
+        (MobKind::MeadowSheep, 10.2, 2.5, -0.66),
+        (MobKind::ForestStag, 10.2, -3.2, 0.55),
+        (MobKind::ForestStag, 10.9, 3.6, -0.58),
     ];
 
     let mut used_spots: Vec<(i64, i64)> = Vec::new();
@@ -1238,7 +1338,7 @@ fn spawn_outpost_showcase_mobs(
                     wz as f32 + 0.5 - cam_pos.z,
                 );
                 let horiz_dist = to_mob_vec.length();
-                if !(9.4..=14.8).contains(&horiz_dist) {
+                if !(8.6..=13.3).contains(&horiz_dist) {
                     continue;
                 }
                 let to_mob_xz = to_mob_vec / horiz_dist;
@@ -2744,6 +2844,995 @@ fn frame_birch_gameplay_shot(world: &WorldSession, sun_dir: Vec3) -> (Vec3, f32,
     (best_cam, yaw, pitch)
 }
 
+#[inline]
+fn is_blocking_sight(v: VoxelId) -> bool {
+    v.is_opaque() || v.is_tree_leaves()
+}
+
+/// Checks that the segment `from -> to` (up to `end_frac`) is clear of BOTH opaque solids AND tree foliage.
+fn segment_is_clear_of_blocking(world: &WorldSession, from: Vec3, to: Vec3, end_frac: f32) -> bool {
+    let delta = to - from;
+    let len = delta.length();
+    if len < 0.5 {
+        return true;
+    }
+    let steps = (len * 2.0).ceil().clamp(6.0, 128.0) as i32;
+    let max_step = ((steps as f32) * end_frac).floor() as i32;
+    for s in 2..=max_step {
+        let t = s as f32 / steps as f32;
+        let p = from + delta * t;
+        let v = world.get_voxel_world(p.x.floor() as i64, p.y.floor() as i64, p.z.floor() as i64);
+        if is_blocking_sight(v) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Dense 1m-stepped sky raymarch (`d = 1..=max_dist`) across the upper frustum relative to pitched
+/// `dir`, returning `(total_open_frac, center_sun_corridor_open_frac)`.
+fn measure_upper_sky_open_frac(
+    world: &WorldSession,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: i32,
+) -> (f32, f32) {
+    let right = dir.cross(Vec3::Y).normalize_or_zero();
+    let up = right.cross(dir).normalize_or_zero();
+    let rxs = [-0.45_f32, -0.30, -0.15, 0.0, 0.15, 0.30, 0.45];
+    let rys = [0.14_f32, 0.26, 0.39, 0.52];
+
+    let mut total_open = 0i32;
+    let mut total_rays = 0i32;
+    let mut center_open = 0i32;
+    let mut center_rays = 0i32;
+
+    for &ry in &rys {
+        for &rx in &rxs {
+            let ray = (dir + right * rx + up * ry).normalize();
+            let mut blocked = false;
+            for d in 1..=max_dist {
+                let p = origin + ray * (d as f32);
+                let py = p.y.floor() as i64;
+                if py >= WORLD_MAX_Y - 2 {
+                    break;
+                }
+                let v = world.get_voxel_world(p.x.floor() as i64, py, p.z.floor() as i64);
+                if is_blocking_sight(v) {
+                    blocked = true;
+                    break;
+                }
+            }
+            total_rays += 1;
+            if !blocked {
+                total_open += 1;
+            }
+            if rx.abs() <= 0.16 && ry >= 0.24 {
+                center_rays += 1;
+                if !blocked {
+                    center_open += 1;
+                }
+            }
+        }
+    }
+    (
+        total_open as f32 / total_rays.max(1) as f32,
+        center_open as f32 / center_rays.max(1) as f32,
+    )
+}
+
+/// Strict full-FOV clearance check down to `ry = -0.82` out to `max_dist` (0.5m steps), rejecting
+/// BOTH opaque solids AND tree foliage (including feathery leaf tufts directly beneath the lens!).
+fn count_frustum_clearance_hits(
+    world: &WorldSession,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: i32,
+) -> i32 {
+    let right = dir.cross(Vec3::Y).normalize_or_zero();
+    let up = right.cross(dir).normalize_or_zero();
+    let mut hits = 0i32;
+
+    // Immediate capsule around & directly below the lens (`dy = -3..=2, dx/dz = -2..=2`)
+    let ox = origin.x.floor() as i64;
+    let oy = origin.y.floor() as i64;
+    let oz = origin.z.floor() as i64;
+    for dy in -3..=2 {
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                let v = world.get_voxel_world(ox + dx, oy + dy, oz + dz);
+                if is_blocking_sight(v) || v.is_water() {
+                    hits += 1;
+                }
+            }
+        }
+    }
+
+    let samples: &[(f32, f32)] = &[
+        // Full lower edge (`ry = -0.80`, clearing 70° vFOV + feathery outer leaf tufts!)
+        (-1.12, -0.80),
+        (-0.74, -0.80),
+        (-0.36, -0.80),
+        (0.0, -0.80),
+        (0.36, -0.80),
+        (0.74, -0.80),
+        (1.12, -0.80),
+        // Mid-lower band (`ry = -0.52`)
+        (-1.12, -0.52),
+        (-0.56, -0.52),
+        (0.0, -0.52),
+        (0.56, -0.52),
+        (1.12, -0.52),
+        // Center horizon band (`ry = 0.0`)
+        (-1.12, 0.0),
+        (-0.56, 0.0),
+        (0.0, 0.0),
+        (0.56, 0.0),
+        (1.12, 0.0),
+        // Upper band (`ry = +0.55`)
+        (-0.95, 0.55),
+        (0.0, 0.55),
+        (0.95, 0.55),
+    ];
+
+    for step_half in 1..=(max_dist * 2) {
+        let t = (step_half as f32) * 0.5;
+        for &(rx, ry) in samples {
+            let p = origin + dir * t + right * (rx * t) + up * (ry * t);
+            let px = p.x.floor() as i64;
+            let py = p.y.floor() as i64;
+            let pz = p.z.floor() as i64;
+            let v = world.get_voxel_world(px, py, pz);
+            if is_blocking_sight(v) {
+                hits += 1;
+            } else if ry <= -0.50 && t <= 12.0 {
+                // Guard against feathery sub-voxel foliage tufts projecting ~0.7m upward from tree leaves
+                let below = world.get_voxel_world(px, py - 1, pz);
+                if below.is_tree_leaves() {
+                    hits += 1;
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// Returns `true` if the standing cell or any column in the forward viewing cone (`d ∈ 1..=max_d`,
+/// lateral half-width expanding with FOV up to `max_side`) has beach sand or water (`WATER`,
+/// `SWAMP_WATER`, `WHITE_SAND`, `SAND`) at ground or surface level.
+fn foreground_has_water_or_sand(
+    world: &WorldSession,
+    origin: Vec3,
+    fwd_xz: Vec3,
+    ref_y: i64,
+    max_d: i32,
+    max_side: i32,
+) -> bool {
+    let right_xz = Vec3::new(-fwd_xz.z, 0.0, fwd_xz.x);
+    let check_col = |sx: i64, sz: i64| -> bool {
+        let Some(lg) = find_local_ground_y(world, sx, sz, ref_y, 8) else {
+            return true;
+        };
+        if lg <= SEA_LEVEL + 1 {
+            return true;
+        }
+        let g = world.get_voxel_world(sx, lg, sz);
+        let above = world.get_voxel_world(sx, lg + 1, sz);
+        matches!(
+            g,
+            VoxelId::WATER | VoxelId::SWAMP_WATER | VoxelId::WHITE_SAND | VoxelId::SAND
+        ) || above.is_water()
+    };
+
+    if check_col(origin.x.floor() as i64, origin.z.floor() as i64) {
+        return true;
+    }
+
+    for d in 1..=max_d {
+        let df = d as f32;
+        let side_lim = ((df * 0.90).ceil() as i32).clamp(1, max_side);
+        for side in -side_lim..=side_lim {
+            let sf = side as f32;
+            let sx = (origin.x + fwd_xz.x * df + right_xz.x * sf).floor() as i64;
+            let sz = (origin.z + fwd_xz.z * df + right_xz.z * sf).floor() as i64;
+            if check_col(sx, sz) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Shot 19: Ground-level golden-daylight (`time_of_day = 9.5`) cathedral birch grove view
+/// (`eye ≈ ground + 1.8m`, upward pitch `+0.22..+0.30` toward the sun) standing in a sunlit forest
+/// glade with golden leaf-litter, lush 3-plane ferns & cobalt bluebells in immediate foreground,
+/// looking UP through a wide open sky corridor (`>= 45%` cobalt mackerel/cirrus sky + dazzling sun)
+/// flanked on left & right thirds by tall 22–38m white birch colonnades & golden-olive crowns!
+fn frame_birch_cathedral_sky(world: &WorldSession, sun_dir: Vec3) -> (Vec3, f32, f32, Vec3) {
+    let sun_xz = Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize_or_zero();
+    let sun_yaw = sun_xz.z.atan2(sun_xz.x);
+
+    let fallback_g = world.generator.surface_height(-34, 42).max(SEA_LEVEL + 3) as f32;
+    let mut best_cam = Vec3::new(-33.5, fallback_g + 2.75, 42.5);
+    let mut best_yaw = sun_yaw;
+    let mut best_pitch = 0.27_f32;
+    let mut best_score = f32::NEG_INFINITY;
+
+    for wz in (-56..=116).step_by(2) {
+        for wx in (-150..=56).step_by(2) {
+            let biome = world.generator.sample_biome(wx, wz);
+            if !matches!(
+                biome,
+                BiomeId::BirchWhisperForest | BiomeId::GoldenAutumnWoodland
+            ) {
+                continue;
+            }
+            // Keep outside the Crater Lake basin, Abbey bluff, Outpost patio, Portal & Elder Grove pair
+            let lake_d2 = (wx - SPAWN_CRATER_LAKE_POS[0]).pow(2)
+                + (wz - SPAWN_CRATER_LAKE_POS[1]).pow(2);
+            if lake_d2 < 52 * 52 {
+                continue;
+            }
+            let abbey_d2 = (wx - SPAWN_ABBEY_POS[0]).pow(2) + (wz - SPAWN_ABBEY_POS[1]).pow(2);
+            if abbey_d2 < 28 * 28 {
+                continue;
+            }
+            let out_d2 = (wx - SPAWN_OUTPOST_POS[0]).pow(2) + (wz - SPAWN_OUTPOST_POS[1]).pow(2);
+            if out_d2 < 20 * 20 {
+                continue;
+            }
+            let portal_d2 = (wx - SPAWN_AETHER_PORTAL_POS[0]).pow(2)
+                + (wz - SPAWN_AETHER_PORTAL_POS[1]).pow(2);
+            if portal_d2 < 18 * 18 {
+                continue;
+            }
+            let elder_d2 = (wx - SPAWN_ELDER_GROVE_POS[0]).pow(2)
+                + (wz - SPAWN_ELDER_GROVE_POS[1]).pow(2);
+            let birch_e_d2 = (wx - SPAWN_ELDER_BIRCH_POS[0]).pow(2)
+                + (wz - SPAWN_ELDER_BIRCH_POS[1]).pow(2);
+            if elder_d2 < 18 * 18 || birch_e_d2 < 16 * 16 {
+                continue;
+            }
+
+            let est_y = world.generator.surface_height(wx, wz);
+            let Some(gy) = find_local_ground_y(world, wx, wz, est_y, 8) else {
+                continue;
+            };
+            if gy <= SEA_LEVEL + 3 || gy >= 132 {
+                continue;
+            }
+            let ground_v = world.get_voxel_world(wx, gy, wz);
+            if !matches!(
+                ground_v,
+                VoxelId::GRASS | VoxelId::GRASS_AUTUMN | VoxelId::PODZOL | VoxelId::MOSS_STONE
+            ) {
+                continue;
+            }
+
+            // Require wide-open sunlit clearing directly overhead (ZERO canopy roof over the camera!)
+            let mut overhead_blocked = false;
+            'overhead: for dy in 1..=42 {
+                let rad = if dy <= 5 { 2 } else { 1 };
+                for dz in -rad..=rad {
+                    for dx in -rad..=rad {
+                        let v = world.get_voxel_world(wx + dx, gy + dy, wz + dz);
+                        if is_blocking_sight(v) || v.is_water() {
+                            overhead_blocked = true;
+                            break 'overhead;
+                        }
+                    }
+                }
+            }
+            if overhead_blocked {
+                continue;
+            }
+
+            // Ground surface top is `gy + 1.0`, so `gy + 2.75` places eye at `ground + 1.75m`
+            let eye = Vec3::new(wx as f32 + 0.5, gy as f32 + 2.75, wz as f32 + 0.5);
+            let citadel_dx = SPAWN_CITADEL_POS[0] as f32 - eye.x;
+            let citadel_dz = SPAWN_CITADEL_POS[1] as f32 - eye.z;
+            let citadel_dist = (citadel_dx * citadel_dx + citadel_dz * citadel_dz).sqrt();
+            let citadel_yaw = citadel_dz.atan2(citadel_dx);
+
+            for &yaw_off in &[
+                -0.56_f32, -0.38, -0.22, -0.08, 0.0, 0.08, 0.22, 0.38, 0.56,
+            ] {
+                let yaw = sun_yaw + yaw_off;
+                // Keep the 166m Citadel Spire completely out of the central birch sky corridor!
+                let citadel_ang = angle_diff_rad(citadel_yaw, yaw).abs();
+                if citadel_dist < 220.0 && citadel_ang < 0.48 {
+                    continue;
+                }
+                let fwd_xz = Vec3::new(yaw.cos(), 0.0, yaw.sin());
+                let right_xz = Vec3::new(-fwd_xz.z, 0.0, fwd_xz.x);
+
+                // Forbid water/sand in the `1..=8m` foreground meadow floor
+                if foreground_has_water_or_sand(world, eye, fwd_xz, gy, 8, 4) {
+                    continue;
+                }
+
+                // 1. Score lush immediate foreground: golden leaf-litter + 3-plane ferns + cobalt bluebells
+                let mut fern_hits = 0i32;
+                let mut bluebell_hits = 0i32;
+                let mut grass_hits = 0i32;
+                let mut leaf_litter_hits = 0i32;
+                for d in 2..=8 {
+                    let df = d as f32;
+                    for side in -4..=4 {
+                        let sf = side as f32;
+                        let sx = (eye.x + fwd_xz.x * df + right_xz.x * sf).floor() as i64;
+                        let sz = (eye.z + fwd_xz.z * df + right_xz.z * sf).floor() as i64;
+                        if let Some(lg) = find_local_ground_y(world, sx, sz, gy, 4) {
+                            if world.get_voxel_world(sx, lg, sz) == VoxelId::GRASS_AUTUMN {
+                                leaf_litter_hits += 1;
+                            }
+                            match world.get_voxel_world(sx, lg + 1, sz) {
+                                VoxelId::FERN => fern_hits += 1,
+                                VoxelId::WILDFLOWER_BLUE => bluebell_hits += 1,
+                                VoxelId::TALL_GRASS => grass_hits += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if fern_hits < 3 || bluebell_hits < 1 {
+                    continue;
+                }
+
+                let pitch = 0.27_f32;
+                let dir = Vec3::new(
+                    fwd_xz.x * pitch.cos(),
+                    pitch.sin(),
+                    fwd_xz.z * pitch.cos(),
+                )
+                .normalize();
+                let up = right_xz.cross(dir).normalize_or_zero();
+
+                // 2. STRICT CENTRAL CORRIDOR CHECK (`d = 1..=14m`, `|side| <= 3.5m` along pitched frustum):
+                //    ZERO trunks (`BIRCH_LOG` OR `OAK_LOG`) and ZERO leaves inside the central cone!
+                let mut center_corridor_blocked = false;
+                'corridor: for d in 1..=14 {
+                    let df = d as f32;
+                    let max_lat = (df * 0.60).min(3.5);
+                    let steps_lat = max_lat.ceil() as i32;
+                    for lat_i in -steps_lat..=steps_lat {
+                        let lat = (lat_i as f32).clamp(-3.5, 3.5);
+                        for &vy_off in &[0.0_f32, 0.16, 0.32, 0.48] {
+                            let p = eye + dir * df + right_xz * lat + up * (vy_off * df);
+                            let px = p.x.floor() as i64;
+                            let py = p.y.floor() as i64;
+                            let pz = p.z.floor() as i64;
+                            let local_g = world.generator.surface_height(px, pz);
+                            if py <= local_g + 1 {
+                                continue;
+                            }
+                            let v = world.get_voxel_world(px, py, pz);
+                            if is_blocking_sight(v) || v.is_water() {
+                                center_corridor_blocked = true;
+                                break 'corridor;
+                            }
+                        }
+                    }
+                }
+                if center_corridor_blocked {
+                    continue;
+                }
+
+                // 3. DENSE 1m-STEPPED SKY RAYMARCH (`d = 1..=48m`):
+                //    Require >= 48% unobstructed cobalt mackerel sky across upper frame AND >= 78%
+                //    clear central sun corridor so the dazzling sun & sky shine wide open!
+                let (sky_open_frac, center_sky_frac) =
+                    measure_upper_sky_open_frac(world, eye, dir, 48);
+                if sky_open_frac < 0.48 || center_sky_frac < 0.78 {
+                    continue;
+                }
+
+                // 4. Score tall 22–38m white birch colonnades & golden-olive crowns FLANKING left & right thirds!
+                let mut left_birch = 0i32;
+                let mut right_birch = 0i32;
+                let mut tall_birch_hits = 0i32;
+                let mut left_crowns = 0i32;
+                let mut right_crowns = 0i32;
+                let mut gold_crowns = 0i32;
+                let mut oak_base_hits = 0i32;
+
+                for &d in &[7.0_f32, 11.0, 16.0, 22.0, 29.0, 36.0] {
+                    for &side in &[-18.0_f32, -14.0, -10.0, -7.0, -4.5, 4.5, 7.0, 10.0, 14.0, 18.0] {
+                        let sx = (eye.x + fwd_xz.x * d + right_xz.x * side).floor() as i64;
+                        let sz = (eye.z + fwd_xz.z * d + right_xz.z * side).floor() as i64;
+                        let mut col_has_birch = false;
+                        for dy in (4..=36).step_by(2) {
+                            let v = world.get_voxel_world(sx, gy + dy, sz);
+                            if v == VoxelId::BIRCH_LOG {
+                                col_has_birch = true;
+                                if side < 0.0 {
+                                    left_birch += 1;
+                                } else {
+                                    right_birch += 1;
+                                }
+                                if dy >= 18 {
+                                    tall_birch_hits += 2;
+                                } else if dy >= 12 {
+                                    tall_birch_hits += 1;
+                                }
+                            } else if dy >= 12 {
+                                match v {
+                                    VoxelId::LEAVES_GOLD => {
+                                        gold_crowns += 1;
+                                        if side < 0.0 {
+                                            left_crowns += 2;
+                                        } else {
+                                            right_crowns += 2;
+                                        }
+                                    }
+                                    VoxelId::LEAVES_BIRCH => {
+                                        if side < 0.0 {
+                                            left_crowns += 1;
+                                        } else {
+                                            right_crowns += 1;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if col_has_birch && world.get_voxel_world(sx, gy + 2, sz) == VoxelId::OAK_LOG
+                        {
+                            oak_base_hits += 1;
+                        }
+                    }
+                }
+                if left_birch < 2 || right_birch < 2 || left_crowns < 4 || right_crowns < 4 {
+                    continue;
+                }
+
+                let colonnade_score = (left_birch.min(right_birch) as f32 * 5.5).min(48.0)
+                    + (tall_birch_hits as f32 * 2.0).min(38.0)
+                    + (oak_base_hits as f32 * 3.0).min(14.0);
+                let flank_crown_score = (left_crowns.min(right_crowns) as f32 * 2.4).min(42.0)
+                    + (gold_crowns as f32 * 2.0).min(34.0);
+                let fg_score = (fern_hits as f32 * 3.5).min(36.0)
+                    + (bluebell_hits as f32 * 7.0).min(36.0)
+                    + (leaf_litter_hits as f32 * 1.4).min(24.0)
+                    + (grass_hits as f32 * 0.9).min(12.0);
+                // Sweet-spot open sky (~58–76%) with clean dazzling sun corridor
+                let sky_score = (1.0 - (sky_open_frac - 0.66).abs() * 1.8).max(0.0) * 44.0
+                    + center_sky_frac * 28.0;
+                let sun_score = fwd_xz.dot(sun_xz).max(0.0) * 28.0;
+                // Prefer views where the distant Citadel Spire stays completely outside horizontal FOV
+                // and stay comfortably inside Low-preset full-detail chunk bounds (`wz >= -36`)
+                let pure_forest_bonus = if citadel_ang > 0.92 || citadel_dist >= 220.0 {
+                    24.0
+                } else {
+                    0.0
+                };
+                let chunk_margin_bonus = if wz >= -36 { 10.0 } else { 0.0 };
+                let score = colonnade_score
+                    + flank_crown_score
+                    + fg_score
+                    + sky_score
+                    + sun_score
+                    + pure_forest_bonus
+                    + chunk_margin_bonus;
+
+                if score > best_score {
+                    best_score = score;
+                    best_cam = eye;
+                    best_yaw = yaw;
+                    best_pitch = pitch;
+                }
+            }
+        }
+    }
+
+    let fwd = Vec3::new(best_yaw.cos(), 0.0, best_yaw.sin());
+    let focus = best_cam + fwd * 18.0 + Vec3::Y * 12.0;
+    (best_cam, best_yaw, best_pitch.clamp(0.22, 0.30), focus)
+}
+
+/// Shot 20: Standing in the lush fern & bluebell meadow (`time_of_day = 10.2`, gentle upward pitch
+/// `+0.10..+0.18`, ZERO beach sand/water in foreground!) facing BOTH `SPAWN_ELDER_GROVE_POS = [-54, 46]`
+/// (Gnarled Ancient Oak) and `SPAWN_ELDER_BIRCH_POS = [-64, 34]` (Pale Elder Birch), showcasing
+/// sweeping crooked bare boughs AND uncropped backlit chartreuse-emerald canopies against a wide
+/// cobalt mackerel-sky window!
+fn frame_gnarled_oak_meadow(world: &WorldSession, sun_dir: Vec3) -> (Vec3, f32, f32, Vec3) {
+    let [ox, oz] = SPAWN_ELDER_GROVE_POS;
+    let [bx, bz] = SPAWN_ELDER_BIRCH_POS;
+    let g_oak = world.generator.surface_height(ox, oz).max(SEA_LEVEL + 2) as f32;
+    let g_birch = world.generator.surface_height(bx, bz).max(SEA_LEVEL + 2) as f32;
+
+    let oak_aim = Vec3::new(ox as f32 + 0.5, g_oak + 10.5, oz as f32 + 0.5);
+    let birch_aim = Vec3::new(bx as f32 + 0.5, g_birch + 10.5, bz as f32 + 0.5);
+    let oak_bole = Vec3::new(ox as f32 + 0.5, g_oak + 4.5, oz as f32 + 0.5);
+    let birch_bole = Vec3::new(bx as f32 + 0.5, g_birch + 4.5, bz as f32 + 0.5);
+    let oak_top = Vec3::new(ox as f32 + 0.5, g_oak + 24.5, oz as f32 + 0.5);
+    let birch_top = Vec3::new(bx as f32 + 0.5, g_birch + 24.5, bz as f32 + 0.5);
+    let focus = oak_aim.lerp(birch_aim, 0.5);
+    let sun_xz = Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize_or_zero();
+    let half_vfov = 35.0_f32.to_radians();
+
+    // Safe meadow fallback on the lush elevated glade west of the Elder Birch & Elder Oak
+    let fb_x = -70i64;
+    let fb_z = 38i64;
+    let fb_g = world.generator.surface_height(fb_x, fb_z).max(SEA_LEVEL + 4) as f32;
+    let mut best_cam = Vec3::new(fb_x as f32 + 0.5, fb_g + 2.65, fb_z as f32 + 0.5);
+    let mut best_yaw = -0.06_f32;
+    let mut best_pitch = 0.17_f32;
+    let mut best_score = f32::NEG_INFINITY;
+
+    // Fine 1-block scan across the lush elevated fern & bluebell meadow surrounding BOTH Hero Elder trees
+    for wz in 14..=66 {
+        for wx in -84..=-30 {
+            // Stay outside the Mossy Standing Arch ruin (`[-76, 36]`) so stone blocks never clip the lens
+            let arch_d2 = (wx - SPAWN_MOSSY_ARCH_POS[0]).pow(2)
+                + (wz - SPAWN_MOSSY_ARCH_POS[1]).pow(2);
+            if arch_d2 < 6 * 6 {
+                continue;
+            }
+
+            let est_y = world.generator.surface_height(wx, wz);
+            let Some(gy) = find_local_ground_y(world, wx, wz, est_y, 8) else {
+                continue;
+            };
+            // Stay on elevated meadow floor well above the Crater Lake waterline & beach
+            if gy <= SEA_LEVEL + 3 || (gy as f32 - g_oak) < -6.0 || (gy as f32 - g_oak) > 8.0 {
+                continue;
+            }
+            let gv = world.get_voxel_world(wx, gy, wz);
+            if !matches!(
+                gv,
+                VoxelId::GRASS | VoxelId::GRASS_AUTUMN | VoxelId::PODZOL | VoxelId::MOSS_STONE
+            ) {
+                continue;
+            }
+
+            // Clear standing capsule around eye height (`dy = 1..=4`, allowing dramatic high canopy boughs above)
+            let mut stand_blocked = false;
+            'stand: for dy in 1..=4 {
+                let rad = if dy <= 3 { 1 } else { 0 };
+                for dz in -rad..=rad {
+                    for dx in -rad..=rad {
+                        let v = world.get_voxel_world(wx + dx, gy + dy, wz + dz);
+                        if is_blocking_sight(v) || v.is_water() {
+                            stand_blocked = true;
+                            break 'stand;
+                        }
+                    }
+                }
+            }
+            if stand_blocked {
+                continue;
+            }
+
+            let cand = Vec3::new(wx as f32 + 0.5, gy as f32 + 2.65, wz as f32 + 0.5);
+            let oak_dist = (oak_bole - cand).length();
+            let birch_dist = (birch_bole - cand).length();
+            if !(9.0..=30.0).contains(&oak_dist) || !(9.0..=30.0).contains(&birch_dist) {
+                continue;
+            }
+
+            let yaw_oak = (oak_aim.z - cand.z).atan2(oak_aim.x - cand.x);
+            let yaw_birch = (birch_aim.z - cand.z).atan2(birch_aim.x - cand.x);
+            let sep = angle_diff_rad(yaw_oak, yaw_birch).abs();
+            // Frame BOTH hero gnarled trees dramatically on left/right sides of the clearing (`24°..84°`)
+            if !(0.42..=1.46).contains(&sep) {
+                continue;
+            }
+
+            // Clear unobstructed sightlines to BOTH hero gnarled trunks/boles (`g + 4.5`, below their
+            // own 13m sweeping canopies so their sunlit leaves don't self-occlude the check!)
+            let oak_end = ((oak_dist - 3.6) / oak_dist).clamp(0.40, 0.85);
+            let birch_end = ((birch_dist - 3.6) / birch_dist).clamp(0.40, 0.85);
+            if !segment_is_clear_of_blocking(world, cand, oak_bole, oak_end)
+                || !segment_is_clear_of_blocking(world, cand, birch_bole, birch_end)
+            {
+                continue;
+            }
+            let oak_bough_clear = segment_is_clear_of_opaque(
+                world,
+                cand,
+                Vec3::new(ox as f32 + 0.5, g_oak + 8.5, oz as f32 + 0.5),
+                oak_end,
+            );
+            let birch_bough_clear = segment_is_clear_of_opaque(
+                world,
+                cand,
+                Vec3::new(bx as f32 + 0.5, g_birch + 8.5, bz as f32 + 0.5),
+                birch_end,
+            );
+
+            let mid_yaw = yaw_birch + angle_diff_rad(yaw_oak, yaw_birch) * 0.5;
+
+            for &yaw_nudge in &[-0.16_f32, -0.08, 0.0, 0.08, 0.16] {
+                let yaw = mid_yaw + yaw_nudge;
+                // Keep BOTH hero trees comfortably inside 16:9 horizontal FOV (`±45°` max)
+                if angle_diff_rad(yaw_oak, yaw).abs() > 0.78
+                    || angle_diff_rad(yaw_birch, yaw).abs() > 0.78
+                {
+                    continue;
+                }
+                let fwd_xz = Vec3::new(yaw.cos(), 0.0, yaw.sin());
+                let right_xz = Vec3::new(-fwd_xz.z, 0.0, fwd_xz.x);
+
+                // HARD GUARD: ZERO `WATER`, `WHITE_SAND`, or `SAND` anywhere in the `1..=8m` foreground cone!
+                if foreground_has_water_or_sand(world, cand, fwd_xz, gy, 8, 5) {
+                    continue;
+                }
+
+                // Lush immediate foreground fern & bluebell meadow carpet (`1..=9m` ahead)
+                let mut ferns = 0i32;
+                let mut bluebells = 0i32;
+                let mut grass = 0i32;
+                for d in 1..=9 {
+                    let df = d as f32;
+                    let side_lim = ((df * 0.85).ceil() as i32).clamp(1, 4);
+                    for side in -side_lim..=side_lim {
+                        let sf = side as f32;
+                        let sx = (cand.x + fwd_xz.x * df + right_xz.x * sf).floor() as i64;
+                        let sz = (cand.z + fwd_xz.z * df + right_xz.z * sf).floor() as i64;
+                        if let Some(lg) = find_local_ground_y(world, sx, sz, gy, 4) {
+                            match world.get_voxel_world(sx, lg + 1, sz) {
+                                VoxelId::FERN => ferns += 1,
+                                VoxelId::WILDFLOWER_BLUE => bluebells += 1,
+                                VoxelId::TALL_GRASS => grass += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if ferns < 3 || bluebells < 1 {
+                    continue;
+                }
+
+                for &clamped_pitch in &[0.14_f32, 0.17_f32] {
+                    let dir = Vec3::new(
+                        fwd_xz.x * clamped_pitch.cos(),
+                        clamped_pitch.sin(),
+                        fwd_xz.z * clamped_pitch.cos(),
+                    )
+                    .normalize();
+                    let up = right_xz.cross(dir).normalize_or_zero();
+
+                    // Ground-aware immediate lens clearance (`1..=4m` ahead, skipping ground below `local_g + 1`)
+                    let mut near_blocked = false;
+                    'near: for step_half in 2..=8 {
+                        let t = step_half as f32 * 0.5;
+                        for &(rx, ry) in &[
+                            (0.0_f32, 0.0_f32),
+                            (-0.45, 0.0),
+                            (0.45, 0.0),
+                            (0.0, 0.22),
+                        ] {
+                            let p = cand + dir * t + right_xz * (rx * t) + up * (ry * t);
+                            let px = p.x.floor() as i64;
+                            let py = p.y.floor() as i64;
+                            let pz = p.z.floor() as i64;
+                            let local_g = world.generator.surface_height(px, pz);
+                            if py <= local_g + 1 {
+                                continue;
+                            }
+                            let v = world.get_voxel_world(px, py, pz);
+                            if is_blocking_sight(v) || v.is_water() {
+                                near_blocked = true;
+                                break 'near;
+                            }
+                        }
+                    }
+                    if near_blocked {
+                        continue;
+                    }
+
+                    // Dense 1m-stepped upper sky raymarch (`d = 1..=44m`) requiring a clear central
+                    // window of cobalt mackerel sky opening between the two backlit chartreuse canopies!
+                    let (sky_open_frac, center_sky_frac) =
+                        measure_upper_sky_open_frac(world, cand, dir, 44);
+                    if center_sky_frac < 0.44 || sky_open_frac < 0.18 {
+                        continue;
+                    }
+
+                    // Reward full uncropped backlit canopies with open cobalt sky margin above!
+                    let (_, oak_top_pitch) = look_angles(cand, oak_top);
+                    let (_, birch_top_pitch) = look_angles(cand, birch_top);
+                    let canopy_headroom =
+                        (clamped_pitch + half_vfov) - oak_top_pitch.max(birch_top_pitch);
+                    let headroom_score = if canopy_headroom >= 0.0 {
+                        (canopy_headroom * 120.0).min(38.0)
+                    } else {
+                        (canopy_headroom * 90.0).max(-18.0)
+                    };
+
+                    // Backlit / 3/4 sun so chartreuse-emerald canopies glow against the mackerel sky!
+                    let sun_dot = fwd_xz.dot(sun_xz);
+                    let sun_score = (1.0 - (sun_dot - 0.55).abs()).max(0.0) * 28.0;
+                    // Prefer Pale Elder Birch framing left & Gnarled Ancient Oak framing right (Ref Photo 4!)
+                    let birch_left_bonus = if angle_diff_rad(yaw_oak, yaw_birch) > 0.0 {
+                        16.0
+                    } else {
+                        0.0
+                    };
+                    let sep_score = (28.0 - (sep - 0.86).abs() * 34.0).max(0.0);
+                    let dist_score =
+                        (30.0 - (birch_dist.min(oak_dist) - 15.0).abs() * 2.2).max(0.0);
+                    let bough_score = if oak_bough_clear { 20.0 } else { 0.0 }
+                        + if birch_bough_clear { 20.0 } else { 0.0 };
+                    let fg_score = (ferns as f32 * 2.8).min(42.0)
+                        + (bluebells as f32 * 6.5).min(42.0)
+                        + (grass as f32 * 1.0).min(14.0);
+                    let sky_score = sky_open_frac * 145.0 + center_sky_frac * 90.0;
+                    let score = bough_score
+                        + fg_score
+                        + sep_score
+                        + headroom_score
+                        + dist_score
+                        + sun_score
+                        + birch_left_bonus
+                        + sky_score;
+
+                    if score > best_score {
+                        best_score = score;
+                        best_cam = cand;
+                        best_yaw = yaw;
+                        best_pitch = clamped_pitch;
+                    }
+                }
+            }
+        }
+    }
+
+    (best_cam, best_yaw, best_pitch.clamp(0.10, 0.18), focus)
+}
+
+/// Shot 21: Elevated panoramic golden-hour aerial vista (`time_of_day = 8.4`) overlooking the
+/// **Amphitheater Crater Lake** (`SPAWN_CRATER_LAKE_POS = [-104, 72]`), its 2 wooded islets
+/// (`SPAWN_CRATER_LAKE_ISLETS`), concentric stepped white-sand beach shelves, forested amphitheater
+/// hillsides, the **Grand Lakeside Stone Abbey** (`SPAWN_ABBEY_POS = [-46, 86]`) with its 35m Bell
+/// Tower & wooden lakeside pier, AND the towering sunlit cream-and-peach horizon cumulus clouds —
+/// strictly guaranteed ZERO foreground leaves or trunks clipping the bottom lens AND every landmark
+/// framed comfortably inside BOTH horizontal and vertical 16:9 FOV!
+fn frame_crater_lake_abbey(world: &WorldSession, sun_dir: Vec3) -> (Vec3, f32, f32, Vec3) {
+    let lake_c = Vec3::new(
+        SPAWN_CRATER_LAKE_POS[0] as f32 + 0.5,
+        SEA_LEVEL as f32 + 0.5,
+        SPAWN_CRATER_LAKE_POS[1] as f32 + 0.5,
+    );
+    let islet1 = Vec3::new(
+        SPAWN_CRATER_LAKE_ISLETS[0][0] as f32 + 0.5,
+        SEA_LEVEL as f32 + 3.5,
+        SPAWN_CRATER_LAKE_ISLETS[0][1] as f32 + 0.5,
+    );
+    let islet2 = Vec3::new(
+        SPAWN_CRATER_LAKE_ISLETS[1][0] as f32 + 0.5,
+        SEA_LEVEL as f32 + 3.0,
+        SPAWN_CRATER_LAKE_ISLETS[1][1] as f32 + 0.5,
+    );
+    let abbey_g = world
+        .generator
+        .surface_height(SPAWN_ABBEY_POS[0], SPAWN_ABBEY_POS[1])
+        .max(SEA_LEVEL + 4) as f32;
+    let abbey_west = Vec3::new(
+        (SPAWN_ABBEY_POS[0] - 12) as f32 + 0.5,
+        abbey_g + 11.0,
+        SPAWN_ABBEY_POS[1] as f32 + 0.5,
+    );
+    let abbey_tower = Vec3::new(
+        (SPAWN_ABBEY_POS[0] + 8) as f32 + 0.5,
+        abbey_g + 26.0,
+        (SPAWN_ABBEY_POS[1] - 10) as f32 + 0.5,
+    );
+    let abbey_pier = Vec3::new(
+        (SPAWN_ABBEY_POS[0] - 29) as f32 + 0.5,
+        SEA_LEVEL as f32 + 2.0,
+        SPAWN_ABBEY_POS[1] as f32 + 0.5,
+    );
+    let sun_xz = Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize_or_zero();
+    let bm_focus = Vec3::new(-74.0, SEA_LEVEL as f32 + 18.0, 78.0);
+
+    let mut best_cam = nudge_into_clear_air(
+        world,
+        Vec3::new(lake_c.x - 66.0, SEA_LEVEL as f32 + 40.0, lake_c.z + 40.0),
+    );
+    let mut best_yaw = -0.22_f32;
+    let mut best_pitch = -0.26_f32;
+    let mut best_score = f32::NEG_INFINITY;
+
+    // Sweep SSW -> SW -> W -> WNW -> NW amphitheater aerial vantages (`110°..250°`) across BOTH
+    // open lakeside-bay hovers (`r = 36..52m, elev = 24..44m`, clear in front of rim trees!) and
+    // high above-treetop amphitheater ridges (`r = 60..84m, elev = 52..72m`) with strict full-FOV
+    // lower-frustum foliage clearance (`ry = -0.80`, `t <= 18m`) AND explicit vertical-FOV framing
+    // of the full crescent lake, stepped beaches, BOTH wooded islets, Grand Abbey & cumulus horizon!
+    for step in 0..29 {
+        let deg = 110.0 + (step as f32) * (140.0 / 28.0);
+        let ang = deg.to_radians();
+        for &radius in &[36.0_f32, 44.0, 52.0, 60.0, 68.0, 76.0, 84.0] {
+            let cx = lake_c.x + ang.cos() * radius;
+            let cz = lake_c.z + ang.sin() * radius;
+            // Stay inside full-detail loaded chunks across High, Low & deterministic unit-test bounds
+            if cx < -184.0 || cz > 176.0 || cz < -20.0 {
+                continue;
+            }
+            let local_g = world
+                .generator
+                .surface_height(cx.round() as i64, cz.round() as i64) as f32;
+
+            for &elev in &[24.0_f32, 30.0, 36.0, 44.0, 52.0, 62.0, 72.0] {
+                let raw_y = (SEA_LEVEL as f32 + elev)
+                    .max(local_g + 16.0)
+                    .clamp(SEA_LEVEL as f32 + 24.0, 128.0);
+                let cand = Vec3::new(cx, raw_y, cz);
+                let aim = Vec3::new(
+                    lake_c.x * 0.56 + abbey_west.x * 0.44,
+                    SEA_LEVEL as f32 + 12.0,
+                    lake_c.z * 0.56 + abbey_west.z * 0.44,
+                );
+                let (yaw, _) = look_angles(cand, aim);
+                let fwd_xz = Vec3::new(yaw.cos(), 0.0, yaw.sin());
+
+                // Verify ALL key panoramic landmarks fit comfortably inside horizontal FOV (`±38°`)
+                let mut max_h_off = 0.0_f32;
+                for pt in [lake_c, islet1, islet2, abbey_west, abbey_tower, abbey_pier] {
+                    let pt_yaw = (pt.z - cand.z).atan2(pt.x - cand.x);
+                    max_h_off = max_h_off.max(angle_diff_rad(pt_yaw, yaw).abs());
+                }
+                if max_h_off > 0.66 {
+                    continue;
+                }
+
+                // Near crescent sandy beach point (`14m` toward camera from lake center)
+                let to_cam_xz = Vec3::new(cand.x - lake_c.x, 0.0, cand.z - lake_c.z).normalize_or_zero();
+                let lake_near_shore = lake_c + to_cam_xz * 14.0;
+
+                for &clamped_pitch in &[-0.30_f32, -0.26, -0.22, -0.18] {
+                    // Explicit vertical-FOV framing check (`half_vfov = 35° = 0.611 rad`):
+                    // keep lake center, near crescent beach, BOTH islets, pier & Grand Abbey strictly
+                    // inside vertical screen margins so NOTHING is cropped at the bottom, while
+                    // reserving >= 35% upper sky for towering golden horizon cumulus clouds!
+                    let mut v_ok = true;
+                    for pt in [lake_c, islet1, islet2, abbey_pier, abbey_west, abbey_tower] {
+                        let (_, pt_pitch) = look_angles(cand, pt);
+                        let rel_v = pt_pitch - clamped_pitch;
+                        if !(-0.46..=0.34).contains(&rel_v) {
+                            v_ok = false;
+                            break;
+                        }
+                    }
+                    if !v_ok {
+                        continue;
+                    }
+                    let (_, near_shore_pitch) = look_angles(cand, lake_near_shore);
+                    if near_shore_pitch - clamped_pitch < -0.54 {
+                        continue;
+                    }
+
+                    let dir = Vec3::new(
+                        fwd_xz.x * clamped_pitch.cos(),
+                        clamped_pitch.sin(),
+                        fwd_xz.z * clamped_pitch.cos(),
+                    )
+                    .normalize();
+
+                    // HARD GUARD: ZERO opaque solids OR foliage leaves anywhere inside the 18m full FOV
+                    // (all the way down to `ry = -0.80` + feathery leaf-tuft margin!)
+                    if count_frustum_clearance_hits(world, cand, dir, 18) > 0 {
+                        continue;
+                    }
+
+                    // Verify unobstructed sightlines (BOTH opaque & foliage!) to lake, islets, pier & Grand Abbey
+                    let lake_clear =
+                        segment_is_clear_of_blocking(world, cand, lake_c + Vec3::Y * 1.5, 0.94);
+                    let islet1_clear =
+                        segment_is_clear_of_blocking(world, cand, islet1 + Vec3::Y * 2.0, 0.88);
+                    let islet2_clear =
+                        segment_is_clear_of_blocking(world, cand, islet2 + Vec3::Y * 2.0, 0.88);
+                    let abbey_clear = segment_is_clear_of_blocking(world, cand, abbey_west, 0.84);
+                    let tower_clear = segment_is_clear_of_blocking(world, cand, abbey_tower, 0.84);
+                    let pier_clear = segment_is_clear_of_blocking(world, cand, abbey_pier, 0.90);
+                    if !lake_clear || !abbey_clear || !tower_clear || !islet1_clear || !islet2_clear {
+                        continue;
+                    }
+
+                    // Verify broad open water & white-sand beach sightlines across the crescent bay
+                    let mut lake_surface_vis = 0i32;
+                    for &(ox, oz) in &[
+                        (-14.0_f32, -8.0_f32),
+                        (-12.0, 10.0),
+                        (0.0, -14.0),
+                        (2.0, 14.0),
+                        (16.0, -6.0),
+                        (18.0, 12.0),
+                    ] {
+                        let pt = Vec3::new(lake_c.x + ox, SEA_LEVEL as f32 + 1.2, lake_c.z + oz);
+                        if segment_is_clear_of_blocking(world, cand, pt, 0.94) {
+                            lake_surface_vis += 1;
+                        }
+                    }
+                    if lake_surface_vis < 5 {
+                        continue;
+                    }
+
+                    // Reward clean horizontal separation between the two islets and the Abbey facade
+                    let yaw_islet1 = (islet1.z - cand.z).atan2(islet1.x - cand.x);
+                    let yaw_islet2 = (islet2.z - cand.z).atan2(islet2.x - cand.x);
+                    let yaw_abbey = (abbey_west.z - cand.z).atan2(abbey_west.x - cand.x);
+                    let sep_bonus = (angle_diff_rad(yaw_islet1, yaw_abbey).abs() * 85.0).min(24.0)
+                        + (angle_diff_rad(yaw_islet1, yaw_islet2).abs() * 90.0).min(16.0);
+
+                    // Verify wide-open horizon above the far amphitheater rim for towering golden cumulus clouds!
+                    let right_xz = Vec3::new(-fwd_xz.z, 0.0, fwd_xz.x);
+                    let mut horizon_open = 0i32;
+                    for &d in &[95.0_f32, 135.0, 175.0] {
+                        for &sf in &[-0.36_f32, 0.0, 0.36] {
+                            let hx = (cand.x + fwd_xz.x * d + right_xz.x * (sf * d)).round() as i64;
+                            let hz = (cand.z + fwd_xz.z * d + right_xz.z * (sf * d)).round() as i64;
+                            let hy = world.generator.surface_height(hx, hz) as f32;
+                            if hy < cand.y + d * 0.03 {
+                                horizon_open += 1;
+                            }
+                        }
+                    }
+
+                    let sun_dot = fwd_xz.dot(sun_xz);
+                    let golden_sun_score = (1.0 - (sun_dot - 0.65).abs()).max(0.0) * 34.0;
+                    // Prefer WSW/SW vantage so BOTH the Abbey's West Rose Window + Lakeside Pier
+                    // AND South Cloister + 35m Bell Tower face the camera cleanly!
+                    let wsw_bonus = if cand.z >= lake_c.z + 10.0 {
+                        26.0
+                    } else if cand.z >= lake_c.z - 4.0 {
+                        14.0
+                    } else {
+                        0.0
+                    };
+                    let pier_bonus = if pier_clear { 26.0 } else { -12.0 };
+                    let framing_score = (34.0 - max_h_off * 38.0).max(0.0);
+                    // Sweet-spot lake-center vertical position (~12–18° below screen center) and
+                    // aerial elevation (~30–40m above lake surface) showing full stepped beaches,
+                    // BOTH islets, Grand Abbey & 40%+ golden cumulus sky!
+                    let (_, lake_pitch) = look_angles(cand, lake_c);
+                    let lake_rel_v = lake_pitch - clamped_pitch;
+                    let vertical_comp_score = (26.0 - (lake_rel_v + 0.24).abs() * 70.0).max(0.0);
+                    let elev_pref =
+                        (14.0 - (cand.y - (SEA_LEVEL as f32 + 34.0)).abs() * 0.45).max(0.0);
+                    let score = (lake_surface_vis as f32) * 8.0
+                        + pier_bonus
+                        + sep_bonus
+                        + framing_score
+                        + vertical_comp_score
+                        + elev_pref
+                        + golden_sun_score
+                        + wsw_bonus
+                        + (horizon_open as f32) * 3.0;
+
+                    if score > best_score {
+                        best_score = score;
+                        best_cam = cand;
+                        best_yaw = yaw;
+                        best_pitch = clamped_pitch;
+                    }
+                }
+            }
+        }
+    }
+
+    (best_cam, best_yaw, best_pitch.clamp(-0.30, -0.18), bm_focus)
+}
+
+fn find_local_ground_y(
+    world: &WorldSession,
+    wx: i64,
+    wz: i64,
+    ref_y: i64,
+    radius: i64,
+) -> Option<i64> {
+    let lo = (ref_y - radius).max(SEA_LEVEL - 8);
+    let hi = (ref_y + radius).min(WORLD_MAX_Y - 4);
+    for wy in (lo..=hi).rev() {
+        let v = world.get_voxel_world(wx, wy, wz);
+        if v.is_opaque() && !v.is_foliage() {
+            return Some(wy);
+        }
+    }
+    None
+}
+
 fn count_frustum_edge_hits(world: &WorldSession, origin: Vec3, dir: Vec3, max_dist: i32) -> i32 {
     let right = dir.cross(Vec3::Y).normalize_or_zero();
     let up = right.cross(dir).normalize_or_zero();
@@ -2934,8 +4023,8 @@ mod tests {
     use vox_worldgen::{WORLD_MAX_CHUNK_Y, WorldGenerator};
 
     #[test]
-    fn qa_capture_suite_contains_all_18_v41_shots() {
-        assert_eq!(QA_SHOTS.len(), 18);
+    fn qa_capture_suite_contains_all_21_v5_shots() {
+        assert_eq!(QA_SHOTS.len(), 21);
         let names: Vec<&str> = QA_SHOTS.iter().map(|s| s.filename).collect();
         assert_eq!(
             names,
@@ -2958,6 +4047,9 @@ mod tests {
                 "16_night_moonlight_emissives.png",
                 "17_underwater_reef_snell.png",
                 "18_creative_inventory_105.png",
+                "19_birch_cathedral_sky.png",
+                "20_gnarled_oak_meadow.png",
+                "21_crater_lake_abbey.png",
             ]
         );
         assert_eq!(QA_SHOTS[8].dimension, DimensionId::Aetherium);
@@ -2970,6 +4062,9 @@ mod tests {
         assert_eq!(QA_SHOTS[15].target, ShotTarget::NightMoonlightEmissives);
         assert_eq!(QA_SHOTS[16].target, ShotTarget::UnderwaterReefSnell);
         assert_eq!(QA_SHOTS[17].overlay, ShotOverlay::CreativeInventory105);
+        assert_eq!(QA_SHOTS[18].target, ShotTarget::BirchCathedralSky);
+        assert_eq!(QA_SHOTS[19].target, ShotTarget::GnarledOakMeadow);
+        assert_eq!(QA_SHOTS[20].target, ShotTarget::CraterLakeAbbey);
     }
 
     #[test]
@@ -3093,7 +4188,7 @@ mod tests {
             hit12.distance
         );
 
-        // Shot 16 Night Moonlight Emissives deterministic & finite
+        // Shot 16 Night Moonlight Emissives deterministic, finite & clear sightlines to Outpost campfire/tower
         let (cam16, yaw16, pitch16, focus16, portal16) = frame_night_moonlight_emissives(&world);
         assert!(
             cam16.is_finite()
@@ -3101,6 +4196,201 @@ mod tests {
                 && pitch16.is_finite()
                 && focus16.is_finite()
                 && portal16.is_finite()
+        );
+        let out_g16 = world
+            .generator
+            .surface_height(SPAWN_OUTPOST_POS[0], SPAWN_OUTPOST_POS[1])
+            .max(SEA_LEVEL + 2) as f32;
+        let campfire16 = Vec3::new(
+            SPAWN_OUTPOST_POS[0] as f32 + 5.5,
+            out_g16 + 1.8,
+            SPAWN_OUTPOST_POS[1] as f32 + 6.5,
+        );
+        assert!(
+            segment_is_clear_of_opaque(&world, cam16, campfire16, 0.90),
+            "Shot 16 must maintain clear line of sight to Outpost campfire despite taller v5 birches (cam16={cam16:?})"
+        );
+
+        // Shot 19 Cathedral Birch Sky: ground-level view (+0.22..+0.30 upward pitch), >= 45% open cobalt
+        // mackerel sky + clear sun corridor, ZERO trunks/leaves in central cone!
+        let sun_19 = sun_direction_from_time_of_day(QA_SHOTS[18].time_of_day);
+        let (cam19, yaw19, pitch19, focus19) = frame_birch_cathedral_sky(&world, sun_19);
+        assert!(
+            cam19.is_finite() && yaw19.is_finite() && pitch19.is_finite() && focus19.is_finite()
+        );
+        assert!(
+            (0.22..=0.30).contains(&pitch19),
+            "Shot 19 must look upward into birch cathedral sky (+0.22..+0.30, got {pitch19:.3})"
+        );
+        let g19 = find_local_ground_y(
+            &world,
+            cam19.x.floor() as i64,
+            cam19.z.floor() as i64,
+            world
+                .generator
+                .surface_height(cam19.x.floor() as i64, cam19.z.floor() as i64),
+            8,
+        )
+        .expect("Shot 19 ground below camera") as f32;
+        assert!(
+            (cam19.y - (g19 + 1.0) - 1.75).abs() <= 0.35,
+            "Shot 19 eye must sit near ground + 1.8m (eye_y={:.2}, ground_top={:.2})",
+            cam19.y,
+            g19 + 1.0
+        );
+        let dir19 = Vec3::new(
+            yaw19.cos() * pitch19.cos(),
+            pitch19.sin(),
+            yaw19.sin() * pitch19.cos(),
+        )
+        .normalize();
+        let (sky19, center_sky19) = measure_upper_sky_open_frac(&world, cam19, dir19, 48);
+        assert!(
+            sky19 >= 0.45 && center_sky19 >= 0.75,
+            "Shot 19 must have >= 45% open cobalt sky and clear central sun corridor (sky={sky19:.2}, center={center_sky19:.2}, cam19={cam19:?})"
+        );
+        assert_eq!(
+            (cam19, yaw19, pitch19, focus19),
+            frame_birch_cathedral_sky(&world, sun_19)
+        );
+
+        // Shot 20 Gnarled Ancient Oak & Pale Elder Birch Meadow: ZERO water/sand in 1..=8m foreground,
+        // unobstructed sightlines to both elder trees, AND open cobalt mackerel sky above!
+        let sun_20 = sun_direction_from_time_of_day(QA_SHOTS[19].time_of_day);
+        let (cam20, yaw20, pitch20, focus20) = frame_gnarled_oak_meadow(&world, sun_20);
+        assert!(
+            cam20.is_finite() && yaw20.is_finite() && pitch20.is_finite() && focus20.is_finite()
+        );
+        assert!(
+            (0.10..=0.18).contains(&pitch20),
+            "Shot 20 must use gentle upward pitch (+0.10..+0.18, got {pitch20:.3})"
+        );
+        let fwd20_xz = Vec3::new(yaw20.cos(), 0.0, yaw20.sin());
+        let g20 = find_local_ground_y(
+            &world,
+            cam20.x.floor() as i64,
+            cam20.z.floor() as i64,
+            world
+                .generator
+                .surface_height(cam20.x.floor() as i64, cam20.z.floor() as i64),
+            8,
+        )
+        .expect("Shot 20 meadow ground");
+        assert!(
+            !foreground_has_water_or_sand(&world, cam20, fwd20_xz, g20, 8, 4),
+            "Shot 20 foreground (1..=8m) must be lush fern/bluebell meadow with ZERO water or beach sand (cam20={cam20:?})"
+        );
+        let dir20 = Vec3::new(
+            yaw20.cos() * pitch20.cos(),
+            pitch20.sin(),
+            yaw20.sin() * pitch20.cos(),
+        )
+        .normalize();
+        let (sky20, center_sky20) = measure_upper_sky_open_frac(&world, cam20, dir20, 44);
+        assert!(
+            center_sky20 >= 0.44 && sky20 >= 0.16,
+            "Shot 20 must frame a clear cobalt mackerel sky window between canopies (sky20={sky20:.2}, center_sky20={center_sky20:.2}, cam20={cam20:?})"
+        );
+        let oak_g20 = world
+            .generator
+            .surface_height(SPAWN_ELDER_GROVE_POS[0], SPAWN_ELDER_GROVE_POS[1])
+            .max(SEA_LEVEL + 2) as f32;
+        let birch_g20 = world
+            .generator
+            .surface_height(SPAWN_ELDER_BIRCH_POS[0], SPAWN_ELDER_BIRCH_POS[1])
+            .max(SEA_LEVEL + 2) as f32;
+        let oak_bole20 = Vec3::new(
+            SPAWN_ELDER_GROVE_POS[0] as f32 + 0.5,
+            oak_g20 + 4.5,
+            SPAWN_ELDER_GROVE_POS[1] as f32 + 0.5,
+        );
+        let birch_bole20 = Vec3::new(
+            SPAWN_ELDER_BIRCH_POS[0] as f32 + 0.5,
+            birch_g20 + 4.5,
+            SPAWN_ELDER_BIRCH_POS[1] as f32 + 0.5,
+        );
+        let oak_d20 = (oak_bole20 - cam20).length().max(1.0);
+        let birch_d20 = (birch_bole20 - cam20).length().max(1.0);
+        let oak_end20 = ((oak_d20 - 3.6) / oak_d20).clamp(0.40, 0.85);
+        let birch_end20 = ((birch_d20 - 3.6) / birch_d20).clamp(0.40, 0.85);
+        assert!(
+            segment_is_clear_of_blocking(&world, cam20, oak_bole20, oak_end20)
+                && segment_is_clear_of_blocking(&world, cam20, birch_bole20, birch_end20),
+            "Shot 20 must have clear sightlines to both Elder Oak & Elder Birch trunks (cam20={cam20:?})"
+        );
+
+        // Shot 21 Crater Lake & Grand Lakeside Stone Abbey: ZERO foreground leaves/trunks in 18m full FOV
+        // (down to ry = -0.80) and unobstructed panoramic sightlines to lake, BOTH islets & Grand Abbey!
+        let sun_21 = sun_direction_from_time_of_day(QA_SHOTS[20].time_of_day);
+        let (cam21, yaw21, pitch21, focus21) = frame_crater_lake_abbey(&world, sun_21);
+        assert!(
+            cam21.is_finite() && yaw21.is_finite() && pitch21.is_finite() && focus21.is_finite()
+        );
+        assert!(
+            cam21.y >= SEA_LEVEL as f32 + 22.0 && (-0.31..=-0.17).contains(&pitch21),
+            "Shot 21 must be elevated panoramic aerial vista (cam21={cam21:?}, pitch21={pitch21:.3})"
+        );
+        let dir21 = Vec3::new(
+            yaw21.cos() * pitch21.cos(),
+            pitch21.sin(),
+            yaw21.sin() * pitch21.cos(),
+        )
+        .normalize();
+        assert_eq!(
+            count_frustum_clearance_hits(&world, cam21, dir21, 18),
+            0,
+            "Shot 21 must have ZERO foreground leaves/trunks clipping the 18m full FOV down to ry=-0.80 (cam21={cam21:?})"
+        );
+        let lake_c21 = Vec3::new(
+            SPAWN_CRATER_LAKE_POS[0] as f32 + 0.5,
+            SEA_LEVEL as f32 + 2.0,
+            SPAWN_CRATER_LAKE_POS[1] as f32 + 0.5,
+        );
+        let islet1_21 = Vec3::new(
+            SPAWN_CRATER_LAKE_ISLETS[0][0] as f32 + 0.5,
+            SEA_LEVEL as f32 + 5.5,
+            SPAWN_CRATER_LAKE_ISLETS[0][1] as f32 + 0.5,
+        );
+        let islet2_21 = Vec3::new(
+            SPAWN_CRATER_LAKE_ISLETS[1][0] as f32 + 0.5,
+            SEA_LEVEL as f32 + 5.0,
+            SPAWN_CRATER_LAKE_ISLETS[1][1] as f32 + 0.5,
+        );
+        let abbey_g21 = world
+            .generator
+            .surface_height(SPAWN_ABBEY_POS[0], SPAWN_ABBEY_POS[1])
+            .max(SEA_LEVEL + 4) as f32;
+        let abbey_w21 = Vec3::new(
+            (SPAWN_ABBEY_POS[0] - 12) as f32 + 0.5,
+            abbey_g21 + 11.0,
+            SPAWN_ABBEY_POS[1] as f32 + 0.5,
+        );
+        let abbey_t21 = Vec3::new(
+            (SPAWN_ABBEY_POS[0] + 8) as f32 + 0.5,
+            abbey_g21 + 26.0,
+            (SPAWN_ABBEY_POS[1] - 10) as f32 + 0.5,
+        );
+        for (name, pt) in [
+            ("lake_c", lake_c21),
+            ("islet1", islet1_21),
+            ("islet2", islet2_21),
+            ("abbey_west", abbey_w21),
+            ("abbey_tower", abbey_t21),
+        ] {
+            let (pt_yaw, pt_pitch) = look_angles(cam21, pt);
+            let dh = angle_diff_rad(pt_yaw, yaw21).abs();
+            let dv = pt_pitch - pitch21;
+            assert!(
+                dh <= 0.68 && (-0.48..=0.36).contains(&dv),
+                "Shot 21 landmark {name} must fit cleanly inside 16:9 FOV (dh={dh:.2}, dv={dv:.2}, cam21={cam21:?}, pitch21={pitch21:.2})"
+            );
+        }
+        assert!(
+            segment_is_clear_of_blocking(&world, cam21, lake_c21, 0.94)
+                && segment_is_clear_of_blocking(&world, cam21, islet1_21, 0.88)
+                && segment_is_clear_of_blocking(&world, cam21, islet2_21, 0.88)
+                && segment_is_clear_of_blocking(&world, cam21, abbey_w21, 0.84),
+            "Shot 21 must have unobstructed panoramic sightlines to Crater Lake, both islets & Grand Abbey (cam21={cam21:?})"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);

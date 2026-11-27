@@ -15,8 +15,8 @@ use vox_core::BiomeId;
 use vox_voxel::{CHUNK_SIZE, Chunk64, VoxelId};
 
 use crate::SEA_LEVEL;
-use crate::biomes::{evaluate_surface_height, sample_biome};
-use crate::noise::{fbm_2d, hash_f32_2, hash_f32_3};
+use crate::biomes::{SPAWN_CRATER_LAKE_POS, evaluate_surface_height, sample_biome};
+use crate::noise::{fbm_2d, hash_f32_2, hash_f32_3, lerp};
 
 /// Fixed spawn-area Grand Gothic Citadel Spire ("The Lift") coordinates beside the valley river.
 pub const SPAWN_MONOLITH_POS: [i64; 2] = [72, -56];
@@ -28,12 +28,17 @@ pub const SPAWN_AETHER_PORTAL_POS: [i64; 2] = [-36, -22];
 pub const SPAWN_UMBRA_PORTAL_POS: [i64; 2] = [36, 38];
 /// Cozy Explorer's Outpost / Watchtower showcasing the rich v4 timber, masonry, glass & hearth palette.
 pub const SPAWN_OUTPOST_POS: [i64; 2] = [-18, 26];
+/// Grand Lakeside Stone Abbey & Arched Causeway/Pier perched on the eastern bluff overlooking the Amphitheater Crater Lake.
+pub const SPAWN_ABBEY_POS: [i64; 2] = [-46, 86];
+/// Weathered mossy standing-arch ruin nestled in the birch/elder-oak grove on the northern rim of the Crater Lake.
+pub const SPAWN_MOSSY_ARCH_POS: [i64; 2] = [-76, 36];
 
 const MONOLITH_CELL: i64 = 512;
 const ARCADE_CELL: i64 = 256;
 const AQUEDUCT_CELL: i64 = 320;
 const BADLANDS_PILLAR_CELL: i64 = 44;
 const RUINS_CELL: i64 = 240;
+const STANDING_ARCH_CELL: i64 = 112;
 const OBELISK_CELL: i64 = 288;
 const WATCHTOWER_CELL: i64 = 256;
 
@@ -110,6 +115,19 @@ pub fn chunk_has_structure_reaching_y(seed: u64, base_x: i64, base_z: i64, min_y
         && base_z <= cz + 38
     {
         return true;
+    }
+
+    // 1a-v5. Grand Lakeside Stone Abbey & Bell Tower Spire (reaches y ~ 95..112)
+    if min_y < 140 {
+        let abx = SPAWN_ABBEY_POS[0];
+        let abz = SPAWN_ABBEY_POS[1];
+        if base_x + CHUNK_SIZE as i64 > abx - 36
+            && base_x <= abx + 18
+            && base_z + CHUNK_SIZE as i64 > abz - 16
+            && base_z <= abz + 16
+        {
+            return true;
+        }
     }
 
     // 1b. Regional Grand Gothic Citadel Spires
@@ -218,6 +236,22 @@ pub fn is_in_structure_clearing(seed: u64, wx: i64, wz: i64) -> bool {
         return true;
     }
 
+    // 1c. Grand Lakeside Stone Abbey, Bell Tower, Cloister & Arched Causeway/Pier clearing!
+    // Generous scenic abbey lawn halo so sweeping 13m gnarled-oak boughs & 38m birches frame
+    // the abbey dramatically without a single leaf ever clipping over the roof, cloister, or pier.
+    let abx = wx - SPAWN_ABBEY_POS[0];
+    let abz = wz - SPAWN_ABBEY_POS[1];
+    if ((-28..=29).contains(&abx) && (-28..=27).contains(&abz))
+        || ((-38..=-20).contains(&abx) && (-12..=12).contains(&abz))
+    {
+        return true;
+    }
+
+    // 1d. Weathered Mossy Standing-Arch Ruin clearing at `SPAWN_MOSSY_ARCH_POS`
+    if (wx - SPAWN_MOSSY_ARCH_POS[0]).abs() <= 6 && (wz - SPAWN_MOSSY_ARCH_POS[1]).abs() <= 6 {
+        return true;
+    }
+
     // 2. Regional Citadel Spires
     let (mrx, mrz) = (wx.div_euclid(MONOLITH_CELL), wz.div_euclid(MONOLITH_CELL));
     let (mx, mz) = region_anchor(seed, mrx, mrz, MONOLITH_CELL, 80, 0x1010_AAA1);
@@ -248,10 +282,45 @@ pub fn is_in_structure_clearing(seed: u64, wx: i64, wz: i64) -> bool {
         return true;
     }
 
+    // 5b. Regional Weathered Mossy Standing-Arch Ruins
+    let (srx, srz) = (
+        wx.div_euclid(STANDING_ARCH_CELL),
+        wz.div_euclid(STANDING_ARCH_CELL),
+    );
+    if hash_f32_2(srx, srz, seed ^ 0xA2C4_F055) <= 0.54 {
+        let (sx, sz) = region_anchor(seed, srx, srz, STANDING_ARCH_CELL, 18, 0xA2C4_55AA);
+        if standing_arch_site_clear(sx, sz) && (wx - sx).abs() <= 5 && (wz - sz).abs() <= 5 {
+            return true;
+        }
+    }
+
     // 6. Regional watchtower
     let (wrx, wrz) = (wx.div_euclid(WATCHTOWER_CELL), wz.div_euclid(WATCHTOWER_CELL));
     let (tx, tz) = region_anchor(seed, wrx, wrz, WATCHTOWER_CELL, 36, 0x5050_EEE5);
     (wx - tx).abs() < 10 && (wz - tz).abs() < 10
+}
+
+/// Ensures regional standing-arch ruins stay cleanly clear of spawn, Outpost, Portals, Citadel, Lake, Abbey & Elder Grove.
+#[inline]
+fn standing_arch_site_clear(cx: i64, cz: i64) -> bool {
+    let checks: [([i64; 2], i64); 8] = [
+        ([-34, 42], 24),          // Overworld spawn glade
+        (SPAWN_OUTPOST_POS, 26),  // Explorer's Outpost
+        (SPAWN_AETHER_PORTAL_POS, 20),
+        (SPAWN_UMBRA_PORTAL_POS, 20),
+        (SPAWN_MONOLITH_POS, 78), // Grand Gothic Citadel Spire
+        (SPAWN_CRATER_LAKE_POS, 64),
+        (SPAWN_ABBEY_POS, 38),
+        ([-58, 40], 22),          // Hero Elder Oak & Pale Elder Birch clearing
+    ];
+    for ([lx, lz], min_r) in checks {
+        let dx = cx - lx;
+        let dz = cz - lz;
+        if dx * dx + dz * dz < min_r * min_r {
+            return false;
+        }
+    }
+    true
 }
 
 /// Stamps all monumental procedural structures overlapping `chunk`.
@@ -300,6 +369,27 @@ pub fn stamp_structures_in_chunk(
         base_z,
         SPAWN_OUTPOST_POS[0],
         SPAWN_OUTPOST_POS[1],
+    );
+
+    // 1a-v5. Grand Lakeside Stone Abbey & Pier + Scenic Mossy Standing-Arch Ruin!
+    stamp_lakeside_stone_abbey(
+        seed,
+        chunk,
+        base_x,
+        base_y,
+        base_z,
+        SPAWN_ABBEY_POS[0],
+        SPAWN_ABBEY_POS[1],
+    );
+    stamp_standing_arch_ruin(
+        seed,
+        chunk,
+        base_x,
+        base_y,
+        base_z,
+        SPAWN_MOSSY_ARCH_POS[0],
+        SPAWN_MOSSY_ARCH_POS[1],
+        true,
     );
 
     // 1b. Regional Grand Gothic Citadel Spires in BirchWhisperForest & AncientAqueductValley
@@ -373,6 +463,27 @@ pub fn stamp_structures_in_chunk(
                 | BiomeId::EmeraldBambooValley
         ) {
             stamp_mossy_ruins(seed, chunk, base_x, base_y, base_z, cx, cz);
+        }
+    });
+
+    // 5b. Weathered Mossy Standing-Arch Ruins & Wayshrines across meadows & birch groves (Ref Photo 3!)
+    stamp_regional(base_x, base_z, STANDING_ARCH_CELL, 9, |rx, rz| {
+        if hash_f32_2(rx, rz, seed ^ 0xA2C4_F055) > 0.54 {
+            return;
+        }
+        let (cx, cz) = region_anchor(seed, rx, rz, STANDING_ARCH_CELL, 18, 0xA2C4_55AA);
+        if !standing_arch_site_clear(cx, cz) {
+            return;
+        }
+        if matches!(
+            sample_biome(seed, cx, cz),
+            BiomeId::BirchWhisperForest
+                | BiomeId::GoldenAutumnWoodland
+                | BiomeId::LavenderHighlandMeadows
+                | BiomeId::AncientAqueductValley
+        ) {
+            let along_x = (rx ^ rz) & 1 == 0;
+            stamp_standing_arch_ruin(seed, chunk, base_x, base_y, base_z, cx, cz, along_x);
         }
     });
 
@@ -2109,4 +2220,781 @@ fn stamp_explorers_outpost(
     // Warm patio corner torch post on the far eastern edge
     set_inside(chunk, base_x, base_y, base_z, cx + 8, ground + 1, cz + 5, VoxelId::OAK_LOG);
     set_inside(chunk, base_x, base_y, base_z, cx + 8, ground + 2, cz + 5, VoxelId::TORCH_EMISSIVE);
+}
+
+// ---------------------------------------------------------------------------
+// Structure 11: Grand Lakeside Stone Abbey, Bell Tower & Arched Lakeside Pier (`[-46, 86]`)
+// Perched dramatically on the forested eastern bluff overlooking the Amphitheater Crater Lake!
+// Features: pointed Gothic stone-brick arches & stepped buttresses, tall stained-glass lancet
+// & circular rose windows, steep pitched dark slate + timber roof with exposed rafters, tall
+// corner Bell Tower with warm lanterns & GLOW_RUNE_GOLD spire beacon, marble mosaic nave,
+// bookshelf library, braziers/campfire cloister, and an arched stone causeway + wooden pier!
+// ---------------------------------------------------------------------------
+fn stamp_lakeside_stone_abbey(
+    seed: u64,
+    chunk: &mut Chunk64,
+    base_x: i64,
+    base_y: i64,
+    base_z: i64,
+    cx: i64,
+    cz: i64,
+) {
+    // Fast outer XZ rejection covering nave (`-14..+14`), bell tower (`-14..-6`), cloister (`+8..+13`) & pier (`-35..-13`)
+    if base_x + CHUNK_SIZE as i64 <= cx - 36
+        || base_x > cx + 16
+        || base_z + CHUNK_SIZE as i64 <= cz - 16
+        || base_z > cz + 15
+    {
+        return;
+    }
+
+    let ground = evaluate_surface_height(seed, cx, cz).clamp(SEA_LEVEL + 6, SEA_LEVEL + 20);
+    if base_y > ground + 38 || base_y + CHUNK_SIZE as i64 <= SEA_LEVEL - 14 {
+        return;
+    }
+
+    #[inline]
+    fn abbey_stone(seed: u64, wx: i64, wy: i64, wz: i64, rel_y: i64) -> VoxelId {
+        let r = hash_f32_3(wx, wy, wz, seed ^ 0xABBE_5704);
+        if rel_y <= 2 && r > 0.72 {
+            VoxelId::COBBLESTONE
+        } else if rel_y <= 3 && r < 0.14 {
+            VoxelId::MOSS_STONE
+        } else if r < 0.18 {
+            VoxelId::CRACKED_BRICKS
+        } else if r > 0.88 {
+            VoxelId::CHISELED_STONE
+        } else {
+            VoxelId::STONE_BRICKS
+        }
+    }
+
+    // --- 1. Stepped Stone Foundation Terrace, Inlaid Marble Nave Floor & Headroom Clear ---
+    for dz in -14i64..=13 {
+        let wz = cz + dz;
+        if wz < base_z || wz >= base_z + CHUNK_SIZE as i64 {
+            continue;
+        }
+        for dx in -14i64..=14 {
+            let wx = cx + dx;
+            if wx < base_x || wx >= base_x + CHUNK_SIZE as i64 {
+                continue;
+            }
+            let in_nave = (-12..=12).contains(&dx) && (-7..=7).contains(&dz);
+            let in_terrace = (-14..=14).contains(&dx) && (-9..=9).contains(&dz);
+            let in_tower = (5..=11).contains(&dx) && (-13..=-7).contains(&dz);
+            let in_cloister = (-9..=9).contains(&dx) && (8..=13).contains(&dz);
+
+            if !(in_terrace || in_tower || in_cloister) {
+                continue;
+            }
+
+            let col_h = evaluate_surface_height(seed, wx, wz);
+            let min_y = (col_h - 4).min(ground - 6).max(base_y);
+            let max_found_y = ground.min(base_y + CHUNK_SIZE as i64 - 1);
+
+            for wy in min_y..=max_found_y {
+                let mat = if wy == ground && in_nave && dx.abs() < 12 && dz.abs() < 7 {
+                    // Luminous Marble & Chiseled Stone Nave Mosaic + Golden Aisle Runner
+                    if dz == 0 && (-10..=9).contains(&dx) {
+                        if dx % 3 == 0 {
+                            VoxelId::GLOW_RUNE_GOLD
+                        } else {
+                            VoxelId::GOLD_TEMPLE_BRICK
+                        }
+                    } else if dz.abs() == 1 && (-10..=9).contains(&dx) {
+                        VoxelId::CHISELED_STONE
+                    } else if (dx + dz) & 1 == 0 {
+                        VoxelId::MARBLE
+                    } else {
+                        VoxelId::STONE_BRICKS
+                    }
+                } else if wy == ground && in_cloister {
+                    if dz == 13 || dx.abs() == 9 {
+                        VoxelId::CHISELED_STONE
+                    } else if (dx + dz) & 1 == 0 {
+                        VoxelId::MARBLE
+                    } else {
+                        VoxelId::COBBLESTONE
+                    }
+                } else if wy == ground {
+                    if (dx + dz) & 1 == 0 {
+                        VoxelId::STONE_BRICKS
+                    } else {
+                        VoxelId::COBBLESTONE
+                    }
+                } else {
+                    abbey_stone(seed, wx, wy, wz, (wy - ground).max(0))
+                };
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+            }
+
+            // Clear headroom cleanly so hillside terrain never invades the nave, terrace or cloister
+            let clear_top = if in_tower { ground + 34 } else { ground + 21 };
+            let cy0 = (ground + 1).max(base_y);
+            let cy1 = clear_top.min(base_y + CHUNK_SIZE as i64 - 1);
+            for wy in cy0..=cy1 {
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::AIR);
+            }
+        }
+    }
+
+    // --- 2. Gothic Nave Walls, Stepped Buttresses, Pointed Lancet Windows & West Rose Window ---
+    for dy in 1i64..=19 {
+        let wy = ground + dy;
+        if wy < base_y || wy >= base_y + CHUNK_SIZE as i64 {
+            continue;
+        }
+        for dz in -9i64..=9 {
+            let wz = cz + dz;
+            if wz < base_z || wz >= base_z + CHUNK_SIZE as i64 {
+                continue;
+            }
+            for dx in -12i64..=12 {
+                let wx = cx + dx;
+                if wx < base_x || wx >= base_x + CHUNK_SIZE as i64 {
+                    continue;
+                }
+
+                let adx = dx.abs();
+                let adz = dz.abs();
+
+                // Stepped external Gothic buttresses every 4 blocks along north & south flanks
+                let is_buttress_x = dx % 4 == 0;
+                if adz == 8 && is_buttress_x && dy <= 11 {
+                    let mat = if dy == 1 || dy == 6 || dy == 11 {
+                        VoxelId::CHISELED_STONE
+                    } else if dy % 3 == 0 {
+                        VoxelId::ANCIENT_PILLAR
+                    } else {
+                        abbey_stone(seed, wx, wy, wz, dy)
+                    };
+                    set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                    continue;
+                }
+                if adz == 9 && is_buttress_x && dy <= 6 {
+                    let mat = if dy == 6 {
+                        VoxelId::CHISELED_STONE
+                    } else {
+                        VoxelId::COBBLESTONE
+                    };
+                    set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                    continue;
+                }
+
+                // Main Nave Perimeter Walls (`dx = ±12` or `dz = ±7`)
+                let on_ns_wall = adz == 7 && adx <= 12;
+                let on_ew_wall = adx == 12 && adz <= 7;
+                if !(on_ns_wall || on_ew_wall) {
+                    continue;
+                }
+
+                // Gable roof height profile (`dy <= 12` on N/S walls, rising to `20 - adz` on E/W gables)
+                let wall_limit = if on_ew_wall { 19 - adz } else { 12 };
+                if dy > wall_limit {
+                    continue;
+                }
+
+                // Corner & bay piers (`ANCIENT_PILLAR`)
+                let is_pier = (adx == 12 && adz == 7) || (on_ns_wall && dx % 4 == 0);
+
+                // West Facade (`dx = -12`, facing Amphitheater Crater Lake!):
+                // Soaring pointed Gothic portal (`dy = 1..=6`) + Grand Circular Rose Window (`dy = 9..=15`)!
+                if dx == -12 {
+                    if inside_pointed_arch(dz as f32, (dy - 1) as f32, 2.35, 3.2, 5.8) {
+                        continue; // Open pointed West portal!
+                    }
+                    // Circular Stained-Glass Rose Window centered at (dz=0, dy=12)
+                    let r_sq = dz * dz + (dy - 12) * (dy - 12);
+                    if r_sq <= 9 {
+                        let mat = if r_sq <= 1 {
+                            VoxelId::STAINED_GLASS_AMBER
+                        } else if dz == 0 || dy == 12 {
+                            VoxelId::STAINED_GLASS_CYAN
+                        } else if r_sq <= 5 {
+                            VoxelId::STAINED_GLASS_AMBER
+                        } else {
+                            VoxelId::GLASS
+                        };
+                        set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                        continue;
+                    }
+                    if r_sq <= 13 {
+                        set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::CHISELED_STONE);
+                        continue;
+                    }
+                }
+
+                // East Sanctuary Apse (`dx = +12`): Triple Pointed Stained-Glass Lancet Windows!
+                if dx == 12 {
+                    let in_center_lancet =
+                        inside_pointed_arch(dz as f32, (dy - 3) as f32, 1.45, 6.2, 10.2);
+                    let in_side_lancet =
+                        inside_pointed_arch((adz - 4) as f32, (dy - 3) as f32, 1.15, 4.2, 7.2);
+                    if in_center_lancet {
+                        let mat = if dz == 0 && (dy % 2 == 0) {
+                            VoxelId::STAINED_GLASS_AMBER
+                        } else {
+                            VoxelId::STAINED_GLASS_CYAN
+                        };
+                        set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                        continue;
+                    }
+                    if in_side_lancet {
+                        let mat = if dy >= 7 {
+                            VoxelId::STAINED_GLASS_AMBER
+                        } else {
+                            VoxelId::GLASS
+                        };
+                        set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                        continue;
+                    }
+                }
+
+                // South Wall Cloister Arch Doorway (`dz = 7, dx = -1..=1, dy = 1..=4`)
+                if dz == 7 && inside_pointed_arch(dx as f32, (dy - 1) as f32, 1.35, 2.2, 4.1) {
+                    continue;
+                }
+
+                // North & South Nave Pointed Stained-Glass Lancet Windows (`dx` centered at ±2, ±6, ±10)
+                if on_ns_wall && !is_pier {
+                    // Skip lancets where Bell Tower meets North wall (`dz = -7, dx ∈ 5..=11`)
+                    let behind_tower = dz == -7 && (5..=11).contains(&dx);
+                    if !behind_tower {
+                        let bay_center = ((dx + 12) / 4) * 4 - 10;
+                        let u = (dx - bay_center) as f32;
+                        if inside_pointed_arch(u, (dy - 3) as f32, 1.25, 4.2, 7.2) {
+                            let is_amber = ((bay_center / 4) & 1) == 0;
+                            let mat = if dy >= 7 || u.abs() < 0.5 {
+                                if is_amber {
+                                    VoxelId::STAINED_GLASS_AMBER
+                                } else {
+                                    VoxelId::STAINED_GLASS_CYAN
+                                }
+                            } else {
+                                VoxelId::GLASS
+                            };
+                            set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                            continue;
+                        }
+                    }
+                }
+
+                let mat = if is_pier {
+                    if dy == 1 || dy == 6 || dy == 12 {
+                        VoxelId::CHISELED_STONE
+                    } else {
+                        VoxelId::ANCIENT_PILLAR
+                    }
+                } else if dy == 1 || dy == 12 {
+                    VoxelId::CHISELED_STONE
+                } else {
+                    abbey_stone(seed, wx, wy, wz, dy)
+                };
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+            }
+        }
+    }
+
+    // --- 3. Steep Pitched Dark Slate & Warm Timber Roof + Exposed Interior Timber Rafters ---
+    for dz in -8i64..=8 {
+        let adz = dz.abs();
+        let roof_dy = 20 - adz; // Steep 45° gable: eaves at dy=12 (adz=8), soaring ridge at dy=20 (dz=0)
+        for dx in -13i64..=13 {
+            let wx = cx + dx;
+            let wz = cz + dz;
+            let is_gable_eave = dx.abs() == 13 || adz == 8;
+            let is_truss = dx.abs() <= 11 && dx % 4 == 0;
+            let roof_mat = if dz == 0 {
+                if dx % 4 == 0 {
+                    VoxelId::GOLD_TEMPLE_BRICK
+                } else {
+                    VoxelId::CHISELED_STONE
+                }
+            } else if is_gable_eave || dx % 4 == 0 || ((dx + dz) & 1 == 0) {
+                VoxelId::SLATE
+            } else {
+                VoxelId::REDWOOD_PLANKS
+            };
+            set_inside(chunk, base_x, base_y, base_z, wx, ground + roof_dy, wz, roof_mat);
+
+            // Exposed interior timber rafters & tie-beams every 4 blocks inside the vaulted nave!
+            if is_truss && adz <= 6 {
+                // Horizontal oak tie-beam at dy = 12
+                set_inside(chunk, base_x, base_y, base_z, wx, ground + 12, wz, VoxelId::OAK_LOG);
+                // Diagonal timber rafter directly under the slate pitch
+                if roof_dy > 13 {
+                    set_inside(
+                        chunk,
+                        base_x,
+                        base_y,
+                        base_z,
+                        wx,
+                        ground + roof_dy - 1,
+                        wz,
+                        VoxelId::OAK_PLANKS,
+                    );
+                }
+                // Central king-post & suspended warm nave chandelier lantern!
+                if dz == 0 {
+                    for ky in 13..roof_dy {
+                        set_inside(chunk, base_x, base_y, base_z, wx, ground + ky, wz, VoxelId::OAK_LOG);
+                    }
+                    set_inside(chunk, base_x, base_y, base_z, wx, ground + 11, wz, VoxelId::OAK_LOG);
+                    set_inside(chunk, base_x, base_y, base_z, wx, ground + 10, wz, VoxelId::LANTERN_WARM);
+                }
+            }
+        }
+    }
+    // West & East roof gable golden cross/spire finials
+    for gx in [-13i64, 13i64] {
+        set_inside(chunk, base_x, base_y, base_z, cx + gx, ground + 21, cz, VoxelId::CHISELED_STONE);
+        set_inside(chunk, base_x, base_y, base_z, cx + gx, ground + 22, cz, VoxelId::GOLD_TEMPLE_BRICK);
+        set_inside(chunk, base_x, base_y, base_z, cx + gx, ground + 23, cz, VoxelId::GLOW_RUNE_GOLD);
+    }
+
+    // --- 4. Tall Corner Bell Tower (`dx ∈ 5..=11, dz ∈ -13..=-7`, centered at `(cx+8, cz-10)`, 35m tall!) ---
+    let tcx = cx + 8;
+    let tcz = cz - 10;
+    for dy in 1i64..=36 {
+        let wy = ground + dy;
+        if wy < base_y || wy >= base_y + CHUNK_SIZE as i64 {
+            continue;
+        }
+        if dy <= 28 {
+            // Tower shaft (`1..=21`) + open pointed-arch Belfry (`22..=28`)
+            for tz in -3i64..=3 {
+                for tx in -3i64..=3 {
+                    let atx = tx.abs();
+                    let atz = tz.abs();
+                    let on_wall = atx == 3 || atz == 3;
+                    let is_corner = atx == 3 && atz == 3;
+                    let wx = tcx + tx;
+                    let wz = tcz + tz;
+
+                    if !on_wall {
+                        // Timber landing decks & belfry floor
+                        if matches!(dy, 8 | 15 | 22) {
+                            let floor_mat = if dy == 22 {
+                                VoxelId::STONE_BRICKS
+                            } else {
+                                VoxelId::OAK_PLANKS
+                            };
+                            set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, floor_mat);
+                        }
+                        continue;
+                    }
+
+                    // Ground-level arched entry connecting tower into the nave (`tz = 3, tx ∈ -1..=1, dy = 1..=4`)
+                    if tz == 3 && inside_pointed_arch(tx as f32, (dy - 1) as f32, 1.25, 2.0, 3.8) {
+                        continue;
+                    }
+
+                    // Open pointed Gothic belfry arches on all 4 sides (`dy = 23..=27`)
+                    if (23..=27).contains(&dy) {
+                        let face_u = if atx == 3 { tz } else { tx };
+                        if inside_pointed_arch(face_u as f32, (dy - 23) as f32, 1.55, 2.4, 4.6) {
+                            continue;
+                        }
+                    }
+
+                    // Tall stained-glass amber lancet slits on upper tower shaft
+                    if !is_corner && (atx == 0 || atz == 0) && ((10..=13).contains(&dy) || (17..=20).contains(&dy)) {
+                        set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::STAINED_GLASS_AMBER);
+                        continue;
+                    }
+
+                    let mat = if dy == 28 {
+                        if is_corner || (tx + tz) & 1 == 0 {
+                            VoxelId::GOLD_TEMPLE_BRICK
+                        } else {
+                            VoxelId::CHISELED_STONE
+                        }
+                    } else if is_corner {
+                        if dy % 7 == 0 {
+                            VoxelId::CHISELED_STONE
+                        } else {
+                            VoxelId::ANCIENT_PILLAR
+                        }
+                    } else if dy == 1 || dy == 14 || dy == 21 {
+                        VoxelId::CHISELED_STONE
+                    } else {
+                        abbey_stone(seed, wx, wy, wz, dy)
+                    };
+                    set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                }
+            }
+
+            // Belfry golden bell, timber yoke & warm corner lanterns (`dy = 23..=27`)
+            if dy == 23 {
+                for &(lx, lz) in &[(-2, -2), (2, -2), (-2, 2), (2, 2)] {
+                    set_inside(chunk, base_x, base_y, base_z, tcx + lx, wy, tcz + lz, VoxelId::LANTERN_WARM);
+                }
+            } else if dy == 25 {
+                for bz in -1i64..=1 {
+                    for bx in -1i64..=1 {
+                        if bx.abs() + bz.abs() <= 1 {
+                            set_inside(chunk, base_x, base_y, base_z, tcx + bx, wy, tcz + bz, VoxelId::GOLD_BLOCK);
+                        }
+                    }
+                }
+            } else if dy == 26 {
+                set_inside(chunk, base_x, base_y, base_z, tcx, wy, tcz, VoxelId::COPPER_BLOCK);
+            } else if dy == 27 {
+                for tx in -2..=2 {
+                    set_inside(chunk, base_x, base_y, base_z, tcx + tx, wy, tcz, VoxelId::OAK_LOG);
+                }
+            }
+        } else {
+            // Steep Pyramidal Dark Slate Spire (`dy = 29..=34`) + Golden Finial & GLOW_RUNE_GOLD Beacon (`35..=36`)!
+            let spire_step = dy - 29;
+            let rad = match spire_step {
+                0 | 1 => 3i64,
+                2 | 3 => 2,
+                4 | 5 => 1,
+                _ => 0,
+            };
+            if spire_step <= 5 {
+                for tz in -rad..=rad {
+                    for tx in -rad..=rad {
+                        if tx.abs() == rad || tz.abs() == rad || rad == 0 {
+                            let is_rib = tx.abs() == rad && tz.abs() == rad;
+                            let mat = if is_rib && (spire_step & 1 == 0) {
+                                VoxelId::GOLD_TEMPLE_BRICK
+                            } else {
+                                VoxelId::SLATE
+                            };
+                            set_inside(chunk, base_x, base_y, base_z, tcx + tx, wy, tcz + tz, mat);
+                        }
+                    }
+                }
+            } else if spire_step == 6 {
+                set_inside(chunk, base_x, base_y, base_z, tcx, wy, tcz, VoxelId::GOLD_TEMPLE_BRICK);
+            } else {
+                set_inside(chunk, base_x, base_y, base_z, tcx, wy, tcz, VoxelId::GLOW_RUNE_GOLD);
+            }
+        }
+    }
+
+    // --- 5. South Pointed-Arch Cloister Gallery & Warm Courtyard Hearth (`dx ∈ -8..=8, dz ∈ 8..=12`) ---
+    for dy in 1i64..=6 {
+        let wy = ground + dy;
+        for dx in -8i64..=8 {
+            // South cloister arcade wall (`dz = 12`) with rhythmic open pointed arches every 4 blocks
+            let is_col = dx % 4 == 0;
+            if is_col {
+                let mat = if dy == 1 || dy == 6 {
+                    VoxelId::CHISELED_STONE
+                } else {
+                    VoxelId::ANCIENT_PILLAR
+                };
+                set_inside(chunk, base_x, base_y, base_z, cx + dx, wy, cz + 12, mat);
+            } else {
+                let bay_c = ((dx + 8) / 4) * 4 - 6;
+                let u = (dx - bay_c) as f32;
+                if !inside_pointed_arch(u, (dy - 1) as f32, 1.5, 2.6, 4.8) {
+                    set_inside(chunk, base_x, base_y, base_z, cx + dx, wy, cz + 12, VoxelId::STONE_BRICKS);
+                }
+            }
+        }
+        // West & East cloister return arches (`dx = ±8, dz = 8..=11`)
+        for side_x in [-8i64, 8i64] {
+            for dz in 8i64..=11 {
+                if !inside_pointed_arch(dz as f32 - 9.5, (dy - 1) as f32, 1.4, 2.5, 4.6) {
+                    set_inside(chunk, base_x, base_y, base_z, cx + side_x, wy, cz + dz, VoxelId::STONE_BRICKS);
+                }
+            }
+        }
+    }
+    // Sloped lean-to timber & slate cloister roof (`dz = 8..=12`)
+    for dz in 8i64..=12 {
+        let roof_dy = if dz <= 9 { 8 } else if dz <= 11 { 7 } else { 6 };
+        for dx in -9i64..=9 {
+            let mat = if dz == 12 || dx.abs() == 9 || (dx % 4 == 0) {
+                VoxelId::SLATE
+            } else {
+                VoxelId::REDWOOD_PLANKS
+            };
+            set_inside(chunk, base_x, base_y, base_z, cx + dx, ground + roof_dy, cz + dz, mat);
+        }
+    }
+    // Cloister hearth campfire, warm lanterns & scriptorium bookshelves
+    set_inside(chunk, base_x, base_y, base_z, cx, ground + 1, cz + 10, VoxelId::CAMPFIRE);
+    for lx in [-6i64, 6i64] {
+        set_inside(chunk, base_x, base_y, base_z, cx + lx, ground + 5, cz + 10, VoxelId::LANTERN_WARM);
+    }
+
+    // --- 6. Furnished Abbey Nave, Sanctuary Altar, Bookshelf Library Walls & Braziers ---
+    // Sanctuary stepped marble altar dais (`dx = 7..=10, dz = -3..=3`)
+    for dz in -3i64..=3 {
+        for dx in 7i64..=10 {
+            let mat = if dx == 9 && dz.abs() <= 1 {
+                VoxelId::GOLD_TEMPLE_BRICK
+            } else {
+                VoxelId::MARBLE
+            };
+            set_inside(chunk, base_x, base_y, base_z, cx + dx, ground + 1, cz + dz, mat);
+        }
+    }
+    // Ceremonial altar table + flanking blazing braziers
+    for dz in -1i64..=1 {
+        set_inside(chunk, base_x, base_y, base_z, cx + 9, ground + 2, cz + dz, VoxelId::CHISELED_STONE);
+    }
+    set_inside(chunk, base_x, base_y, base_z, cx + 9, ground + 3, cz, VoxelId::LANTERN_WARM);
+    for bz in [-3i64, 3i64] {
+        set_inside(chunk, base_x, base_y, base_z, cx + 8, ground + 2, cz + bz, VoxelId::CHISELED_STONE);
+        set_inside(chunk, base_x, base_y, base_z, cx + 8, ground + 3, cz + bz, VoxelId::BRAZIER_FIRE);
+    }
+    // West portal welcome braziers & warm flanking lanterns overlooking the lake!
+    for bz in [-4i64, 4i64] {
+        set_inside(chunk, base_x, base_y, base_z, cx - 13, ground + 1, cz + bz, VoxelId::CHISELED_STONE);
+        set_inside(chunk, base_x, base_y, base_z, cx - 13, ground + 2, cz + bz, VoxelId::BRAZIER_FIRE);
+        set_inside(chunk, base_x, base_y, base_z, cx - 13, ground + 4, cz + bz.signum() * 3, VoxelId::LANTERN_WARM);
+    }
+    // Abbey library BOOKSHELF walls lining the north nave bays (`dz = -6`)
+    for &(bx_s, bx_e) in &[(-9i64, -5i64), (-3, 0), (1, 4)] {
+        for dx in bx_s..=bx_e {
+            for dy in 1i64..=3 {
+                set_inside(chunk, base_x, base_y, base_z, cx + dx, ground + dy, cz - 6, VoxelId::BOOKSHELF);
+            }
+        }
+    }
+    // Oak nave pews along both sides of the golden aisle
+    for px in [-7i64, -4, -1, 2, 5] {
+        for dz in -4i64..=-2 {
+            set_inside(chunk, base_x, base_y, base_z, cx + px, ground + 1, cz + dz, VoxelId::OAK_PLANKS);
+        }
+        for dz in 2i64..=4 {
+            set_inside(chunk, base_x, base_y, base_z, cx + px, ground + 1, cz + dz, VoxelId::OAK_PLANKS);
+        }
+    }
+    // Provision supply crates in SW nave alcove & cloister
+    set_inside(chunk, base_x, base_y, base_z, cx - 10, ground + 1, cz + 5, VoxelId::WOOD_CRATE);
+    set_inside(chunk, base_x, base_y, base_z, cx - 9, ground + 1, cz + 5, VoxelId::WOOD_CRATE);
+    set_inside(chunk, base_x, base_y, base_z, cx - 10, ground + 2, cz + 5, VoxelId::WOOD_CRATE);
+    set_inside(chunk, base_x, base_y, base_z, cx - 7, ground + 1, cz + 9, VoxelId::WOOD_CRATE);
+
+    // --- 7. Graceful Arched Stone Causeway (`dx = -13..-22`) & Wooden Lakeside Pier (`dx = -23..-34`) ---
+    // Descends westward from the Abbey's West Portal straight into the turquoise Amphitheater Crater Lake!
+    let pier_y = SEA_LEVEL + 1;
+    for dx in -34i64..=-13 {
+        let wx = cx + dx;
+        if wx < base_x || wx >= base_x + CHUNK_SIZE as i64 {
+            continue;
+        }
+        let is_stone_causeway = dx >= -22;
+        let is_dock_head = dx <= -30;
+        let half_w = if is_dock_head { 3i64 } else { 2i64 };
+
+        let deck_y = if is_stone_causeway {
+            let t = ((-dx - 13) as f32 / 10.0).clamp(0.0, 1.0);
+            lerp(ground as f32, pier_y as f32, t).round() as i64
+        } else {
+            pier_y
+        };
+
+        for dz in -half_w..=half_w {
+            let wz = cz + dz;
+            if wz < base_z || wz >= base_z + CHUNK_SIZE as i64 {
+                continue;
+            }
+            let is_edge = dz.abs() == half_w;
+            let col_h = evaluate_surface_height(seed, wx, wz);
+
+            // Clear headroom above causeway/pier deck
+            for wy in (deck_y + 1)..=(deck_y + 7) {
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::AIR);
+            }
+
+            if is_stone_causeway {
+                // Descending arched stone-brick causeway with a carved pointed Gothic arch underneath!
+                let deck_mat = if is_edge {
+                    VoxelId::CHISELED_STONE
+                } else if (dx + dz) & 1 == 0 {
+                    VoxelId::STONE_BRICKS
+                } else {
+                    VoxelId::COBBLESTONE
+                };
+                set_inside(chunk, base_x, base_y, base_z, wx, deck_y, wz, deck_mat);
+
+                // Pointed stone arch span centered at dx = -18 (`-20..=-16`)
+                let arch_u = (dx + 18) as f32;
+                let y0 = (col_h - 3).min(SEA_LEVEL - 2).max(base_y);
+                let y1 = (deck_y - 1).min(base_y + CHUNK_SIZE as i64 - 1);
+                for wy in y0..=y1 {
+                    let v = (wy - (SEA_LEVEL - 1)) as f32;
+                    let carved = (-20..=-16).contains(&dx)
+                        && dz.abs() <= 1
+                        && inside_pointed_arch(arch_u, v, 2.2, 1.8, (deck_y - SEA_LEVEL).max(3) as f32);
+                    if !carved {
+                        let mat = if is_edge && wy == deck_y - 1 {
+                            VoxelId::ANCIENT_PILLAR
+                        } else {
+                            abbey_stone(seed, wx, wy, wz, (wy - SEA_LEVEL).max(0))
+                        };
+                        set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                    }
+                }
+
+                // Low stone parapet & warm causeway lamp posts
+                if is_edge && (dx % 3 == 0) {
+                    set_inside(chunk, base_x, base_y, base_z, wx, deck_y + 1, wz, VoxelId::CHISELED_STONE);
+                    if dx == -15 || dx == -21 {
+                        set_inside(chunk, base_x, base_y, base_z, wx, deck_y + 2, wz, VoxelId::LANTERN_WARM);
+                    }
+                }
+            } else {
+                // Graceful wooden lakeside pier floating cleanly above crystal turquoise water!
+                let plank_mat = if is_edge || dx == -34 {
+                    VoxelId::REDWOOD_PLANKS
+                } else if (dx & 1) == 0 {
+                    VoxelId::OAK_PLANKS
+                } else {
+                    VoxelId::BIRCH_PLANKS
+                };
+                set_inside(chunk, base_x, base_y, base_z, wx, deck_y, wz, plank_mat);
+
+                // Timber OAK_LOG pilings driven solidly into the white-sand lakebed every 3 blocks
+                let is_piling = is_edge && (dx == -24 || dx == -27 || dx == -30 || dx == -34);
+                if is_piling {
+                    let y0 = (col_h - 3).max(base_y);
+                    let y1 = (deck_y + 1).min(base_y + CHUNK_SIZE as i64 - 1);
+                    for wy in y0..=y1 {
+                        set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::OAK_LOG);
+                    }
+                    if dx == -34 {
+                        set_inside(chunk, base_x, base_y, base_z, wx, deck_y + 2, wz, VoxelId::OAK_LOG);
+                        set_inside(chunk, base_x, base_y, base_z, wx, deck_y + 3, wz, VoxelId::LANTERN_WARM);
+                    }
+                }
+            }
+        }
+    }
+    // Dockside supply crates waiting on the lakeside landing head
+    set_inside(chunk, base_x, base_y, base_z, cx - 32, pier_y + 1, cz + 2, VoxelId::WOOD_CRATE);
+    set_inside(chunk, base_x, base_y, base_z, cx - 31, pier_y + 1, cz + 2, VoxelId::WOOD_CRATE);
+}
+
+// ---------------------------------------------------------------------------
+// Structure 12: Weathered Mossy Standing-Arch Ruin & Wayshrine (Ref Photo 3!)
+// Compact overgrown stone pointed-arch silhouette nestled across meadows & birch groves.
+// ---------------------------------------------------------------------------
+#[allow(clippy::too_many_arguments)]
+fn stamp_standing_arch_ruin(
+    seed: u64,
+    chunk: &mut Chunk64,
+    base_x: i64,
+    base_y: i64,
+    base_z: i64,
+    cx: i64,
+    cz: i64,
+    along_x: bool,
+) {
+    if base_x + CHUNK_SIZE as i64 <= cx - 7
+        || base_x > cx + 7
+        || base_z + CHUNK_SIZE as i64 <= cz - 7
+        || base_z > cz + 7
+    {
+        return;
+    }
+
+    let ground = evaluate_surface_height(seed, cx, cz);
+    if ground <= SEA_LEVEL + 2 || ground > 148 {
+        return;
+    }
+    let arch_h = 9i64;
+    if base_y > ground + arch_h + 4 || base_y + CHUNK_SIZE as i64 <= ground - 5 {
+        return;
+    }
+
+    // 1. Weathered flagstone hearth / threshold paving (`5×5` worn mossy paving stones)
+    for dz in -3i64..=3 {
+        for dx in -3i64..=3 {
+            if dx.abs() == 3 && dz.abs() == 3 {
+                continue;
+            }
+            let wx = cx + dx;
+            let wz = cz + dz;
+            let wear = hash_f32_2(wx, wz, seed ^ 0xA2C4_1001);
+            if dx.abs().max(dz.abs()) == 3 && wear > 0.52 {
+                continue;
+            }
+            let col_h = evaluate_surface_height(seed, wx, wz);
+            let min_y = (col_h - 3).min(ground - 3);
+            for wy in min_y..=ground {
+                let mat = if wear > 0.56 {
+                    VoxelId::MOSS_STONE
+                } else if wear < 0.22 {
+                    VoxelId::CRACKED_BRICKS
+                } else if (wx + wz) & 1 == 0 {
+                    VoxelId::RUIN_BRICK
+                } else {
+                    VoxelId::STONE_BRICKS
+                };
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+            }
+            // Clear small headroom right inside arch threshold
+            for wy in (ground + 1)..=(ground + 7) {
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::AIR);
+            }
+        }
+    }
+
+    // 2. Standing Pointed Gothic Stone Arch (`u ∈ -3..=3`, thickness `t ∈ -1..=0`, `dy = 1..=9`)
+    for u in -3i64..=3 {
+        for thick in -1i64..=0 {
+            let (wx, wz) = if along_x {
+                (cx + u, cz + thick)
+            } else {
+                (cx + thick, cz + u)
+            };
+            let top_wear = (hash_f32_2(wx, wz, seed ^ 0xA2C4_2002) * 2.6) as i64;
+            let local_top = if u.abs() == 3 {
+                arch_h - top_wear
+            } else {
+                arch_h - (top_wear / 2)
+            };
+            for dy in 1..=local_top {
+                if inside_pointed_arch(u as f32, (dy - 1) as f32, 1.85, 3.0, 5.8) {
+                    continue;
+                }
+                let wy = ground + dy;
+                let w = hash_f32_3(wx, wy, wz, seed ^ 0xA2C4_3003);
+                // Broken weathered notches along the crumbling crown
+                if dy == local_top && u.abs() >= 2 && w > 0.65 {
+                    continue;
+                }
+                let mat = if dy == 1 || (dy == local_top && w > 0.35) {
+                    VoxelId::MOSS_STONE
+                } else if u.abs() == 3 && (dy == 3 || dy == 5) {
+                    VoxelId::ANCIENT_PILLAR
+                } else if dy == 6 && u == 0 {
+                    VoxelId::CHISELED_STONE
+                } else if w < 0.24 {
+                    VoxelId::CRACKED_BRICKS
+                } else if w < 0.56 {
+                    VoxelId::RUIN_BRICK
+                } else {
+                    VoxelId::STONE_BRICKS
+                };
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+            }
+            // Occasional mossy leaf tuft clinging to the ruined arch crown
+            if u.abs() <= 1 && thick == 0 && hash_f32_2(wx, wz, seed ^ 0xA2C4_4004) > 0.45 {
+                set_inside(chunk, base_x, base_y, base_z, wx, ground + local_top + 1, wz, VoxelId::LEAVES_OAK);
+            }
+        }
+    }
+
+    // 3. Tumbled fallen keystone / mossy stone blocks resting nearby + quiet wayshrine lantern
+    let (fx1, fz1) = if along_x { (cx - 4, cz + 2) } else { (cx + 2, cz - 4) };
+    let (fx2, fz2) = if along_x { (cx + 4, cz - 2) } else { (cx - 2, cz + 4) };
+    set_inside(chunk, base_x, base_y, base_z, fx1, ground + 1, fz1, VoxelId::MOSS_STONE);
+    set_inside(chunk, base_x, base_y, base_z, fx1 + 1, ground + 1, fz1, VoxelId::RUIN_BRICK);
+    set_inside(chunk, base_x, base_y, base_z, fx2, ground + 1, fz2, VoxelId::CRACKED_BRICKS);
+    if hash_f32_2(cx, cz, seed ^ 0xA2C4_5005) > 0.35 {
+        let (lx, lz) = if along_x { (cx + 2, cz + 1) } else { (cx + 1, cz + 2) };
+        set_inside(chunk, base_x, base_y, base_z, lx, ground + 1, lz, VoxelId::CHISELED_STONE);
+        set_inside(chunk, base_x, base_y, base_z, lx, ground + 2, lz, VoxelId::LANTERN_WARM);
+    }
 }

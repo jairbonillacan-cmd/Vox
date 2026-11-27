@@ -182,8 +182,8 @@ fn eval_atmosphere_state(
     }
     st.sun_color = sun_col * w_sun_att + lightning_amb * 0.52;
 
-    let sky_hemi_golden = mix(vec3<f32>(0.22, 0.36, 0.70), vec3<f32>(0.22, 0.24, 0.64), is_evening);
-    var sky_hemi_lit = mix(vec3<f32>(0.22, 0.38, 0.72), sky_hemi_golden, golden);
+    let sky_hemi_golden = mix(vec3<f32>(0.21, 0.40, 0.82), vec3<f32>(0.23, 0.26, 0.68), is_evening);
+    var sky_hemi_lit = mix(vec3<f32>(0.20, 0.42, 0.86), sky_hemi_golden, golden);
     sky_hemi_lit = mix(sky_hemi_lit, vec3<f32>(0.42, 0.13, 0.38), deep_sunset * 0.88);
     if weather_kind == WEATHER_OVERCAST || weather_kind == WEATHER_RAIN {
         sky_hemi_lit = mix(sky_hemi_lit, vec3<f32>(0.26, 0.31, 0.38), intensity * 0.72);
@@ -208,8 +208,8 @@ fn eval_atmosphere_state(
     let night_ground_bounce = vec3<f32>(0.016, 0.026, 0.048) * (0.65 + 0.55 * moon_energy);
     st.ground_bounce = mix(night_ground_bounce, ground_bounce_lit, light_energy) + lightning_amb * 0.12;
 
-    var beam_tint = mix(vec3<f32>(0.84, 0.94, 1.02), vec3<f32>(1.48, 0.94, 0.46), golden);
-    beam_tint = mix(beam_tint, vec3<f32>(1.56, 0.56, 0.46), deep_sunset * 0.82);
+    var beam_tint = mix(vec3<f32>(1.18, 1.06, 0.76), vec3<f32>(1.72, 1.08, 0.46), golden);
+    beam_tint = mix(beam_tint, vec3<f32>(1.76, 0.64, 0.44), deep_sunset * 0.82);
     if weather_kind == WEATHER_SANDSTORM {
         beam_tint = mix(beam_tint, vec3<f32>(1.42, 0.96, 0.48), intensity * 0.75);
     } else if weather_kind == WEATHER_SNOW {
@@ -217,6 +217,348 @@ fn eval_atmosphere_state(
     }
     st.beam_tint = beam_tint;
     return st;
+}
+
+fn sky_hash21(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(127.1, 311.7));
+    let d = dot(q, q + vec2<f32>(34.53));
+    return fract(d * (q.x + q.y));
+}
+
+fn sky_hash22(p: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(
+        sky_hash21(p),
+        sky_hash21(p + vec2<f32>(41.3, 19.7)),
+    );
+}
+
+fn sky_noise2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (vec2<f32>(3.0) - 2.0 * f);
+    let a = sky_hash21(i);
+    let b = sky_hash21(i + vec2<f32>(1.0, 0.0));
+    let c = sky_hash21(i + vec2<f32>(0.0, 1.0));
+    let d = sky_hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Analytical high-altitude Mackerel / Altocumulus + Wind-Sheared Cirrus Silk Tapestry (pure ALU, 0 loops, 0 textures).
+fn eval_sky_mackerel_cirrus(
+    dir: vec3<f32>,
+    sun: vec3<f32>,
+    time_sec: f32,
+    wind_strength: f32,
+    day: f32,
+    sky_warm: f32,
+    deep_sunset: f32,
+    night: f32,
+    sun_pos: f32,
+    clear_vis: f32,
+) -> vec4<f32> {
+    if dir.y <= 0.035 || clear_vis <= 0.01 {
+        return vec4<f32>(0.0);
+    }
+
+    // Wide spherical-dome perspective projection: sweeping ribbons converge gracefully toward horizon
+    let inv_h = 1.0 / (dir.y + 0.13);
+    let dome_p = dir.xz * inv_h;
+    let drift = time_sec * 0.0055 * clamp(wind_strength, 0.35, 2.0);
+    let u = dome_p.x * 0.848 + dome_p.y * 0.530 - drift;
+    let v = -dome_p.x * 0.530 + dome_p.y * 0.848 - drift * 0.22;
+
+    let w1 = sky_noise2(vec2<f32>(u * 0.36, v * 0.58) + vec2<f32>(2.4, 5.1)) - 0.5;
+    let w2 = sky_noise2(vec2<f32>(u * 0.82, v * 1.28) + vec2<f32>(8.7, 1.9)) - 0.5;
+    let warp = w1 * 0.88 + w2 * 0.28;
+
+    // Layer A: bold sweeping diagonal wind-sheared cirrus silk ribbons radiating across the cobalt dome (Photos 1, 3, 4!)
+    let c_base = sky_noise2(vec2<f32>(u * 0.30 + warp * 0.28, v * 3.10 + warp * 1.05));
+    let c_fine = sky_noise2(vec2<f32>(u * 0.88 - warp * 0.20, v * 7.40 + warp * 1.65) + vec2<f32>(4.3, 9.1));
+    let c_env = sky_noise2(vec2<f32>(u * 0.20, v * 0.72) + vec2<f32>(11.2, 3.7));
+    let cirrus_horizon = smoothstep(0.035, 0.135, dir.y);
+    let cirrus_field = (c_base * 0.62 + c_fine * 0.38) * (0.68 + 0.46 * c_env);
+    let cirrus_soft = smoothstep(0.44, 0.80, cirrus_field) * 0.56 * cirrus_horizon;
+    let silk_ridge = 1.0 - abs(c_base * 2.0 - 1.0);
+    let silk_fine = 1.0 - abs(c_fine * 2.0 - 1.0);
+    let silk_streak = (pow(clamp(silk_ridge, 0.0, 1.0), 2.4) * 0.65 + pow(clamp(silk_fine, 0.0, 1.0), 3.0) * 0.35)
+        * smoothstep(0.28, 0.68, c_env) * 0.72 * cirrus_horizon;
+    let layer_a = clamp(cirrus_soft + silk_streak, 0.0, 0.84);
+
+    // Layer B: vivid dense bright-white speckled mackerel / altocumulus puff bands (3 zero-clip lattices, 0 loops!)
+    let band_wave = sky_noise2(vec2<f32>(u * 0.36 + warp * 0.32, v * 1.45 + warp * 0.78) + vec2<f32>(17.4, 6.2));
+    let band_break = sky_noise2(vec2<f32>(u * 0.78 - v * 0.25, v * 0.82 + u * 0.20) + vec2<f32>(3.8, 14.9));
+    let mackerel_env = smoothstep(0.32, 0.68, band_wave * 0.64 + band_break * 0.36);
+
+    // Lattice 1: bold elliptical mackerel cloudlets
+    let g1 = vec2<f32>(u * 4.8 + warp * 0.95, v * 9.8 + warp * 1.95);
+    let i1 = floor(g1);
+    let f1 = fract(g1);
+    let r1 = sky_hash22(i1);
+    let occ1 = sky_hash21(i1 + vec2<f32>(31.7, 17.3));
+    let c1 = vec2<f32>(0.30) + r1 * 0.40;
+    let rad1 = (0.18 + 0.12 * fract(occ1 * 7.13)) * (0.62 + 0.38 * mackerel_env);
+    let df1 = f1 - c1;
+    let d1 = length(df1 * vec2<f32>(0.86, 1.16));
+    let p1 = (1.0 - smoothstep(rad1 * 0.54, rad1, d1))
+        * smoothstep(0.14, 0.42, occ1 * (0.50 + 0.82 * mackerel_env));
+
+    // Lattice 2: staggered mid altocumulus flock
+    let g2 = vec2<f32>(u * 6.9 - warp * 0.80, v * 13.6 + warp * 1.60) + vec2<f32>(5.43, 2.71);
+    let i2 = floor(g2);
+    let f2 = fract(g2);
+    let r2 = sky_hash22(i2 + vec2<f32>(19.1, 43.7));
+    let occ2 = sky_hash21(i2 + vec2<f32>(53.2, 11.9));
+    let c2 = vec2<f32>(0.30) + r2 * 0.40;
+    let rad2 = (0.17 + 0.13 * fract(occ2 * 5.71)) * (0.58 + 0.42 * mackerel_env);
+    let df2 = f2 - c2;
+    let d2 = length(df2 * vec2<f32>(0.88, 1.14));
+    let p2 = (1.0 - smoothstep(rad2 * 0.52, rad2, d2))
+        * smoothstep(0.16, 0.44, occ2 * (0.48 + 0.84 * mackerel_env));
+
+    // Lattice 3: crisp fine speckled mackerel flecks (anti-aliased above horizon)
+    let fine_aa = smoothstep(0.08, 0.24, dir.y);
+    let g3 = vec2<f32>(u * 10.6 + warp * 1.25, v * 20.5 - warp * 1.45) + vec2<f32>(11.17, 7.63);
+    let i3 = floor(g3);
+    let f3 = fract(g3);
+    let r3 = sky_hash22(i3 + vec2<f32>(7.3, 61.9));
+    let occ3 = sky_hash21(i3 + vec2<f32>(29.4, 83.1));
+    let c3 = vec2<f32>(0.30) + r3 * 0.40;
+    let rad3 = (0.16 + 0.13 * fract(occ3 * 6.37)) * (0.54 + 0.46 * mackerel_env);
+    let df3 = f3 - c3;
+    let d3 = length(df3 * vec2<f32>(0.90, 1.12));
+    let p3 = (1.0 - smoothstep(rad3 * 0.48, rad3, d3))
+        * smoothstep(0.18, 0.46, occ3 * (0.45 + 0.85 * mackerel_env)) * fine_aa;
+
+    let mack_aa = smoothstep(0.045, 0.17, dir.y);
+    let p12 = max(p1, p2 * 0.96);
+    let p_comb = max(p12, p3 * 0.90);
+    let band_gate = smoothstep(0.08, 0.38, mackerel_env);
+    let layer_b = clamp(p_comb * band_gate * mack_aa, 0.0, 0.97);
+
+    let total_a = clamp(layer_a + layer_b * (1.0 - layer_a * 0.25), 0.0, 0.97) * clear_vis;
+    if total_a <= 0.002 {
+        return vec4<f32>(0.0);
+    }
+
+    // Per-cloudlet sun-facing highlight vs clean cerulean-sky underside
+    let sun_w = vec2<f32>(sun.x * 0.848 + sun.z * 0.530, -sun.x * 0.530 + sun.z * 0.848);
+    let sun_w_dir = sun_w / max(length(sun_w), 0.01);
+    let puff_off12 = select(df2, df1, p1 >= p2 * 0.96);
+    let puff_off = select(df3, puff_off12, p12 >= p3 * 0.90);
+    let puff_shade = clamp(0.64 + dot(puff_off, sun_w_dir) * 1.45, 0.22, 1.0);
+
+    let twilight_energy = max(day, deep_sunset * 0.80);
+    let sun_silver = pow(sun_pos, 7.0) * 0.72 + pow(sun_pos, 2.2) * 0.26;
+
+    // AgX-calibrated bright pure white overhead clouds popping vividly off deep cobalt sky
+    let lit_day = vec3<f32>(3.35, 3.40, 3.55) + vec3<f32>(1.05, 0.82, 0.46) * sun_silver;
+    let lit_golden = vec3<f32>(3.45, 2.28, 1.38) + vec3<f32>(1.15, 0.64, 0.28) * sun_silver;
+    let lit_sunset = vec3<f32>(2.95, 1.08, 0.64) + vec3<f32>(0.85, 0.35, 0.22) * sun_silver;
+    var cloud_lit = mix(lit_day, lit_golden, sky_warm * 0.82);
+    cloud_lit = mix(cloud_lit, lit_sunset, deep_sunset * 0.85);
+
+    let sh_day = vec3<f32>(1.08, 1.34, 1.98);
+    let sh_golden = vec3<f32>(0.92, 0.86, 1.36);
+    let sh_sunset = vec3<f32>(0.48, 0.24, 0.56);
+    var cloud_sh = mix(sh_day, sh_golden, sky_warm * 0.78);
+    cloud_sh = mix(cloud_sh, sh_sunset, deep_sunset * 0.85);
+
+    // Strictly dark indigo silhouettes at midnight (ZERO glow leak!)
+    let night_sil = vec3<f32>(0.008, 0.014, 0.034);
+    let moon_dir = normalize(-sun);
+    let moon_rim = pow(max(dot(dir, moon_dir), 0.0), 10.0) * 0.042 * night;
+    cloud_lit = mix(night_sil + vec3<f32>(0.020, 0.028, 0.056) * moon_rim, cloud_lit, twilight_energy);
+    cloud_sh = mix(night_sil * 0.65, cloud_sh, twilight_energy);
+
+    let cirrus_col = mix(cloud_sh, cloud_lit, 0.82);
+    let mackerel_col = mix(cloud_sh, cloud_lit * 1.06, puff_shade);
+    let col = mix(cirrus_col, mackerel_col, clamp(layer_b / max(layer_a + layer_b, 1e-4), 0.0, 1.0));
+    return vec4<f32>(col, total_a);
+}
+
+// Evaluates one seamless 360° sculpted multi-turret cumulus tier (pure ALU, crisp vertical/cauliflower silhouettes!).
+// Returns vec4(alpha, lit_t, top_rim, h_rel).
+fn eval_cumulus_tier(
+    u_az: f32,
+    dir_y: f32,
+    az_v: vec2<f32>,
+    sun_tang: f32,
+    bank_env: f32,
+    columns: f32,
+    phase: f32,
+    max_height: f32,
+    min_occ: f32,
+    base_mask: f32,
+    salt: vec2<f32>,
+) -> vec4<f32> {
+    let sec_f = fract(u_az + phase) * columns;
+    let s_idx = floor(sec_f);
+    let s_f = fract(sec_f);
+    let col_ang = (s_idx + 0.5) * (6.2831853 / columns);
+    let col_v = vec2<f32>(cos(col_ang), sin(col_ang));
+
+    let rnd_h = sky_hash21(col_v * 17.3 + salt);
+    let rnd_s = sky_hash21(col_v * 31.1 + salt.yx + vec2<f32>(5.2, 9.7));
+    let col_active = smoothstep(min_occ, min_occ + 0.16, rnd_h * 0.55 + bank_env * 0.65);
+    if col_active <= 0.01 {
+        return vec4<f32>(0.0);
+    }
+
+    // Steep sculpted vertical flanks + plump rounded cauliflower crown descending cleanly to 0 at column boundary (zero vertical cracks!)
+    let dx = abs(s_f * 2.0 - 1.0);
+    let wall_cap = sqrt(max(1.0 - pow(min(dx, 1.0), 3.6), 0.0));
+    let tower_spike = pow(rnd_h, 1.35) * (0.45 + 0.55 * rnd_s);
+    let puff_edge = sky_noise2(vec2<f32>(az_v.x * (columns * 0.72) + dir_y * 16.0, az_v.y * (columns * 0.72) - dir_y * 13.0) + salt);
+    let cap_height = bank_env * col_active * max_height * (0.38 + 0.62 * tower_spike) * wall_cap;
+    let eff_top = cap_height + (puff_edge - 0.5) * 0.016 * bank_env * col_active * wall_cap;
+    if eff_top <= 0.006 {
+        return vec4<f32>(0.0);
+    }
+
+    // Razor-crisp sculpted cloud silhouette (~0.006 rad AA edge, zero blurry fog smear!)
+    let top_mask = 1.0 - smoothstep(eff_top - 0.0042, eff_top + 0.0022, dir_y);
+    let alpha = top_mask * base_mask;
+    if alpha <= 0.002 {
+        return vec4<f32>(0.0);
+    }
+
+    let h_rel = clamp((dir_y - 0.010) / max(eff_top - 0.010, 0.025), 0.0, 1.0);
+    let horiz_n = s_f * 2.0 - 1.0;
+    let face_sun = clamp(0.46 + horiz_n * sun_tang * 0.78, 0.0, 1.0);
+    let top_rim = smoothstep(0.56, 0.96, h_rel);
+    let raw_lit = h_rel * 0.44 + face_sun * 0.42 + (puff_edge - 0.42) * 0.28 + top_rim * 0.22;
+    // Crisp sculpted sun-vs-shadow contrast on towering lobes
+    let lit_t = smoothstep(0.18, 0.84, clamp(raw_lit, 0.0, 1.0));
+    return vec4<f32>(alpha, lit_t, top_rim, h_rel);
+}
+
+// Distant sculpted towering sun-lit horizon cumulus clusters with genuine open blue sky gaps (Photo 2 & Video 00:20-00:29!).
+fn eval_horizon_cumulus(
+    dir: vec3<f32>,
+    sun: vec3<f32>,
+    time_sec: f32,
+    wind_strength: f32,
+    day: f32,
+    golden: f32,
+    deep_sunset: f32,
+    night: f32,
+    sun_pos: f32,
+    clear_vis: f32,
+) -> vec4<f32> {
+    if dir.y <= 0.004 || dir.y >= 0.27 || clear_vis <= 0.01 {
+        return vec4<f32>(0.0);
+    }
+
+    let az = atan2(dir.x, dir.z) + time_sec * 0.0018 * clamp(wind_strength, 0.35, 2.0);
+    let ca = cos(az);
+    let sa = sin(az);
+    let az_v = vec2<f32>(ca, sa);
+
+    // Zero hard floor: distinct dramatic cumulus banks separated cleanly by pure open azure sky gaps!
+    let cluster_macro = sky_noise2(az_v * 2.15 + vec2<f32>(2.3, 5.7));
+    let cluster_sub = sky_noise2(az_v * 4.30 + vec2<f32>(9.1, 3.4));
+    let bank_env = smoothstep(0.36, 0.72, cluster_macro * 0.74 + cluster_sub * 0.26);
+    if bank_env <= 0.01 {
+        return vec4<f32>(0.0);
+    }
+
+    let u_az = fract(az * 0.15915494 + 0.5);
+    let sun_tang = dot(vec3<f32>(ca, 0.0, -sa), sun);
+    let base_mask = smoothstep(0.004, 0.022, dir.y);
+
+    // Tier 1: Tall towering sunlit thunderhead chimneys (up to dir.y ~ 0.23)
+    let t_tall = eval_cumulus_tier(
+        u_az,
+        dir.y,
+        az_v,
+        sun_tang,
+        bank_env,
+        22.0,
+        0.0,
+        0.215,
+        0.42,
+        base_mask,
+        vec2<f32>(3.7, 11.4),
+    );
+    // Tier 2: Broad mid billowing cumulus lobes flanking the tall towers
+    let t_mid = eval_cumulus_tier(
+        u_az,
+        dir.y,
+        az_v,
+        sun_tang,
+        bank_env,
+        30.0,
+        0.37,
+        0.145,
+        0.26,
+        base_mask,
+        vec2<f32>(14.2, 6.8),
+    );
+    // Tier 3: Foreground crisp lower cumulus shelves & sunlit cream puffs
+    let t_low = eval_cumulus_tier(
+        u_az,
+        dir.y,
+        az_v,
+        sun_tang,
+        bank_env,
+        42.0,
+        0.69,
+        0.092,
+        0.20,
+        base_mask,
+        vec2<f32>(23.9, 17.5),
+    );
+
+    let a_back = t_tall.x;
+    let a_mid = t_mid.x;
+    let a_front = t_low.x;
+    let alpha = clamp(max(a_back, max(a_mid, a_front)), 0.0, 0.98) * clear_vis;
+    if alpha <= 0.002 {
+        return vec4<f32>(0.0);
+    }
+
+    let twilight_energy = max(day, deep_sunset * 0.80);
+    let cum_warm = clamp(golden * 0.72 + pow(sun_pos, 1.8) * 0.35, 0.0, 1.0);
+
+    // AgX-calibrated Photo 2 palette: glowing warm sunlit cream-and-peach tops vs crisp cool periwinkle-lavender shadows
+    let top_day = vec3<f32>(2.95, 2.74, 2.38);
+    let top_golden = vec3<f32>(3.65, 2.30, 1.32);
+    let top_sunset = vec3<f32>(3.15, 1.22, 0.68);
+    var cum_top = mix(top_day, top_golden, cum_warm * 0.80);
+    cum_top = mix(cum_top, top_sunset, deep_sunset * 0.85);
+
+    let base_day = vec3<f32>(0.42, 0.58, 1.18);
+    let base_golden = vec3<f32>(0.50, 0.52, 1.06);
+    let base_sunset = vec3<f32>(0.44, 0.22, 0.56);
+    var cum_base = mix(base_day, base_golden, cum_warm * 0.75);
+    cum_base = mix(cum_base, base_sunset, deep_sunset * 0.85);
+
+    // Midnight darkening (zero bright horizon cloud leak at night!)
+    let night_top = vec3<f32>(0.011, 0.018, 0.042);
+    let night_base = vec3<f32>(0.006, 0.010, 0.025);
+    let moon_dir = normalize(-sun);
+    let moon_rim = pow(max(dot(dir, moon_dir), 0.0), 8.0) * 0.036 * night;
+    cum_top = mix(night_top + vec3<f32>(0.022, 0.032, 0.062) * moon_rim, cum_top, twilight_energy);
+    cum_base = mix(night_base, cum_base, twilight_energy);
+
+    // Composite back -> mid -> front tiers with crisp sunlit crown rims against shaded rear towers
+    var col = mix(cum_base, cum_top, t_tall.y);
+    var top_rim = t_tall.z;
+    if a_mid > 0.01 {
+        let mid_col = mix(cum_base * 0.94, cum_top * 1.04, t_mid.y);
+        col = mix(col, mid_col, a_mid);
+        top_rim = mix(top_rim, t_mid.z, a_mid);
+    }
+    if a_front > 0.01 {
+        let low_col = mix(cum_base * 0.88, cum_top * 1.08, t_low.y);
+        col = mix(col, low_col, a_front);
+        top_rim = mix(top_rim, t_low.z, a_front);
+    }
+
+    let rim_glow = (pow(sun_pos, 6.0) * 0.65 + pow(sun_pos, 2.2) * 0.24) * (0.30 + 0.70 * top_rim) * twilight_energy;
+    let rim_col = mix(vec3<f32>(1.65, 1.32, 0.84), vec3<f32>(2.35, 1.24, 0.56), max(cum_warm, deep_sunset * 0.8));
+    col += rim_col * rim_glow;
+    return vec4<f32>(col, alpha);
 }
 
 fn eval_stars_and_aurora(dir: vec3<f32>, night_factor: f32, time_sec: f32) -> vec3<f32> {
@@ -415,57 +757,63 @@ fn eval_sky_hdr(
     let is_evening = smoothstep(0.15, -0.25, sun.x);
     let day = smoothstep(-0.14, 0.24, sun_elev);
     let golden = exp(-abs(sun_elev - 0.18) * 4.4);
+    // Tighter low-horizon sunrise/sunset warmth so mid-morning & daylight stay pure vivid cobalt-cerulean (Photos 1-4!)
+    let sky_warm = exp(-abs(sun_elev - 0.10) * 6.4);
     let deep_sunset = exp(-pow((sun_elev + 0.08) / 0.17, 2.0)) * (0.45 + 0.55 * is_evening);
     let night = 1.0 - smoothstep(-0.28, -0.02, sun_elev);
 
-    let zenith_day = vec3<f32>(0.036, 0.21, 0.80);
-    let zenith_golden = mix(vec3<f32>(0.034, 0.19, 0.72), vec3<f32>(0.085, 0.11, 0.48), is_evening * 0.65);
+    // AgX-calibrated vivid luminous cobalt-cerulean daytime sky (Photos 1-4!)
+    let zenith_day = vec3<f32>(0.022, 0.22, 1.48);
+    let zenith_golden = mix(vec3<f32>(0.026, 0.21, 1.34), vec3<f32>(0.075, 0.12, 0.62), is_evening * 0.68);
     let zenith_sunset = vec3<f32>(0.44, 0.095, 0.32);
     let zenith_night = vec3<f32>(0.005, 0.011, 0.034);
     var zenith = mix(zenith_night, zenith_day, day);
-    zenith = mix(zenith, zenith_golden, golden * 0.60);
+    zenith = mix(zenith, zenith_golden, sky_warm * 0.64);
     zenith = mix(zenith, zenith_sunset, deep_sunset * 0.84);
 
-    let horizon_day = vec3<f32>(0.42, 0.68, 0.96);
-    let horizon_golden_cool = mix(vec3<f32>(0.32, 0.52, 0.84), vec3<f32>(0.44, 0.32, 0.66), is_evening * 0.62);
+    let horizon_day = vec3<f32>(0.22, 0.56, 1.24);
+    let horizon_golden_cool = mix(vec3<f32>(0.22, 0.52, 1.18), vec3<f32>(0.42, 0.28, 0.72), is_evening * 0.68);
     let horizon_sunset_rose = vec3<f32>(1.18, 0.24, 0.44);
     let horizon_night = vec3<f32>(0.018, 0.032, 0.072);
     var horizon = mix(horizon_night, horizon_day, day);
-    horizon = mix(horizon, horizon_golden_cool, golden * 0.58);
+    horizon = mix(horizon, horizon_golden_cool, sky_warm * 0.60);
     horizon = mix(horizon, horizon_sunset_rose, deep_sunset * 0.88);
 
     let dir_xz = normalize(vec2<f32>(dir.x, dir.z) + vec2<f32>(1e-5, 0.0));
     let sun_xz = normalize(vec2<f32>(sun.x, sun.z) + vec2<f32>(1e-5, 0.0));
     let sun_hemi = smoothstep(-0.22, 0.86, dot(dir_xz, sun_xz));
 
-    let warm_golden = mix(vec3<f32>(1.78, 0.86, 0.34), vec3<f32>(1.88, 0.68, 0.36), is_evening);
-    horizon = mix(horizon, warm_golden, golden * sun_hemi * 0.84);
+    let warm_golden = mix(vec3<f32>(1.68, 0.88, 0.36), vec3<f32>(1.88, 0.68, 0.34), is_evening);
+    horizon = mix(horizon, warm_golden, sky_warm * sun_hemi * 0.76);
     horizon = mix(horizon, vec3<f32>(2.15, 0.62, 0.28), deep_sunset * sun_hemi * 0.78);
 
     let up = clamp(dir.y, 0.0, 1.0);
-    var rayleigh = mix(horizon, zenith, pow(up, 0.48));
+    var rayleigh = mix(horizon, zenith, pow(up, 0.36));
 
-    let low_band = exp(-up * 4.8) * (golden * 0.65 + deep_sunset * 0.90) * (0.24 + 0.76 * sun_hemi);
-    let band_col = mix(vec3<f32>(1.26, 0.56, 0.20), vec3<f32>(1.52, 0.36, 0.44), deep_sunset);
-    rayleigh += band_col * low_band * 0.52;
+    let low_band = exp(-up * 6.2) * (sky_warm * 0.58 + deep_sunset * 0.90) * (0.18 + 0.82 * sun_hemi);
+    let band_col = mix(vec3<f32>(1.24, 0.58, 0.22), vec3<f32>(1.52, 0.36, 0.44), deep_sunset);
+    rayleigh += band_col * low_band * 0.46;
 
     let clear_disc_mask = 1.0 - clamp(weather_intensity * select(0.95, 0.0, weather_kind == WEATHER_CLEAR), 0.0, 0.95);
     let sun_cos = clamp(dot(dir, sun), -1.0, 1.0);
     let sun_pos = max(sun_cos, 0.0);
     let sun_vis_power = max(day, deep_sunset * 0.62) * weather_dim_factor(weather_kind, weather_intensity);
-    let mie_wide = (hg_phase(sun_cos, 0.68) * 0.62 + hg_phase(sun_cos, 0.30) * 0.38)
-        * (0.22 + golden * 0.72 + deep_sunset * 0.65) * sun_vis_power;
-    let mie_tight = pow(sun_pos, 140.0) * (1.20 + golden * 1.15) * day * clear_disc_mask;
+    // Keep wide Mie scatter crisp & directional so daytime sky never washes dusty beige
+    let mie_wide = (hg_phase(sun_cos, 0.76) * 0.68 + hg_phase(sun_cos, 0.34) * 0.24)
+        * (0.12 + sky_warm * 0.62 + deep_sunset * 0.65) * sun_vis_power;
+    let mie_aureole = pow(sun_pos, 38.0) * (0.42 + sky_warm * 0.58) * day * clear_disc_mask;
+    let mie_corona = pow(sun_pos, 260.0) * (2.40 + golden * 1.25) * day * clear_disc_mask;
     let sun_disc = select(
         0.0,
-        smoothstep(0.9990, 0.99968, sun_pos) * 7.2 * smoothstep(-0.02, 0.08, sun_elev) * clear_disc_mask,
+        smoothstep(0.99915, 0.99972, sun_pos) * 10.5 * smoothstep(-0.02, 0.08, sun_elev) * clear_disc_mask,
         include_stars_and_disc
     );
     let sun_tint = mix(
-        mix(vec3<f32>(1.08, 0.96, 0.84), vec3<f32>(1.62, 0.74, 0.32), golden),
-        vec3<f32>(1.92, 0.52, 0.34),
+        mix(vec3<f32>(1.18, 1.06, 0.90), vec3<f32>(1.72, 0.84, 0.36), sky_warm),
+        vec3<f32>(1.96, 0.54, 0.34),
         deep_sunset * 0.75
     );
+    let core_white_gold = mix(vec3<f32>(1.40, 1.32, 1.16), vec3<f32>(1.82, 1.28, 0.74), max(sky_warm, deep_sunset * 0.75));
 
     var moon_col = vec3<f32>(0.0);
     if include_stars_and_disc {
@@ -476,10 +824,66 @@ fn eval_sky_hdr(
         moon_col = vec3<f32>(0.78, 0.86, 1.0) * (moon_glow + moon_disc);
     }
 
-    var color = rayleigh + sun_tint * (mie_wide + mie_tight + sun_disc) + moon_col;
+    var color = rayleigh + sun_tint * (mie_wide + mie_aureole) + moon_col;
+    var star_occl = 0.0;
+    var sun_cloud_trans = 1.0;
     if include_stars_and_disc {
-        color += eval_stars_and_aurora(dir, night * clear_disc_mask, time_sec);
+        // Blend out clear-sky mackerel/cirrus & towering cumulus cleanly during heavy overcast/storm/sandstorm
+        var cloud_sky_vis = 1.0;
+        if weather_kind == WEATHER_OVERCAST || weather_kind == WEATHER_RAIN
+            || weather_kind == WEATHER_THUNDERSTORM || weather_kind == WEATHER_SANDSTORM
+        {
+            cloud_sky_vis = 1.0 - smoothstep(0.08, 0.78, weather_intensity);
+        } else if weather_kind == WEATHER_SNOW {
+            cloud_sky_vis = 1.0 - weather_intensity * 0.65;
+        }
+
+        let wind_str = clamp(env_params.y, 0.25, 2.0);
+        let hor_cumulus = eval_horizon_cumulus(
+            dir,
+            sun,
+            time_sec,
+            wind_str,
+            day,
+            golden,
+            deep_sunset,
+            night,
+            sun_pos,
+            cloud_sky_vis,
+        );
+
+        // Skip upper dome mackerel/cirrus if completely occluded by dense horizon cumulus
+        if hor_cumulus.a < 0.96 && dir.y > 0.035 && cloud_sky_vis > 0.01 {
+            let tapestry = eval_sky_mackerel_cirrus(
+                dir,
+                sun,
+                time_sec,
+                wind_str,
+                day,
+                sky_warm,
+                deep_sunset,
+                night,
+                sun_pos,
+                cloud_sky_vis,
+            );
+            color = mix(color, tapestry.rgb, tapestry.a);
+            star_occl = max(star_occl, tapestry.a * 0.85);
+            // Sun core blazes vividly through thin high-altitude cirrus/mackerel wisps (Photos 1 & 3!)
+            sun_cloud_trans *= 1.0 - tapestry.a * 0.35;
+        }
+
+        if hor_cumulus.a > 0.002 {
+            // Subtle atmospheric aerial blend restricted to the very lowest horizon base (zero muddying!)
+            let base_haze = (1.0 - smoothstep(0.008, 0.065, dir.y)) * 0.16;
+            let cum_col = mix(hor_cumulus.rgb, horizon, base_haze);
+            color = mix(color, cum_col, hor_cumulus.a);
+            star_occl = max(star_occl, hor_cumulus.a * 0.95);
+            sun_cloud_trans *= 1.0 - hor_cumulus.a * 0.92;
+        }
+
+        color += eval_stars_and_aurora(dir, night * clear_disc_mask, time_sec) * (1.0 - star_occl);
     }
+    color += core_white_gold * (mie_corona + sun_disc) * sun_cloud_trans;
 
     let below_h = smoothstep(0.0, -0.24, dir.y);
     let ground_haze = mix(horizon * 0.62, vec3<f32>(0.016, 0.026, 0.050), night);
@@ -753,15 +1157,23 @@ fn apply_unified_fog(
 
             let eff_sun = normalize(vec3<f32>(sun.x, max(sun.y, 0.11), sun.z));
             let sun_cos = clamp(dot(view_dir, eff_sun), -1.0, 1.0);
-            let mie_shaft = (hg_phase(sun_cos, 0.70) * 0.54 + hg_phase(sun_cos, 0.30) * 0.30)
+            let sun_forward = pow(max(sun_cos, 0.0), 2.2);
+            let mie_shaft = (hg_phase(sun_cos, 0.74) * 0.68 + hg_phase(sun_cos, 0.34) * 0.34)
                 * light_energy * weather_dim_factor(weather_kind, weather_intensity);
 
-            let cool_mist_day = vec3<f32>(0.34, 0.52, 0.80);
-            let cool_mist_golden = mix(vec3<f32>(0.30, 0.46, 0.76), vec3<f32>(0.40, 0.32, 0.62), is_evening * 0.65);
+            let cool_mist_day = vec3<f32>(0.36, 0.56, 0.86);
+            let cool_mist_golden = mix(vec3<f32>(0.34, 0.52, 0.82), vec3<f32>(0.42, 0.34, 0.66), is_evening * 0.62);
             let mist_sunset = vec3<f32>(0.82, 0.24, 0.46);
             var valley_mist_col = mix(vec3<f32>(0.015, 0.026, 0.058), cool_mist_day, day);
-            valley_mist_col = mix(valley_mist_col, cool_mist_golden, golden * 0.55);
+            valley_mist_col = mix(valley_mist_col, cool_mist_golden, golden * 0.52);
             valley_mist_col = mix(valley_mist_col, mist_sunset, deep_sunset * 0.84);
+            // Warm sunlit honey-gold forest mist in sunward valleys while anti-sun stays crisp cobalt-blue
+            let honey_valley = mix(vec3<f32>(0.96, 0.84, 0.58), vec3<f32>(1.48, 0.94, 0.46), golden) * day;
+            valley_mist_col = mix(
+                valley_mist_col,
+                honey_valley,
+                sun_forward * (0.28 + golden * 0.34) * weather_dim_factor(weather_kind, weather_intensity)
+            );
 
             // Tint aerial mist by active weather (keep storm mist brooding slate-indigo with localized flash scatter)
             if weather_kind == WEATHER_SANDSTORM {
@@ -781,17 +1193,20 @@ fn apply_unified_fog(
             }
 
             let golden_shaft_col = mix(
-                mix(vec3<f32>(1.16, 0.98, 0.80), vec3<f32>(1.88, 0.90, 0.36), golden),
-                vec3<f32>(2.04, 0.58, 0.38),
+                mix(vec3<f32>(1.42, 1.14, 0.66), vec3<f32>(2.05, 1.08, 0.42), golden),
+                vec3<f32>(2.08, 0.62, 0.38),
                 deep_sunset * 0.78
             );
             let aerial_col = mix(
-                valley_mist_col + golden_shaft_col * mie_shaft * (0.20 + golden * 0.72 + deep_sunset * 0.62),
+                valley_mist_col + golden_shaft_col * mie_shaft * (0.28 + golden * 0.76 + deep_sunset * 0.62),
                 cavern_haze_col,
                 underground
             );
 
-            aerial_t *= air_open;
+            // Crisp contrast guard: suppress milky veil inside shadowed interiors/canopy caves while keeping sunlit valleys airy
+            let open_gate = smoothstep(0.14, 0.74, air_open);
+            let near_ramp = smoothstep(16.0, 38.0, dist);
+            aerial_t *= open_gate * near_ramp;
             final_hdr = mix(final_hdr, aerial_col, clamp(aerial_t, 0.0, mist_cap));
         }
     }

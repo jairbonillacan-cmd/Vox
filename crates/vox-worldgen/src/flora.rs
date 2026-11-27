@@ -8,25 +8,33 @@ use vox_core::BiomeId;
 use vox_voxel::{CHUNK_SIZE, Chunk64, VoxelId};
 
 use crate::SEA_LEVEL;
-use crate::biomes::{ColumnSample, evaluate_column, evaluate_surface_height, palette_for_biome};
-use crate::noise::{hash_f32_2, hash_f32_3, lerp, simplex_2d};
+use crate::biomes::{
+    ColumnSample, SPAWN_CRATER_LAKE_ISLETS, evaluate_column, evaluate_surface_height,
+    palette_for_biome,
+};
+use crate::noise::{fbm_2d, hash_f32_2, hash_f32_3, lerp, simplex_2d};
 use crate::structures::is_in_structure_clearing;
+
+/// Guaranteed Hero Gnarled Ancient Oak & lush fern/bluebell clearing near Overworld spawn.
+pub const SPAWN_ELDER_GROVE_POS: [i64; 2] = [-54, 46];
+/// Companion Hero Pale-Bark Gnarled Elder Birch framing the sunlit fern clearing beside `SPAWN_ELDER_GROVE_POS`.
+pub const SPAWN_ELDER_BIRCH_POS: [i64; 2] = [-64, 34];
 
 /// Conservative maximum flora height above terrain surface for fast empty-sky chunk culling.
 #[inline]
 pub const fn max_flora_height_for_biome(biome: BiomeId) -> i64 {
     match biome {
-        BiomeId::AncientRedwoodCanopy => 68,
+        BiomeId::AncientRedwoodCanopy => 72,
         BiomeId::FrozenIceSpires => 54,
-        BiomeId::LushMossyJungle => 42,
-        BiomeId::MistyPineTaiga | BiomeId::AlpineSnowPeaks | BiomeId::ShatteredSkyPillars => 36,
+        BiomeId::LushMossyJungle => 46,
         BiomeId::BirchWhisperForest
         | BiomeId::GoldenAutumnWoodland
-        | BiomeId::AncientAqueductValley => 34,
+        | BiomeId::AncientAqueductValley => 44,
+        BiomeId::MistyPineTaiga | BiomeId::AlpineSnowPeaks | BiomeId::ShatteredSkyPillars => 42,
+        BiomeId::LavenderHighlandMeadows => 36,
+        BiomeId::CherryBlossomSanctuary => 34,
         BiomeId::BioluminescentMushroomForest | BiomeId::BioluminescentAbyssGrotto => 32,
-        BiomeId::EmeraldBambooValley
-        | BiomeId::SunkenCypressSwamp
-        | BiomeId::CherryBlossomSanctuary => 30,
+        BiomeId::EmeraldBambooValley | BiomeId::SunkenCypressSwamp => 30,
         _ => 24,
     }
 }
@@ -324,13 +332,147 @@ pub fn stamp_flora_in_chunk(
 ) {
     stamp_standard_grid(seed, chunk, base_x, base_y, base_z);
     stamp_giant_grid(seed, chunk, base_x, base_y, base_z);
+    stamp_guaranteed_scenic_trees(seed, chunk, base_x, base_y, base_z);
     stamp_groundcover(seed, chunk, base_x, base_y, base_z, columns);
 }
 
-/// Standard jittered-grid flora pass (`CELL = 9`, `MARGIN = 11` -> branching limbs up to radius 10 never clip!).
+/// Checks whether `(wx, wz)` falls inside the open fern-clearing halo around the guaranteed Hero
+/// Gnarled Ancient Oak / Pale Elder Birch pair or immediate Overworld spawn vista.
+#[inline]
+fn is_in_hero_clearing(wx: i64, wz: i64) -> bool {
+    let dx1 = wx - SPAWN_ELDER_GROVE_POS[0];
+    let dz1 = wz - SPAWN_ELDER_GROVE_POS[1];
+    if dx1 * dx1 + dz1 * dz1 <= 11 * 11 {
+        return true;
+    }
+    let dx2 = wx - SPAWN_ELDER_BIRCH_POS[0];
+    let dz2 = wz - SPAWN_ELDER_BIRCH_POS[1];
+    if dx2 * dx2 + dz2 * dz2 <= 10 * 10 {
+        return true;
+    }
+    // Keep immediate spawn standing glade (-34, 42) open for sunlit sightlines
+    let sdx = wx + 34;
+    let sdz = wz - 42;
+    sdx * sdx + sdz * sdz <= 6 * 6
+}
+
+/// Stamps guaranteed iconic hero trees in the Spawn Valley:
+/// 1. Monumental Gnarled Ancient Oak (`SPAWN_ELDER_GROVE_POS = [-54, 46]`)
+/// 2. Companion Pale-Bark Gnarled Elder Birch (`SPAWN_ELDER_BIRCH_POS = [-64, 34]`)
+/// 3. Picturesque wooded islet trees crowning the two Amphitheater Crater Lake islets!
+fn stamp_guaranteed_scenic_trees(
+    seed: u64,
+    chunk: &mut Chunk64,
+    base_x: i64,
+    base_y: i64,
+    base_z: i64,
+) {
+    let chunk_max_x = base_x + CHUNK_SIZE as i64;
+    let chunk_max_z = base_z + CHUNK_SIZE as i64;
+
+    // 1. Hero Gnarled Ancient Oak (dark oak bark, 6 dramatic bare sweeping boughs, chartreuse-emerald cloud canopy)
+    let [ox, oz] = SPAWN_ELDER_GROVE_POS;
+    if ox + 20 >= base_x && ox - 20 < chunk_max_x && oz + 20 >= base_z && oz - 20 < chunk_max_z {
+        let oy = evaluate_surface_height(seed, ox, oz);
+        if oy > SEA_LEVEL + 1 {
+            stamp_gnarled_elder_tree(
+                seed ^ 0xE1DE_0001,
+                chunk,
+                base_x,
+                base_y,
+                base_z,
+                ox,
+                oy,
+                oz,
+                ox,
+                oz,
+                false,
+                false,
+            );
+        }
+    }
+
+    // 2. Hero Pale-Bark Gnarled Elder Birch (white curved buttressed trunk & wide bare white boughs — Photo 4!)
+    let [bx_p, bz_p] = SPAWN_ELDER_BIRCH_POS;
+    if bx_p + 20 >= base_x
+        && bx_p - 20 < chunk_max_x
+        && bz_p + 20 >= base_z
+        && bz_p - 20 < chunk_max_z
+    {
+        let by_p = evaluate_surface_height(seed, bx_p, bz_p);
+        if by_p > SEA_LEVEL + 1 {
+            stamp_gnarled_elder_tree(
+                seed ^ 0xE1DE_0002,
+                chunk,
+                base_x,
+                base_y,
+                base_z,
+                bx_p,
+                by_p,
+                bz_p,
+                bx_p,
+                bz_p,
+                true,
+                false,
+            );
+        }
+    }
+
+    // 3. Picturesque Wooded Islet Trees crowning the Amphitheater Crater Lake islets (Photo 2!)
+    let [i1x, i1z] = SPAWN_CRATER_LAKE_ISLETS[0];
+    let islet1_trees: [(i64, i64, bool); 3] = [
+        (i1x - 2, i1z - 1, true),
+        (i1x + 2, i1z + 1, false),
+        (i1x, i1z - 2, true),
+    ];
+    for (idx, &(tx, tz, golden)) in islet1_trees.iter().enumerate() {
+        if tx + 10 >= base_x && tx - 10 < chunk_max_x && tz + 10 >= base_z && tz - 10 < chunk_max_z
+        {
+            let ty = evaluate_surface_height(seed, tx, tz);
+            if ty >= SEA_LEVEL + 2 {
+                stamp_birch_tree(
+                    seed ^ (0x151E_0001 + idx as u64 * 17),
+                    chunk,
+                    base_x,
+                    base_y,
+                    base_z,
+                    tx,
+                    ty,
+                    tz,
+                    tx + idx as i64,
+                    tz,
+                    golden,
+                );
+            }
+        }
+    }
+
+    let [i2x, i2z] = SPAWN_CRATER_LAKE_ISLETS[1];
+    if i2x + 10 >= base_x && i2x - 10 < chunk_max_x && i2z + 10 >= base_z && i2z - 10 < chunk_max_z
+    {
+        let ty = evaluate_surface_height(seed, i2x, i2z);
+        if ty > SEA_LEVEL {
+            stamp_birch_tree(
+                seed ^ 0x151E_0099,
+                chunk,
+                base_x,
+                base_y,
+                base_z,
+                i2x,
+                ty,
+                i2z,
+                i2x,
+                i2z,
+                true,
+            );
+        }
+    }
+}
+
+/// Standard jittered-grid flora pass (`CELL = 9`, `MARGIN = 12` -> branching limbs up to radius 11 never clip!).
 fn stamp_standard_grid(seed: u64, chunk: &mut Chunk64, base_x: i64, base_y: i64, base_z: i64) {
     const CELL: i64 = 9;
-    const MARGIN: i64 = 11;
+    const MARGIN: i64 = 12;
     let min_cx = (base_x - MARGIN).div_euclid(CELL);
     let max_cx = (base_x + CHUNK_SIZE as i64 + MARGIN).div_euclid(CELL);
     let min_cz = (base_z - MARGIN).div_euclid(CELL);
@@ -344,15 +486,15 @@ fn stamp_standard_grid(seed: u64, chunk: &mut Chunk64, base_x: i64, base_y: i64,
             let tx = cx * CELL + jx;
             let tz = cz * CELL + jz;
 
-            if is_in_structure_clearing(seed, tx, tz) {
+            if is_in_structure_clearing(seed, tx, tz) || is_in_hero_clearing(tx, tz) {
                 continue;
             }
 
             let col = evaluate_column(seed, tx, tz);
             let palette = palette_for_biome(col.biome);
 
-            // Never spawn trees inside perched cliff-top pools!
-            if col.cliff_pool_level > col.height {
+            // Never spawn trees inside perched cliff-top pools or directly on white-sand Crater Lake beaches!
+            if col.cliff_pool_level > col.height || col.lake_shore_factor > 0.38 {
                 continue;
             }
 
@@ -431,19 +573,32 @@ fn stamp_standard_grid(seed: u64, chunk: &mut Chunk64, base_x: i64, base_y: i64,
             }
 
             let variant = hash_f32_2(cx, cz, seed ^ 0x73C2_0004);
+            // Organic sunlit forest clearings in Birch/Autumn woodlands so fern & bluebell glades breathe!
+            let in_sunlit_glade = matches!(
+                col.biome,
+                BiomeId::BirchWhisperForest | BiomeId::GoldenAutumnWoodland
+            ) && simplex_2d(tx as f32 * 0.024, tz as f32 * 0.024, seed ^ 0xC1EA_2146) > 0.44;
+            if in_sunlit_glade && r_spawn > 0.14 {
+                continue;
+            }
+
             match col.biome {
                 BiomeId::BirchWhisperForest => {
-                    if variant < 0.62 {
-                        let gold = variant > 0.48;
+                    if variant < 0.78 {
+                        // Mix ~55% golden-chartreuse aspens & ~45% sunlit birch-green plumes (Photos 1 & 3!)
+                        let gold = variant > 0.34;
                         stamp_birch_tree(seed, chunk, base_x, base_y, base_z, tx, ty, tz, cx, cz, gold);
-                    } else if variant < 0.88 {
+                    } else if variant < 0.91 {
                         stamp_woodland_oak(seed, chunk, base_x, base_y, base_z, tx, ty, tz, cx, cz, variant);
                     } else {
                         stamp_mossy_boulder(seed, chunk, base_x, base_y, base_z, tx, ty, tz, cx, cz);
                     }
                 }
                 BiomeId::GoldenAutumnWoodland => {
-                    if variant < 0.88 {
+                    if variant < 0.64 {
+                        // Soaring golden-plume cathedral aspens & birches (22–38m tall!)
+                        stamp_birch_tree(seed, chunk, base_x, base_y, base_z, tx, ty, tz, cx, cz, true);
+                    } else if variant < 0.90 {
                         stamp_autumn_tree(seed, chunk, base_x, base_y, base_z, tx, ty, tz, cx, cz, variant);
                     } else {
                         stamp_mossy_boulder(seed, chunk, base_x, base_y, base_z, tx, ty, tz, cx, cz);
@@ -628,11 +783,12 @@ fn stamp_standard_grid(seed: u64, chunk: &mut Chunk64, base_x: i64, base_y: i64,
     }
 }
 
-/// Giant / Monumental flora grid (`CELL = 18`, `MARGIN = 15` -> 60m redwoods, giant tiered mushrooms,
-/// jungle canopy giants, wide acacias & glacial spires never clip at chunk borders!).
+/// Giant / Monumental flora grid (`CELL = 20`, `MARGIN = 18` -> 64m redwoods, gnarled ancient oaks
+/// & pale elder birches with 13-block sweeping boughs, giant tiered mushrooms & glacial spires
+/// NEVER clip across chunk borders!).
 fn stamp_giant_grid(seed: u64, chunk: &mut Chunk64, base_x: i64, base_y: i64, base_z: i64) {
-    const CELL: i64 = 18;
-    const MARGIN: i64 = 15;
+    const CELL: i64 = 20;
+    const MARGIN: i64 = 18;
     let min_cx = (base_x - MARGIN).div_euclid(CELL);
     let max_cx = (base_x + CHUNK_SIZE as i64 + MARGIN).div_euclid(CELL);
     let min_cz = (base_z - MARGIN).div_euclid(CELL);
@@ -646,18 +802,41 @@ fn stamp_giant_grid(seed: u64, chunk: &mut Chunk64, base_x: i64, base_y: i64, ba
             let tx = cx * CELL + jx;
             let tz = cz * CELL + jz;
 
-            if is_in_structure_clearing(seed, tx, tz) {
+            if is_in_structure_clearing(seed, tx, tz) || is_in_hero_clearing(tx, tz) {
                 continue;
             }
 
             let col = evaluate_column(seed, tx, tz);
             let ty = col.height;
-            if ty <= SEA_LEVEL + 1 || ty > 188 || col.cliff_pool_level > ty || col.river_factor > 0.35 {
+            if ty <= SEA_LEVEL + 1
+                || ty > 188
+                || col.cliff_pool_level > ty
+                || col.river_factor > 0.35
+                || col.lake_shore_factor > 0.25
+            {
                 continue;
             }
 
             match col.biome {
-                BiomeId::AncientRedwoodCanopy if r_spawn < 0.82 => {
+                BiomeId::BirchWhisperForest if r_spawn < 0.34 => {
+                    let pale_birch = hash_f32_2(cx, cz, seed ^ 0xE1DE_B12C) > 0.54;
+                    stamp_gnarled_elder_tree(
+                        seed, chunk, base_x, base_y, base_z, tx, ty, tz, cx, cz, pale_birch, false,
+                    );
+                }
+                BiomeId::GoldenAutumnWoodland if r_spawn < 0.32 => {
+                    let pale_birch = hash_f32_2(cx, cz, seed ^ 0xE1DE_A070) > 0.56;
+                    stamp_gnarled_elder_tree(
+                        seed, chunk, base_x, base_y, base_z, tx, ty, tz, cx, cz, pale_birch, true,
+                    );
+                }
+                BiomeId::LavenderHighlandMeadows if r_spawn < 0.26 => {
+                    let pale_birch = hash_f32_2(cx, cz, seed ^ 0xE1DE_1A7E) > 0.48;
+                    stamp_gnarled_elder_tree(
+                        seed, chunk, base_x, base_y, base_z, tx, ty, tz, cx, cz, pale_birch, false,
+                    );
+                }
+                BiomeId::AncientRedwoodCanopy if r_spawn < 0.84 => {
                     stamp_colossal_redwood(seed, chunk, base_x, base_y, base_z, tx, ty, tz, cx, cz);
                 }
                 BiomeId::LushMossyJungle if r_spawn < 0.78 => {
@@ -776,33 +955,54 @@ fn stamp_groundcover(
                 continue;
             }
 
-            // Smooth organic botanical patch clustering (natural flower drifts instead of uniform static!)
+            // Smooth organic botanical patch clustering (lush fern carpets & bluebell drifts — Photos 1, 3, 4!)
             let patch = simplex_2d(wx as f32 * 0.075, wz as f32 * 0.075, seed ^ 0xF10E_0001) * 0.5 + 0.5;
+            let fern_drift = fbm_2d(wx as f32 * 0.048, wz as f32 * 0.048, seed ^ 0xFE24_D21F, 2) * 0.5 + 0.5;
+            let bluebell_drift =
+                simplex_2d(wx as f32 * 0.115 + 31.0, wz as f32 * 0.115 - 19.0, seed ^ 0xB10E_BE11) * 0.5 + 0.5;
             let near_creek_bank = col.river_factor > 0.04 && col.height <= SEA_LEVEL + 5;
 
             let accent = match col.biome {
                 BiomeId::BirchWhisperForest | BiomeId::AncientAqueductValley => {
-                    // Image 6: Lush 3D grass, daisies (`WILDFLOWER_GOLD`), blue wildflowers & ferns along forest creeks & glades!
-                    let density = if near_creek_bank { 0.52 } else { 0.24 + patch * 0.14 };
+                    // Photos 1, 3, 4: Knee-high lush fern & grass carpets dappled with cobalt bluebell clusters!
+                    let elder_dx = wx - SPAWN_ELDER_GROVE_POS[0];
+                    let elder_dz = wz - SPAWN_ELDER_GROVE_POS[1];
+                    let in_elder_fern_meadow = elder_dx * elder_dx + elder_dz * elder_dz <= 22 * 22;
+
+                    let density = if in_elder_fern_meadow {
+                        0.66 + fern_drift * 0.18
+                    } else if near_creek_bank {
+                        0.58
+                    } else {
+                        0.34 + fern_drift * 0.28 + patch * 0.10
+                    };
                     if roll < density {
                         let sub = hash_f32_2(wx, wz, seed ^ 0xF10E_0002);
-                        if near_creek_bank {
-                            if sub < 0.24 {
-                                Some(VoxelId::WILDFLOWER_GOLD)
-                            } else if sub < 0.44 {
+                        if in_elder_fern_meadow {
+                            if bluebell_drift > 0.62 && sub < 0.34 {
                                 Some(VoxelId::WILDFLOWER_BLUE)
                             } else if sub < 0.62 {
                                 Some(VoxelId::FERN)
                             } else {
                                 Some(VoxelId::TALL_GRASS)
                             }
-                        } else if patch > 0.62 && sub < 0.36 {
-                            Some(if sub < 0.20 {
-                                VoxelId::WILDFLOWER_BLUE
+                        } else if near_creek_bank {
+                            if sub < 0.22 {
+                                Some(VoxelId::WILDFLOWER_GOLD)
+                            } else if sub < 0.46 {
+                                Some(VoxelId::WILDFLOWER_BLUE)
+                            } else if sub < 0.72 {
+                                Some(VoxelId::FERN)
                             } else {
-                                VoxelId::WILDFLOWER_GOLD
-                            })
-                        } else if sub < 0.22 {
+                                Some(VoxelId::TALL_GRASS)
+                            }
+                        } else if bluebell_drift > 0.66 && sub < 0.44 {
+                            Some(VoxelId::WILDFLOWER_BLUE)
+                        } else if fern_drift > 0.48 && sub < 0.58 {
+                            Some(VoxelId::FERN)
+                        } else if patch > 0.72 && sub < 0.18 {
+                            Some(VoxelId::WILDFLOWER_GOLD)
+                        } else if sub < 0.32 {
                             Some(VoxelId::FERN)
                         } else {
                             Some(VoxelId::TALL_GRASS)
@@ -812,12 +1012,20 @@ fn stamp_groundcover(
                     }
                 }
                 BiomeId::GoldenAutumnWoodland => {
-                    let density = if near_creek_bank { 0.44 } else { 0.20 + patch * 0.12 };
+                    let density = if near_creek_bank {
+                        0.52
+                    } else {
+                        0.30 + fern_drift * 0.24 + patch * 0.10
+                    };
                     if roll < density {
                         let sub = hash_f32_2(wx, wz, seed ^ 0xF10E_0003);
-                        if sub < 0.26 {
+                        if bluebell_drift > 0.68 && sub < 0.38 {
+                            Some(VoxelId::WILDFLOWER_BLUE)
+                        } else if fern_drift > 0.50 && sub < 0.52 {
+                            Some(VoxelId::FERN)
+                        } else if sub < 0.22 {
                             Some(VoxelId::WILDFLOWER_GOLD)
-                        } else if sub < 0.45 {
+                        } else if sub < 0.46 {
                             Some(VoxelId::FERN)
                         } else {
                             Some(VoxelId::TALL_GRASS)
@@ -939,7 +1147,8 @@ fn stamp_groundcover(
 }
 
 // ---------------------------------------------------------------------------
-// 1. Tall Graceful Branching Birch (`BIRCH_LOG` + forked airy multi-tuft crown)
+// 1. Tall Slender Cathedral Birch & Aspen (22–38m, dark OAK_LOG lower bark base,
+//    slender 1×1 pale trunk, mid-trunk twig stubs & tall vertical sunlit golden-olive plume! — Photos 1 & 3)
 // ---------------------------------------------------------------------------
 #[allow(clippy::too_many_arguments)]
 fn stamp_birch_tree(
@@ -955,113 +1164,457 @@ fn stamp_birch_tree(
     cz: i64,
     golden: bool,
 ) {
-    let trunk_h = 16 + (hash_f32_2(cx, cz, seed ^ 0x95E4_0001) * 11.0) as i64;
-    if ty + trunk_h + 7 < by || ty - 3 > by + CHUNK_SIZE as i64 {
+    // Soaring 22–38 block tall cathedral birches & aspens creating a sunlit vertical forest colonnade!
+    let trunk_h = 22 + (hash_f32_2(cx, cz, seed ^ 0x95E4_0001) * 16.5) as i64;
+    if ty + trunk_h + 6 < by || ty - 3 > by + CHUNK_SIZE as i64 {
         return;
     }
 
+    // Weathered dark OAK_LOG lower bark base (2–5 blocks at the bottom — exact detail from Ref Photos 1 & 3!)
+    let dark_base_h = 2 + (hash_f32_2(cx, cz, seed ^ 0x95E4_00D2) * 3.99) as i64;
     let lean_angle = hash_f32_2(cx, cz, seed ^ 0x95E4_0101) * std::f32::consts::TAU;
-    let lean_mag = 1.2 + hash_f32_2(cx, cz, seed ^ 0x95E4_0201) * 2.2;
-    let mid_x = tx as f32 + lean_angle.cos() * (lean_mag * 0.45);
-    let mid_z = tz as f32 + lean_angle.sin() * (lean_mag * 0.45);
-    let top_x = tx as f32 + lean_angle.cos() * lean_mag;
-    let top_z = tz as f32 + lean_angle.sin() * lean_mag;
+    let lean_mag = 0.25 + hash_f32_2(cx, cz, seed ^ 0x95E4_0201) * 1.15;
+    let lx_dir = lean_angle.cos();
+    let lz_dir = lean_angle.sin();
 
-    // Gentle flared root base gripping terrain
-    draw_root_flares(seed, chunk, bx, by, bz, tx, ty, tz, 3, 1.8, 1.6, 0.65, VoxelId::BIRCH_LOG);
+    // Subtle single root-toe anchor tucked into hillside soil
+    let root_ox = lx_dir.round() as i64;
+    let root_oz = lz_dir.round() as i64;
+    set_solid_inside(chunk, bx, by, bz, tx, ty - 1, tz, VoxelId::OAK_LOG);
+    if root_ox != 0 || root_oz != 0 {
+        set_solid_inside(chunk, bx, by, bz, tx - root_ox, ty - 1, tz - root_oz, VoxelId::OAK_LOG);
+        set_solid_inside(chunk, bx, by, bz, tx - root_ox, ty, tz - root_oz, VoxelId::OAK_LOG);
+    }
 
-    // Graceful curved slender trunk
-    let p0 = [tx as f32, ty as f32 - 1.0, tz as f32];
-    let p1 = [mid_x, ty as f32 + trunk_h as f32 * 0.52, mid_z];
-    let p2 = [top_x, ty as f32 + trunk_h as f32, top_z];
-    draw_branch_segment(chunk, bx, by, bz, p0, p1, 0.72, 0.56, VoxelId::BIRCH_LOG);
-    draw_branch_segment(chunk, bx, by, bz, p1, p2, 0.56, 0.48, VoxelId::BIRCH_LOG);
+    // Slender 1×1 trunk: weathered dark OAK_LOG for bottom 2–5 blocks, crisp white BIRCH_LOG soaring upward!
+    let mut top_x = tx;
+    let mut top_z = tz;
+    for dy in 0..=trunk_h {
+        let t = dy as f32 / trunk_h as f32;
+        let curve = t * t * lean_mag;
+        let wx = tx + (lx_dir * curve).round() as i64;
+        let wz = tz + (lz_dir * curve).round() as i64;
+        top_x = wx;
+        top_z = wz;
+        let log_mat = if dy <= dark_base_h {
+            VoxelId::OAK_LOG
+        } else {
+            VoxelId::BIRCH_LOG
+        };
+        set_solid_inside(chunk, bx, by, bz, wx, ty + dy, wz, log_mat);
+    }
 
-    let (primary_leaf, accent) = if golden {
-        (VoxelId::LEAVES_GOLD, Some((VoxelId::LEAVES_BIRCH, 0.18)))
-    } else {
-        (VoxelId::LEAVES_BIRCH, Some((VoxelId::LEAVES_GOLD, 0.10)))
-    };
-
-    // 5–7 diverging upward-arching primary limbs with secondary forks and airy leaf tufts
-    let branch_count = 5 + (hash_f32_2(cx, cz, seed ^ 0x95E4_0301) * 3.0) as usize;
+    // Occasional subtle 1–2 block side twig stubs along the bare mid-trunk (exact silhouette from Photos 1 & 3!)
+    let stub_count = 1 + (hash_f32_2(cx, cz, seed ^ 0x95E4_0301) * 2.9) as usize;
     let base_az = hash_f32_2(cx, cz, seed ^ 0x95E4_0401) * std::f32::consts::TAU;
+    for s in 0..stub_count {
+        let frac = 0.28 + (s as f32 * 0.12) + hash_f32_3(cx, s as i64, cz, seed ^ 0x95E4_0311) * 0.08;
+        let dy = (trunk_h as f32 * frac).round() as i64;
+        if dy <= dark_base_h + 1 || dy >= trunk_h - 6 {
+            continue;
+        }
+        let t = dy as f32 / trunk_h as f32;
+        let sx = tx + (lx_dir * t * t * lean_mag).round() as i64;
+        let sz = tz + (lz_dir * t * t * lean_mag).round() as i64;
+        let az = base_az + s as f32 * 2.399_963;
+        let dir_x = az.cos().round() as i64;
+        let dir_z = az.sin().round() as i64;
+        if dir_x != 0 || dir_z != 0 {
+            set_solid_inside(chunk, bx, by, bz, sx + dir_x, ty + dy, sz + dir_z, VoxelId::BIRCH_LOG);
+            if hash_f32_3(cx, s as i64 + 7, cz, seed ^ 0x95E4_0312) > 0.45 {
+                set_solid_inside(
+                    chunk,
+                    bx,
+                    by,
+                    bz,
+                    sx + dir_x * 2,
+                    ty + dy + 1,
+                    sz + dir_z * 2,
+                    VoxelId::BIRCH_LOG,
+                );
+            }
+        }
+    }
 
-    for i in 0..branch_count {
-        let frac = 0.50 + (i as f32 / branch_count as f32) * 0.44;
-        let bx0 = lerp(p0[0], p2[0], frac);
-        let by0 = ty as f32 + trunk_h as f32 * frac;
-        let bz0 = lerp(p0[2], p2[2], frac);
+    // Tall, slender vertical-column sunlit golden-olive-green plume canopy concentrated in upper 45–55%!
+    let canopy_frac = 0.46 + hash_f32_2(cx, cz, seed ^ 0x95E4_0499) * 0.08; // upper 46–54%!
+    let canopy_start = (trunk_h as f32 * canopy_frac).round() as i64;
+    let canopy_span = (trunk_h - canopy_start).max(8) as f32;
 
-        let az = base_az + i as f32 * 2.399_963; // golden angle for natural spiral phyllotaxis!
-        let reach = (1.15 - frac * 0.55) * (4.2 + hash_f32_3(cx, i as i64, cz, seed ^ 0x95E4_0501) * 2.2);
-        let rise = 2.0 + hash_f32_3(cx, i as i64, cz, seed ^ 0x95E4_0601) * 2.4;
+    let mut dy = canopy_start;
+    let mut tier = 0usize;
+    while dy <= trunk_h + 1 {
+        let p = ((dy - canopy_start) as f32 / canopy_span).clamp(0.0, 1.0);
+        let t = (dy.min(trunk_h) as f32) / (trunk_h as f32);
+        let cx_t = tx as f32 + lx_dir * t * t * lean_mag;
+        let cz_t = tz as f32 + lz_dir * t * t * lean_mag;
 
-        let tip = [bx0 + az.cos() * reach, by0 + rise, bz0 + az.sin() * reach];
-        draw_branch_segment(chunk, bx, by, bz, [bx0, by0, bz0], tip, 0.52, 0.45, VoxelId::BIRCH_LOG);
+        // Slender vertical plume envelope: fuller mid-lower column, tapering gracefully toward sunlit tip
+        let envelope = if p < 0.25 {
+            0.72 + p * 1.12
+        } else {
+            (1.0 - (p - 0.25) * 0.62).max(0.46)
+        };
+        let rad = (2.15 + hash_f32_3(cx, dy, cz, seed ^ 0x95E4_0501) * 1.15) * envelope;
 
-        // Airy organic foliage tuft at primary limb tip
-        draw_leaf_tuft(
-            seed.wrapping_add(i as u64 * 97),
-            chunk,
-            bx,
-            by,
-            bz,
-            [tip[0], tip[1] + 0.6, tip[2]],
-            3.1,
-            1.9,
-            3.1,
-            primary_leaf,
-            accent,
-            0.34,
-        );
+        // Sunlit golden-olive-green leaf gradient: deeper olive lower core -> chartreuse/gold sunlit upper plume!
+        let (primary_leaf, accent) = if golden {
+            if p < 0.30 {
+                (VoxelId::LEAVES_BIRCH, Some((VoxelId::LEAVES_OAK, 0.36)))
+            } else if p < 0.65 {
+                (VoxelId::LEAVES_GOLD, Some((VoxelId::LEAVES_BIRCH, 0.38)))
+            } else {
+                (VoxelId::LEAVES_GOLD, Some((VoxelId::LEAVES_BIRCH, 0.20)))
+            }
+        } else if p < 0.32 {
+            (VoxelId::LEAVES_OAK, Some((VoxelId::LEAVES_BIRCH, 0.45)))
+        } else if p < 0.72 {
+            (VoxelId::LEAVES_BIRCH, Some((VoxelId::LEAVES_GOLD, 0.24)))
+        } else {
+            (VoxelId::LEAVES_BIRCH, Some((VoxelId::LEAVES_GOLD, 0.42)))
+        };
 
-        // Secondary forked sub-twig on lower/mid limbs for dappled multi-cluster silhouette
-        if reach > 3.2 {
-            let sub_az = az + if i & 1 == 0 { 0.68 } else { -0.68 };
-            let mid_b = [lerp(bx0, tip[0], 0.55), lerp(by0, tip[1], 0.55), lerp(bz0, tip[2], 0.55)];
-            let sub_tip = [
-                mid_b[0] + sub_az.cos() * (reach * 0.55),
-                mid_b[1] + 1.6,
-                mid_b[2] + sub_az.sin() * (reach * 0.55),
-            ];
-            draw_branch_segment(chunk, bx, by, bz, mid_b, sub_tip, 0.45, 0.42, VoxelId::BIRCH_LOG);
+        // 2 short inner upward branchlets + offset airy foliage plumes for dappled vertical column texture
+        let lobes = if p > 0.78 { 1 } else { 2 };
+        for lobe in 0..lobes {
+            let az = base_az + tier as f32 * 2.399_963 + lobe as f32 * std::f32::consts::PI;
+            let off = rad * (0.34 + hash_f32_3(cx, dy + lobe as i64 * 13, cz, seed ^ 0x95E4_0601) * 0.24);
+            let px = cx_t + az.cos() * off;
+            let pz = cz_t + az.sin() * off;
+            let py = (ty + dy) as f32 + 0.5;
+
+            if lobe == 0 && p < 0.80 && off > 0.85 {
+                draw_branch_segment(
+                    chunk,
+                    bx,
+                    by,
+                    bz,
+                    [cx_t, (ty + dy) as f32, cz_t],
+                    [px, py + 0.7, pz],
+                    0.44,
+                    0.42,
+                    VoxelId::BIRCH_LOG,
+                );
+            }
+
             draw_leaf_tuft(
-                seed.wrapping_add(i as u64 * 193),
+                seed.wrapping_add(tier as u64 * 97 + lobe as u64 * 31),
                 chunk,
                 bx,
                 by,
                 bz,
-                [sub_tip[0], sub_tip[1] + 0.5, sub_tip[2]],
-                2.5,
-                1.6,
-                2.5,
+                [px, py, pz],
+                rad,
+                2.05,
+                rad,
                 primary_leaf,
                 accent,
                 0.38,
             );
         }
+
+        tier += 1;
+        dy += 2;
     }
 
-    // Airy crowning canopy cloud at apex
+    // Feathered sunlit spire crown tip (`+2..+4` above trunk apex)
+    let crown_leaf = if golden { VoxelId::LEAVES_GOLD } else { VoxelId::LEAVES_BIRCH };
     draw_leaf_tuft(
         seed ^ 0x95E4_0901,
         chunk,
         bx,
         by,
         bz,
-        [p2[0], p2[1] + 1.8, p2[2]],
-        3.4,
-        2.3,
-        3.4,
-        primary_leaf,
-        accent,
-        0.30,
+        [top_x as f32, (ty + trunk_h + 2) as f32, top_z as f32],
+        1.85,
+        2.35,
+        1.85,
+        crown_leaf,
+        Some((VoxelId::LEAVES_GOLD, 0.35)),
+        0.34,
     );
 }
 
 // ---------------------------------------------------------------------------
-// 1b. Gnarled Woodland Oak (`OAK_LOG` + wide spreading dappled green canopy — Images 1 & 6)
+// 1a. Monumental Gnarled Ancient Oak & Pale Elder Birch (Ref Photos 3 & 4!)
+//     Root-buttressed 2×2–3×3 curving bole (6–11m) splitting into 4–7 dramatic crooked
+//     sweeping bare boughs (outward 6–13m, upward 10–22m) beneath broad airy sunlit
+//     chartreuse-emerald cloud canopies with sparse 1–3 block hanging leaf tendrils!
+// ---------------------------------------------------------------------------
+#[allow(clippy::too_many_arguments)]
+fn stamp_gnarled_elder_tree(
+    seed: u64,
+    chunk: &mut Chunk64,
+    bx: i64,
+    by: i64,
+    bz: i64,
+    tx: i64,
+    ty: i64,
+    tz: i64,
+    cx: i64,
+    cz: i64,
+    pale_birch: bool,
+    autumn_tinted: bool,
+) {
+    let fork_h = 6 + (hash_f32_2(cx, cz, seed ^ 0xE1DE_0010) * 5.2) as i64; // 6–11 blocks to main fork!
+    let crown_reach_y = fork_h + 20;
+    if ty + crown_reach_y < by || ty - 5 > by + CHUNK_SIZE as i64 {
+        return;
+    }
+
+    let log_mat = if pale_birch {
+        VoxelId::BIRCH_LOG
+    } else {
+        VoxelId::OAK_LOG
+    };
+    let root_mat = if pale_birch {
+        // Pale Elder Birch grips moss/stone & weathered dark bark collars at its lowest roots (Photo 4 left!)
+        VoxelId::BIRCH_LOG
+    } else {
+        VoxelId::OAK_LOG
+    };
+
+    // 1. Bold root-buttressed flare base (`2×2`–`3×3` thick gripping roots)
+    let root_count = 5 + (hash_f32_2(cx, cz, seed ^ 0xE1DE_0020) * 2.0) as usize;
+    draw_root_flares(
+        seed ^ 0xE1DE_0021,
+        chunk,
+        bx,
+        by,
+        bz,
+        tx,
+        ty,
+        tz,
+        root_count,
+        3.8,
+        4.2,
+        1.15,
+        root_mat,
+    );
+    if pale_birch {
+        // Subtle mossy/weathered stone & dark bark ground collar right around pale elder roots
+        draw_root_flares(
+            seed ^ 0xE1DE_0022,
+            chunk,
+            bx,
+            by,
+            bz,
+            tx,
+            ty - 1,
+            tz,
+            3,
+            2.6,
+            1.8,
+            0.78,
+            VoxelId::OAK_LOG,
+        );
+    }
+
+    // 2. Slightly curving gnarled main trunk (`r = 1.65 -> 1.15`, rising `6–11` blocks to dramatic fork)
+    let lean_a = hash_f32_2(cx, cz, seed ^ 0xE1DE_0030) * std::f32::consts::TAU;
+    let curve_mag = 1.2 + hash_f32_2(cx, cz, seed ^ 0xE1DE_0031) * 1.4;
+    let p_base = [tx as f32, ty as f32 - 2.0, tz as f32];
+    let p_mid = [
+        tx as f32 + lean_a.cos() * curve_mag * 0.52,
+        ty as f32 + fork_h as f32 * 0.52,
+        tz as f32 + lean_a.sin() * curve_mag * 0.52,
+    ];
+    let p_fork = [
+        tx as f32 + lean_a.cos() * curve_mag,
+        ty as f32 + fork_h as f32,
+        tz as f32 + lean_a.sin() * curve_mag,
+    ];
+    draw_branch_segment(chunk, bx, by, bz, p_base, p_mid, 1.65, 1.32, log_mat);
+    draw_branch_segment(chunk, bx, by, bz, p_mid, p_fork, 1.32, 1.12, log_mat);
+
+    // Optional weathered lower broken stub sticking out of the gnarly bole (Photo 3!)
+    let stub_a = lean_a + 1.85;
+    let stub_start = [p_mid[0], p_mid[1] + 0.6, p_mid[2]];
+    let stub_end = [
+        stub_start[0] + stub_a.cos() * 2.8,
+        stub_start[1] + 1.1,
+        stub_start[2] + stub_a.sin() * 2.8,
+    ];
+    draw_branch_segment(chunk, bx, by, bz, stub_start, stub_end, 0.66, 0.44, log_mat);
+
+    // Leaf palette: broad airy sunlit chartreuse-emerald cloud canopies with golden-sunlit upper rims!
+    let (inner_leaf, outer_leaf, tip_accent) = if autumn_tinted {
+        (
+            VoxelId::LEAVES_OAK,
+            VoxelId::LEAVES_GOLD,
+            Some((VoxelId::LEAVES_BIRCH, 0.34)),
+        )
+    } else if pale_birch {
+        (
+            VoxelId::LEAVES_BIRCH,
+            VoxelId::LEAVES_BIRCH,
+            Some((VoxelId::LEAVES_GOLD, 0.24)),
+        )
+    } else {
+        (
+            VoxelId::LEAVES_OAK,
+            VoxelId::LEAVES_BIRCH,
+            Some((VoxelId::LEAVES_GOLD, 0.20)),
+        )
+    };
+
+    // 3. 5–7 dramatic crooked sweeping BARE boughs reaching outward 6–13m and upward 10–22m!
+    let bough_count = 5 + (hash_f32_2(cx, cz, seed ^ 0xE1DE_0040) * 2.8) as usize;
+    let az0 = hash_f32_2(cx, cz, seed ^ 0xE1DE_0041) * std::f32::consts::TAU;
+
+    for i in 0..bough_count {
+        let az = az0
+            + (i as f32 / bough_count as f32) * std::f32::consts::TAU
+            + (hash_f32_3(cx, i as i64, cz, seed ^ 0xE1DE_0042) - 0.5) * 0.42;
+        let reach = 6.5 + hash_f32_3(cx, i as i64, cz, seed ^ 0xE1DE_0043) * 6.2; // 6.5..12.7 blocks outward!
+        let bough_rise = 5.5 + hash_f32_3(cx, i as i64, cz, seed ^ 0xE1DE_0044) * 6.0; // total y = fork_h + 5.5..11.5 (12..22m above ground!)
+        let crook = if (i & 1) == 0 { 0.26 } else { -0.26 };
+
+        // Start slightly staggered around the main fork collar so boughs fan organically
+        let b_start = [
+            p_fork[0] + az.cos() * 0.4,
+            p_fork[1] - 0.6 + (i % 3) as f32 * 0.55,
+            p_fork[2] + az.sin() * 0.4,
+        ];
+        // Knee sweeps wide outward first with only a gentle rise (iconic wide bare underside arch — Photo 4!)
+        let az_knee = az + crook;
+        let knee = [
+            b_start[0] + az_knee.cos() * (reach * 0.46),
+            b_start[1] + bough_rise * 0.26,
+            b_start[2] + az_knee.sin() * (reach * 0.46),
+        ];
+        // Elbow bends crookedly upward and outward
+        let az_elbow = az - crook * 0.45;
+        let elbow = [
+            b_start[0] + az_elbow.cos() * (reach * 0.78),
+            b_start[1] + bough_rise * 0.70,
+            b_start[2] + az_elbow.sin() * (reach * 0.78),
+        ];
+        // Outer crown tip reaches cleanly into the sunlit leaf cloud
+        let tip = [
+            b_start[0] + az.cos() * reach,
+            b_start[1] + bough_rise,
+            b_start[2] + az.sin() * reach,
+        ];
+
+        draw_branch_segment(chunk, bx, by, bz, b_start, knee, 0.92, 0.68, log_mat);
+        draw_branch_segment(chunk, bx, by, bz, knee, elbow, 0.68, 0.54, log_mat);
+        draw_branch_segment(chunk, bx, by, bz, elbow, tip, 0.54, 0.44, log_mat);
+
+        // Two bare forked secondary sub-branches splitting upward from knee & elbow (visible wooden forks!)
+        for side in [-1.0f32, 1.0f32] {
+            let sub_origin = if side < 0.0 { knee } else { elbow };
+            let sub_az = az + side * (0.58 + hash_f32_3(cx, i as i64 * 5 + (side as i64), cz, seed ^ 0xE1DE_0050) * 0.28);
+            let sub_reach = 3.0 + hash_f32_3(cx, i as i64 * 7 + (side as i64), cz, seed ^ 0xE1DE_0051) * 2.4;
+            let sub_tip = [
+                sub_origin[0] + sub_az.cos() * sub_reach,
+                sub_origin[1] + 2.8 + hash_f32_3(cx, i as i64 * 11, cz, seed ^ 0xE1DE_0052) * 1.8,
+                sub_origin[2] + sub_az.sin() * sub_reach,
+            ];
+            draw_branch_segment(chunk, bx, by, bz, sub_origin, sub_tip, 0.50, 0.42, log_mat);
+
+            // Airy foliage cloud crowning the secondary sub-branch tip
+            draw_leaf_tuft(
+                seed.wrapping_add(i as u64 * 149 + if side > 0.0 { 41 } else { 13 }),
+                chunk,
+                bx,
+                by,
+                bz,
+                [sub_tip[0], sub_tip[1] + 1.0, sub_tip[2]],
+                3.6,
+                1.85,
+                3.6,
+                outer_leaf,
+                tip_accent,
+                0.38,
+            );
+        }
+
+        // Broad airy sunlit cloud pad over the primary bough tip
+        draw_leaf_tuft(
+            seed.wrapping_add(i as u64 * 211),
+            chunk,
+            bx,
+            by,
+            bz,
+            [tip[0], tip[1] + 1.1, tip[2]],
+            4.5,
+            2.15,
+            4.5,
+            outer_leaf,
+            tip_accent,
+            0.35,
+        );
+        // Subtle inner shadow layer right under outer cloud for rich botanical depth
+        draw_leaf_tuft(
+            seed.wrapping_add(i as u64 * 257),
+            chunk,
+            bx,
+            by,
+            bz,
+            [elbow[0], elbow[1] + 1.4, elbow[2]],
+            3.3,
+            1.6,
+            3.3,
+            inner_leaf,
+            Some((outer_leaf, 0.45)),
+            0.40,
+        );
+
+        // Sparse delicate hanging leaf/moss tendrils (1–3 blocks dangling below outer branches — exact Photo 4 detail!)
+        for tendril in 0..3i64 {
+            let t_ang = az + (tendril as f32 - 1.0) * 0.72;
+            let t_rad = 1.6 + hash_f32_3(cx, i as i64 * 17 + tendril, cz, seed ^ 0xE1DE_0080) * 2.2;
+            let vx = (tip[0] + t_ang.cos() * t_rad).round() as i64;
+            let vz = (tip[2] + t_ang.sin() * t_rad).round() as i64;
+            let start_y = tip[1].round() as i64;
+            let len = 1 + (hash_f32_3(vx, i as i64, vz, seed ^ 0xE1DE_0081) * 2.95) as i64; // 1..=3 blocks
+            let wisp_mat = if tendril == 1 { inner_leaf } else { outer_leaf };
+            for step in 1..=len {
+                set_leaf_inside(chunk, bx, by, bz, vx, start_y - step, vz, wisp_mat);
+            }
+        }
+    }
+
+    // 4. Central soaring crown leader rising above the main fork into the upper cathedral cloud dome
+    let apex = [
+        p_fork[0] - lean_a.cos() * 0.8,
+        p_fork[1] + 8.5 + hash_f32_2(cx, cz, seed ^ 0xE1DE_0090) * 3.5,
+        p_fork[2] - lean_a.sin() * 0.8,
+    ];
+    draw_branch_segment(chunk, bx, by, bz, p_fork, apex, 0.76, 0.46, log_mat);
+    draw_leaf_tuft(
+        seed ^ 0xE1DE_0091,
+        chunk,
+        bx,
+        by,
+        bz,
+        [apex[0], apex[1] + 1.5, apex[2]],
+        5.2,
+        2.5,
+        5.2,
+        outer_leaf,
+        tip_accent,
+        0.32,
+    );
+    draw_leaf_tuft(
+        seed ^ 0xE1DE_0092,
+        chunk,
+        bx,
+        by,
+        bz,
+        [apex[0], apex[1] + 3.2, apex[2]],
+        3.8,
+        1.8,
+        3.8,
+        VoxelId::LEAVES_BIRCH,
+        Some((VoxelId::LEAVES_GOLD, 0.34)),
+        0.36,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Gnarled Woodland Oak (`OAK_LOG` + wide bare forks + airy dappled chartreuse-green crown)
 // ---------------------------------------------------------------------------
 #[allow(clippy::too_many_arguments)]
 fn stamp_woodland_oak(
@@ -1077,50 +1630,50 @@ fn stamp_woodland_oak(
     cz: i64,
     variant: f32,
 ) {
-    let trunk_h = 13 + (hash_f32_2(cx, cz, seed ^ 0x0A1C_0001) * 9.0) as i64;
-    if ty + trunk_h + 7 < by || ty - 4 > by + CHUNK_SIZE as i64 {
+    let trunk_h = 15 + (hash_f32_2(cx, cz, seed ^ 0x0A1C_0001) * 9.0) as i64;
+    if ty + trunk_h + 8 < by || ty - 4 > by + CHUNK_SIZE as i64 {
         return;
     }
 
-    draw_root_flares(seed, chunk, bx, by, bz, tx, ty, tz, 4, 2.6, 2.5, 0.85, VoxelId::OAK_LOG);
+    draw_root_flares(seed, chunk, bx, by, bz, tx, ty, tz, 4, 2.8, 2.6, 0.90, VoxelId::OAK_LOG);
 
     let lean_a = variant * std::f32::consts::TAU;
     let mid = [
         tx as f32 + lean_a.cos() * 1.4,
-        ty as f32 + trunk_h as f32 * 0.55,
+        ty as f32 + trunk_h as f32 * 0.48,
         tz as f32 + lean_a.sin() * 1.4,
     ];
     let fork = [
-        tx as f32 + lean_a.cos() * 2.2,
-        ty as f32 + trunk_h as f32 * 0.86,
-        tz as f32 + lean_a.sin() * 2.2,
+        tx as f32 + lean_a.cos() * 2.1,
+        ty as f32 + trunk_h as f32 * 0.72,
+        tz as f32 + lean_a.sin() * 2.1,
     ];
-    draw_branch_segment(chunk, bx, by, bz, [tx as f32, ty as f32 - 1.0, tz as f32], mid, 1.15, 0.82, VoxelId::OAK_LOG);
-    draw_branch_segment(chunk, bx, by, bz, mid, fork, 0.82, 0.64, VoxelId::OAK_LOG);
+    draw_branch_segment(chunk, bx, by, bz, [tx as f32, ty as f32 - 1.0, tz as f32], mid, 1.22, 0.86, VoxelId::OAK_LOG);
+    draw_branch_segment(chunk, bx, by, bz, mid, fork, 0.86, 0.68, VoxelId::OAK_LOG);
 
-    let leaf_primary = if variant > 0.80 { VoxelId::LEAVES_BIRCH } else { VoxelId::LEAVES_OAK };
-    let accent = Some((VoxelId::LEAVES_GOLD, 0.08));
+    let leaf_primary = if variant > 0.82 { VoxelId::LEAVES_BIRCH } else { VoxelId::LEAVES_OAK };
+    let accent = Some((VoxelId::LEAVES_GOLD, 0.14));
 
     let limbs = 6usize;
     let az0 = hash_f32_2(cx, cz, seed ^ 0x0A1C_0101) * std::f32::consts::TAU;
     for i in 0..limbs {
         let az = az0 + i as f32 * 2.399_963;
-        let frac = 0.56 + (i as f32 / limbs as f32) * 0.32;
+        let frac = 0.56 + (i as f32 / limbs as f32) * 0.24;
         let start = [
             lerp(tx as f32, fork[0], frac),
             ty as f32 + trunk_h as f32 * frac,
             lerp(tz as f32, fork[2], frac),
         ];
-        let reach = 4.6 + hash_f32_3(cx, i as i64, cz, seed ^ 0x0A1C_0201) * 3.0;
-        let rise = 2.4 + hash_f32_3(cx, i as i64, cz, seed ^ 0x0A1C_0301) * 2.5;
+        let reach = 5.4 + hash_f32_3(cx, i as i64, cz, seed ^ 0x0A1C_0201) * 3.4;
+        let rise = 3.2 + hash_f32_3(cx, i as i64, cz, seed ^ 0x0A1C_0301) * 2.8;
         let elbow = [
-            start[0] + az.cos() * reach * 0.55,
-            start[1] + rise * 0.72,
-            start[2] + az.sin() * reach * 0.55,
+            start[0] + az.cos() * reach * 0.52,
+            start[1] + rise * 0.45,
+            start[2] + az.sin() * reach * 0.52,
         ];
         let tip = [start[0] + az.cos() * reach, start[1] + rise, start[2] + az.sin() * reach];
-        draw_branch_segment(chunk, bx, by, bz, start, elbow, 0.65, 0.52, VoxelId::OAK_LOG);
-        draw_branch_segment(chunk, bx, by, bz, elbow, tip, 0.52, 0.45, VoxelId::OAK_LOG);
+        draw_branch_segment(chunk, bx, by, bz, start, elbow, 0.68, 0.52, VoxelId::OAK_LOG);
+        draw_branch_segment(chunk, bx, by, bz, elbow, tip, 0.52, 0.44, VoxelId::OAK_LOG);
 
         draw_leaf_tuft(
             seed.wrapping_add(i as u64 * 131),
@@ -1128,14 +1681,21 @@ fn stamp_woodland_oak(
             bx,
             by,
             bz,
-            [tip[0], tip[1] + 0.8, tip[2]],
-            3.7,
-            2.1,
-            3.7,
+            [tip[0], tip[1] + 0.9, tip[2]],
+            3.9,
+            2.0,
+            3.9,
             leaf_primary,
             accent,
-            0.30,
+            0.34,
         );
+        // Subtle 1–2 block hanging leaf wisp on outer oak bough
+        let vx = tip[0].round() as i64;
+        let vz = tip[2].round() as i64;
+        if hash_f32_2(vx, vz, seed ^ 0x0A1C_0777) > 0.45 {
+            set_leaf_inside(chunk, bx, by, bz, vx, tip[1].round() as i64 - 1, vz, leaf_primary);
+            set_leaf_inside(chunk, bx, by, bz, vx, tip[1].round() as i64 - 2, vz, leaf_primary);
+        }
     }
 
     draw_leaf_tuft(
@@ -1144,18 +1704,18 @@ fn stamp_woodland_oak(
         bx,
         by,
         bz,
-        [fork[0], fork[1] + 2.6, fork[2]],
-        4.2,
-        2.5,
-        4.2,
-        leaf_primary,
-        accent,
-        0.26,
+        [fork[0], fork[1] + 4.0, fork[2]],
+        4.4,
+        2.4,
+        4.4,
+        VoxelId::LEAVES_BIRCH,
+        Some((VoxelId::LEAVES_GOLD, 0.22)),
+        0.30,
     );
 }
 
 // ---------------------------------------------------------------------------
-// 2. Organic Autumn Woodland Tree (warm ochre-gold, muted rust & olive — NOT neon red!)
+// 2. Tall Organic Autumn Woodland Oak (warm ochre-gold, muted rust & olive — airy tall crown!)
 // ---------------------------------------------------------------------------
 #[allow(clippy::too_many_arguments)]
 fn stamp_autumn_tree(
@@ -1171,27 +1731,26 @@ fn stamp_autumn_tree(
     cz: i64,
     variant: f32,
 ) {
-    let trunk_h = 14 + (hash_f32_2(cx, cz, seed ^ 0x95E4_0002) * 8.0) as i64;
-    if ty + trunk_h + 7 < by || ty - 4 > by + CHUNK_SIZE as i64 {
+    let trunk_h = 18 + (hash_f32_2(cx, cz, seed ^ 0x95E4_0002) * 9.0) as i64;
+    if ty + trunk_h + 8 < by || ty - 4 > by + CHUNK_SIZE as i64 {
         return;
     }
 
-    // Warm autumn palette: mostly ochre-gold & dappled olive-gold; crimson only muted/blended with gold!
-    let (primary_leaf, accent) = if variant < 0.52 {
-        (VoxelId::LEAVES_GOLD, Some((VoxelId::LEAVES_OAK, 0.22)))
-    } else if variant < 0.78 {
-        (VoxelId::LEAVES_GOLD, Some((VoxelId::LEAVES_CRIMSON, 0.34)))
+    let (primary_leaf, accent) = if variant < 0.72 {
+        (VoxelId::LEAVES_GOLD, Some((VoxelId::LEAVES_BIRCH, 0.26)))
+    } else if variant < 0.84 {
+        (VoxelId::LEAVES_GOLD, Some((VoxelId::LEAVES_CRIMSON, 0.28)))
     } else {
-        (VoxelId::LEAVES_OAK, Some((VoxelId::LEAVES_GOLD, 0.38)))
+        (VoxelId::LEAVES_OAK, Some((VoxelId::LEAVES_GOLD, 0.42)))
     };
 
-    draw_root_flares(seed, chunk, bx, by, bz, tx, ty, tz, 4, 2.4, 2.2, 0.82, VoxelId::OAK_LOG);
+    draw_root_flares(seed, chunk, bx, by, bz, tx, ty, tz, 4, 2.6, 2.5, 0.86, VoxelId::OAK_LOG);
 
     let lean_a = hash_f32_2(cx, cz, seed ^ 0xA070_0102) * std::f32::consts::TAU;
     let top = [
-        tx as f32 + lean_a.cos() * 1.8,
+        tx as f32 + lean_a.cos() * 1.9,
         ty as f32 + trunk_h as f32,
-        tz as f32 + lean_a.sin() * 1.8,
+        tz as f32 + lean_a.sin() * 1.9,
     ];
     draw_branch_segment(
         chunk,
@@ -1200,38 +1759,38 @@ fn stamp_autumn_tree(
         bz,
         [tx as f32, ty as f32 - 1.0, tz as f32],
         top,
-        1.05,
-        0.58,
+        1.10,
+        0.56,
         VoxelId::OAK_LOG,
     );
 
     let limb_count = 6usize;
     let base_az = hash_f32_2(cx, cz, seed ^ 0xA070_0202) * std::f32::consts::TAU;
     for i in 0..limb_count {
-        let frac = 0.52 + (i as f32 / limb_count as f32) * 0.42;
+        let frac = 0.54 + (i as f32 / limb_count as f32) * 0.38;
         let sx = lerp(tx as f32, top[0], frac);
         let sy = ty as f32 + trunk_h as f32 * frac;
         let sz = lerp(tz as f32, top[2], frac);
 
         let az = base_az + i as f32 * 2.399_963;
-        let reach = 4.2 + hash_f32_3(cx, i as i64, cz, seed ^ 0xA070_0302) * 2.8;
-        let rise = 1.8 + hash_f32_3(cx, i as i64, cz, seed ^ 0xA070_0402) * 2.2;
+        let reach = 4.6 + hash_f32_3(cx, i as i64, cz, seed ^ 0xA070_0302) * 3.0;
+        let rise = 2.4 + hash_f32_3(cx, i as i64, cz, seed ^ 0xA070_0402) * 2.5;
         let tip = [sx + az.cos() * reach, sy + rise, sz + az.sin() * reach];
 
-        draw_branch_segment(chunk, bx, by, bz, [sx, sy, sz], tip, 0.58, 0.45, VoxelId::OAK_LOG);
+        draw_branch_segment(chunk, bx, by, bz, [sx, sy, sz], tip, 0.58, 0.44, VoxelId::OAK_LOG);
         draw_leaf_tuft(
             seed.wrapping_add(i as u64 * 157),
             chunk,
             bx,
             by,
             bz,
-            [tip[0], tip[1] + 0.7, tip[2]],
-            3.5,
+            [tip[0], tip[1] + 0.8, tip[2]],
+            3.7,
             2.0,
-            3.5,
+            3.7,
             primary_leaf,
             accent,
-            0.32,
+            0.35,
         );
     }
 
@@ -1241,13 +1800,13 @@ fn stamp_autumn_tree(
         bx,
         by,
         bz,
-        [top[0], top[1] + 2.0, top[2]],
-        3.9,
-        2.4,
-        3.9,
+        [top[0], top[1] + 2.4, top[2]],
+        4.1,
+        2.5,
+        4.1,
         primary_leaf,
         accent,
-        0.28,
+        0.32,
     );
 }
 
@@ -1267,16 +1826,16 @@ fn stamp_colossal_redwood(
     cx: i64,
     cz: i64,
 ) {
-    let raw_h = 40 + (hash_f32_2(cx, cz, seed ^ 0x3ED0_0003) * 22.0) as i64;
-    let trunk_h = raw_h.min(308 - ty).max(26);
+    let raw_h = 44 + (hash_f32_2(cx, cz, seed ^ 0x3ED0_0003) * 22.0) as i64;
+    let trunk_h = raw_h.min(308 - ty).max(30);
     if ty + trunk_h + 7 < by || ty - 6 > by + CHUNK_SIZE as i64 {
         return;
     }
 
     // Massive flared gripping buttress roots
-    draw_root_flares(seed, chunk, bx, by, bz, tx, ty, tz, 6, 4.6, 6.0, 1.35, VoxelId::REDWOOD_LOG);
+    draw_root_flares(seed, chunk, bx, by, bz, tx, ty, tz, 6, 4.8, 6.4, 1.40, VoxelId::REDWOOD_LOG);
 
-    // Monumental gently tapering trunk (r=2.1 base -> r=0.55 apex)
+    // Monumental gently tapering trunk (r=2.15 base -> r=0.52 apex)
     draw_branch_segment(
         chunk,
         bx,
@@ -1300,8 +1859,8 @@ fn stamp_colossal_redwood(
         VoxelId::REDWOOD_LOG,
     );
 
-    // Horizontal / gently drooping tiered branch arms with wide open sunlit gaps!
-    let foliage_start = (trunk_h as f32 * 0.36) as i64;
+    // High airy tiered branch arms starting at 42% height so monumental redwood trunks soar cleanly!
+    let foliage_start = (trunk_h as f32 * 0.42) as i64;
     let base_az = hash_f32_2(cx, cz, seed ^ 0x3ED1_0103) * std::f32::consts::TAU;
     let mut tier_idx = 0usize;
     let mut dy = foliage_start;
@@ -1405,12 +1964,12 @@ fn stamp_branching_pine(
     cz: i64,
     snowy: bool,
 ) {
-    let trunk_h = 16 + (hash_f32_2(cx, cz, seed ^ 0x910E_0004) * 12.0) as i64;
-    if ty + trunk_h + 5 < by || ty - 3 > by + CHUNK_SIZE as i64 {
+    let trunk_h = 20 + (hash_f32_2(cx, cz, seed ^ 0x910E_0004) * 15.0) as i64;
+    if ty + trunk_h + 6 < by || ty - 3 > by + CHUNK_SIZE as i64 {
         return;
     }
 
-    draw_root_flares(seed, chunk, bx, by, bz, tx, ty, tz, 3, 1.8, 1.5, 0.65, VoxelId::PINE_LOG);
+    draw_root_flares(seed, chunk, bx, by, bz, tx, ty, tz, 3, 2.0, 1.8, 0.70, VoxelId::PINE_LOG);
     draw_branch_segment(
         chunk,
         bx,
@@ -1418,25 +1977,26 @@ fn stamp_branching_pine(
         bz,
         [tx as f32, ty as f32 - 1.0, tz as f32],
         [tx as f32, (ty + trunk_h) as f32, tz as f32],
-        0.78,
-        0.46,
+        0.82,
+        0.44,
         VoxelId::PINE_LOG,
     );
 
-    let start_dy = (trunk_h / 3).max(5);
+    // Tall bare textured lower trunk (34%) opening airy sightlines through the misty pine forest!
+    let start_dy = (trunk_h as f32 * 0.34).round().max(7.0) as i64;
     let base_az = hash_f32_2(cx, cz, seed ^ 0x910E_0104) * std::f32::consts::TAU;
     let accent = if snowy {
         Some((VoxelId::SNOW, 0.34))
     } else {
-        Some((VoxelId::LEAVES_REDWOOD, 0.14))
+        Some((VoxelId::LEAVES_REDWOOD, 0.18))
     };
 
     let mut dy = start_dy;
     let mut whorl = 0usize;
     while dy < trunk_h {
         let progress = ((dy - start_dy) as f32 / (trunk_h - start_dy).max(1) as f32).clamp(0.0, 1.0);
-        let arms = if progress > 0.72 { 3 } else { 4 };
-        let base_reach = (1.0 - progress * 0.78) * 5.2 + 1.2;
+        let arms = if progress > 0.74 { 3 } else { 4 };
+        let base_reach = (1.0 - progress * 0.78) * 5.8 + 1.3;
 
         for a_i in 0..arms {
             let az = base_az
@@ -1444,27 +2004,38 @@ fn stamp_branching_pine(
                 + (a_i as f32 / arms as f32) * std::f32::consts::TAU
                 + (hash_f32_3(cx, dy + a_i as i64, cz, seed ^ 0x910E_0204) - 0.5) * 0.4;
             let reach = base_reach * (0.76 + hash_f32_3(cx, dy * 5 + a_i as i64, cz, seed ^ 0x910E_0304) * 0.42);
-            let droop = -0.8 - (1.0 - progress) * 0.9;
+            let droop = -0.75 - (1.0 - progress) * 0.85;
             let start = [tx as f32, (ty + dy) as f32, tz as f32];
-            let tip = [start[0] + az.cos() * reach, start[1] + droop, start[2] + az.sin() * reach];
+            let mid = [
+                start[0] + az.cos() * reach * 0.58,
+                start[1] + droop * 0.8,
+                start[2] + az.sin() * reach * 0.58,
+            ];
+            // Outer pine bough tips sweep subtly upward like real alpine conifers!
+            let tip = [
+                start[0] + az.cos() * reach,
+                start[1] + droop * 0.45 + 0.35,
+                start[2] + az.sin() * reach,
+            ];
 
             if reach > 2.2 {
-                draw_branch_segment(chunk, bx, by, bz, start, tip, 0.48, 0.42, VoxelId::PINE_LOG);
+                draw_branch_segment(chunk, bx, by, bz, start, mid, 0.48, 0.42, VoxelId::PINE_LOG);
+                draw_branch_segment(chunk, bx, by, bz, mid, tip, 0.42, 0.40, VoxelId::PINE_LOG);
             }
-            let pad = (1.7 + (1.0 - progress) * 1.35).max(1.4);
+            let pad = (1.8 + (1.0 - progress) * 1.45).max(1.4);
             draw_leaf_tuft(
                 seed.wrapping_add(dy as u64 * 41 + a_i as u64 * 19),
                 chunk,
                 bx,
                 by,
                 bz,
-                [tip[0], tip[1] + 0.4, tip[2]],
+                [tip[0], tip[1] + 0.5, tip[2]],
                 pad,
-                1.3,
+                1.35,
                 pad,
                 VoxelId::LEAVES_PINE,
                 accent,
-                0.30,
+                0.34,
             );
         }
 
@@ -1478,13 +2049,13 @@ fn stamp_branching_pine(
         bx,
         by,
         bz,
-        [tx as f32, (ty + trunk_h + 1) as f32, tz as f32],
-        1.8,
-        2.5,
-        1.8,
+        [tx as f32, (ty + trunk_h + 2) as f32, tz as f32],
+        1.7,
+        2.9,
+        1.7,
         VoxelId::LEAVES_PINE,
         accent,
-        0.22,
+        0.26,
     );
 }
 
@@ -1655,50 +2226,69 @@ fn stamp_cherry_blossom(
     cx: i64,
     cz: i64,
 ) {
-    let trunk_h = 9 + (hash_f32_2(cx, cz, seed ^ 0xC4E2_0005) * 5.0) as i64;
-    if ty + trunk_h + 7 < by || ty - 3 > by + CHUNK_SIZE as i64 {
+    let trunk_h = 12 + (hash_f32_2(cx, cz, seed ^ 0xC4E2_0005) * 8.0) as i64;
+    if ty + trunk_h + 9 < by || ty - 3 > by + CHUNK_SIZE as i64 {
         return;
     }
 
     let lean_a = hash_f32_2(cx, cz, seed ^ 0xC4E2_0105) * std::f32::consts::TAU;
-    let fork = [
-        tx as f32 + lean_a.cos() * 2.2,
-        ty as f32 + trunk_h as f32,
-        tz as f32 + lean_a.sin() * 2.2,
+    let mid = [
+        tx as f32 + lean_a.cos() * 1.5,
+        ty as f32 + trunk_h as f32 * 0.50,
+        tz as f32 + lean_a.sin() * 1.5,
     ];
-    draw_root_flares(seed, chunk, bx, by, bz, tx, ty, tz, 3, 2.0, 1.8, 0.72, VoxelId::CHERRY_LOG);
+    let fork = [
+        tx as f32 + lean_a.cos() * 3.0,
+        ty as f32 + trunk_h as f32 * 0.84,
+        tz as f32 + lean_a.sin() * 3.0,
+    ];
+    draw_root_flares(seed, chunk, bx, by, bz, tx, ty, tz, 4, 2.4, 2.2, 0.80, VoxelId::CHERRY_LOG);
     draw_branch_segment(
         chunk,
         bx,
         by,
         bz,
         [tx as f32, ty as f32 - 1.0, tz as f32],
-        fork,
-        0.88,
-        0.58,
+        mid,
+        0.96,
+        0.72,
         VoxelId::CHERRY_LOG,
     );
+    draw_branch_segment(chunk, bx, by, bz, mid, fork, 0.72, 0.56, VoxelId::CHERRY_LOG);
 
-    for i in 0..5usize {
+    for i in 0..6usize {
         let az = lean_a + i as f32 * 2.399_963;
-        let reach = 3.8 + hash_f32_3(cx, i as i64, cz, seed ^ 0xC4E2_0205) * 2.6;
-        let rise = 1.6 + hash_f32_3(cx, i as i64, cz, seed ^ 0xC4E2_0305) * 2.2;
+        let reach = 4.8 + hash_f32_3(cx, i as i64, cz, seed ^ 0xC4E2_0205) * 3.2;
+        let rise = 2.4 + hash_f32_3(cx, i as i64, cz, seed ^ 0xC4E2_0305) * 2.6;
+        let elbow = [
+            fork[0] + az.cos() * reach * 0.56,
+            fork[1] + rise * 0.45,
+            fork[2] + az.sin() * reach * 0.56,
+        ];
         let tip = [fork[0] + az.cos() * reach, fork[1] + rise, fork[2] + az.sin() * reach];
-        draw_branch_segment(chunk, bx, by, bz, fork, tip, 0.55, 0.44, VoxelId::CHERRY_LOG);
+        draw_branch_segment(chunk, bx, by, bz, fork, elbow, 0.56, 0.46, VoxelId::CHERRY_LOG);
+        draw_branch_segment(chunk, bx, by, bz, elbow, tip, 0.46, 0.42, VoxelId::CHERRY_LOG);
         draw_leaf_tuft(
             seed.wrapping_add(i as u64 * 89),
             chunk,
             bx,
             by,
             bz,
-            [tip[0], tip[1] + 0.6, tip[2]],
-            3.4,
-            1.65,
-            3.4,
+            [tip[0], tip[1] + 0.8, tip[2]],
+            3.9,
+            1.75,
+            3.9,
             VoxelId::LEAVES_CHERRY,
             None,
-            0.30,
+            0.34,
         );
+        // Delicate 1–2 block hanging cherry blossom wisps beneath arching bough tips
+        let vx = tip[0].round() as i64;
+        let vz = tip[2].round() as i64;
+        if hash_f32_2(vx, vz, seed ^ 0xC4E2_0777) > 0.42 {
+            set_leaf_inside(chunk, bx, by, bz, vx, tip[1].round() as i64 - 1, vz, VoxelId::LEAVES_CHERRY);
+            set_leaf_inside(chunk, bx, by, bz, vx, tip[1].round() as i64 - 2, vz, VoxelId::LEAVES_CHERRY);
+        }
     }
 
     draw_leaf_tuft(
@@ -1707,13 +2297,13 @@ fn stamp_cherry_blossom(
         bx,
         by,
         bz,
-        [fork[0], fork[1] + 2.4, fork[2]],
-        3.2,
-        1.7,
-        3.2,
+        [fork[0], fork[1] + 3.6, fork[2]],
+        3.9,
+        1.9,
+        3.9,
         VoxelId::LEAVES_CHERRY,
         None,
-        0.26,
+        0.30,
     );
 }
 

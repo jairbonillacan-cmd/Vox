@@ -44,6 +44,7 @@ pub fn f32_to_i32_sample(sample: f32) -> i32 {
 struct SharedAudioState {
     settings: AudioSettings,
     enable_voxel_reverb: bool,
+    underwater: bool,
     dimension: DimensionId,
     weather: WeatherState,
     acoustic: AcousticEnvironment,
@@ -56,6 +57,7 @@ impl Default for SharedAudioState {
         Self {
             settings: AudioSettings::default(),
             enable_voxel_reverb: true,
+            underwater: false,
             dimension: DimensionId::Overworld,
             weather: WeatherState::default(),
             acoustic: AcousticEnvironment::default(),
@@ -81,6 +83,7 @@ impl SharedAudioState {
     fn apply_to_synth(&self, synth: &mut SynthState) {
         synth.set_voxel_reverb_enabled(self.enable_voxel_reverb);
         synth.apply_command(AudioCommand::SetSettings(self.settings.clone()));
+        synth.apply_command(AudioCommand::SetUnderwater(self.underwater));
         if self.has_environment {
             synth.apply_command(AudioCommand::SetEnvironment {
                 dimension: self.dimension,
@@ -279,6 +282,46 @@ impl AudioEngine {
     /// Triggers a rolling thunderclap SFX (`distance_01`: `0.0` overhead .. `1.0` distant).
     pub fn play_thunder(&self, distance_01: f32) {
         self.send_cmd(AudioCommand::PlayThunder { distance_01 });
+    }
+
+    /// Engages or disengages real-time underwater muffled acoustics (`~380 Hz` warm low-pass
+    /// across SFX, weather, and ambience + subtle deep hydrophone aquatic rumble).
+    pub fn set_underwater(&self, submerged: bool) {
+        if let Ok(mut guard) = self.shared_state.lock() {
+            guard.underwater = submerged;
+        }
+        self.send_cmd(AudioCommand::SetUnderwater(submerged));
+    }
+
+    /// Triggers a soft airy cloth/push takeoff jump SFX.
+    pub fn play_jump(&self) {
+        self.send_cmd(AudioCommand::PlayJump);
+    }
+
+    /// Triggers a weighty material-specific landing thud scaled by `impact_speed` (`m/s`).
+    pub fn play_land(&self, surface: SurfaceSoundKind, impact_speed: f32) {
+        self.send_cmd(AudioCommand::PlayLand {
+            surface,
+            impact_speed,
+        });
+    }
+
+    /// Triggers a tactile ledge grab and hoist rustle mantle SFX.
+    pub fn play_mantle(&self) {
+        self.send_cmd(AudioCommand::PlayMantle);
+    }
+
+    /// Triggers a crisp tactile mining pick/hand hit rising gently in pitch with `progress_01` (`0.0..=1.0`).
+    pub fn play_mine_hit(&self, surface: SurfaceSoundKind, progress_01: f32) {
+        self.send_cmd(AudioCommand::PlayMineHit {
+            surface,
+            progress_01,
+        });
+    }
+
+    /// Triggers a rich water plunge (`entering = true`) or surfacing spray (`entering = false`) splash SFX.
+    pub fn play_water_splash(&self, entering: bool, speed: f32) {
+        self.send_cmd(AudioCommand::PlayWaterSplash { entering, speed });
     }
 }
 
@@ -615,6 +658,14 @@ mod tests {
         engine.play_void_rescue();
         engine.play_portal_travel(DimensionId::Umbra);
         engine.play_thunder(0.25);
+        engine.set_underwater(true);
+        engine.set_underwater(false);
+        engine.play_jump();
+        engine.play_land(SurfaceSoundKind::Grass, 8.5);
+        engine.play_mantle();
+        engine.play_mine_hit(SurfaceSoundKind::Stone, 0.65);
+        engine.play_water_splash(true, 9.0);
+        engine.play_water_splash(false, 4.5);
         assert!(!engine.is_active());
 
         let configured = AudioEngine::start_with_config(

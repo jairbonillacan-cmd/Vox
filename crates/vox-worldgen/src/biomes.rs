@@ -21,6 +21,13 @@ use crate::noise::{
     smoothstep_x8, stepped_terrace, worley_2d, worley_2d_vec,
 };
 
+/// Scenic Forested Amphitheater Crater Lake center (`~58`-block crescent bay with 2 wooded islets & white-sand shelves).
+pub const SPAWN_CRATER_LAKE_POS: [i64; 2] = [-104, 72];
+/// Centers of the two picturesque rocky/sandy wooded islets inside the Spawn Amphitheater Crater Lake.
+pub const SPAWN_CRATER_LAKE_ISLETS: [[i64; 2]; 2] = [[-96, 67], [-88, 76]];
+/// Grand Lakeside Stone Abbey bluff center overlooking the eastern bay of the Amphitheater Crater Lake.
+const ABBEY_BLUFF_POS: [f32; 2] = [-46.0, 86.0];
+
 /// 5-dimensional continuous climate vector (all axes in `[-1.0, 1.0]`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Climate5D {
@@ -111,6 +118,8 @@ pub struct ColumnSample {
     pub sea_stack_factor: f32,
     /// `0.0..=1.0`: sheer chalk cliff promontory factor around amphitheater crater lakes (`BioluminescentMushroomForest`).
     pub crater_cliff_factor: f32,
+    /// `0.0..=1.0`: stepped white-sand beach & turquoise shallow basin factor around the Spawn Amphitheater Crater Lake.
+    pub lake_shore_factor: f32,
     pub climate: Climate5D,
 }
 
@@ -121,23 +130,23 @@ pub const fn max_possible_biome_y(biome: BiomeId) -> i64 {
         BiomeId::AlpineSnowPeaks => 298,
         BiomeId::ShatteredSkyPillars => 268,
         BiomeId::CrystalKarstHighlands => 256,
-        BiomeId::AncientRedwoodCanopy => 228,
-        BiomeId::MistyPineTaiga => 198,
+        BiomeId::AncientRedwoodCanopy => 236,
+        BiomeId::MistyPineTaiga => 206,
         BiomeId::VolcanicBasaltCaldera => 186,
+        BiomeId::GoldenAutumnWoodland => 184,
         BiomeId::StratifiedRedCanyon => 180,
-        BiomeId::LushMossyJungle => 178,
+        BiomeId::LushMossyJungle => 182,
+        BiomeId::AncientAqueductValley => 178,
         BiomeId::FrozenIceSpires => 176,
+        BiomeId::BirchWhisperForest => 172,
+        BiomeId::LavenderHighlandMeadows => 172,
         BiomeId::EmeraldBambooValley => 172,
         BiomeId::BioluminescentMushroomForest => 170,
         BiomeId::BioluminescentAbyssGrotto => 170,
-        BiomeId::AncientAqueductValley => 168,
-        BiomeId::GoldenAutumnWoodland => 164,
+        BiomeId::CherryBlossomSanctuary => 158,
         BiomeId::SunlitSavannaPlateau => 156,
-        BiomeId::LavenderHighlandMeadows => 156,
-        BiomeId::BirchWhisperForest => 152,
         BiomeId::ChalkWhiteCliffs => 150,
         BiomeId::CoastalSeaArches => 150,
-        BiomeId::CherryBlossomSanctuary => 148,
         BiomeId::ObsidianAshWastes => 148,
         BiomeId::GoldenSandDunes => 148,
         BiomeId::SunkenCypressSwamp => 100,
@@ -1185,22 +1194,36 @@ fn biome_target_height(
 
     match biome {
         BiomeId::BirchWhisperForest => {
-            // Sweeping lush rolling misty woodland hills; wide open river valley around Spawn & Citadel!
-            let mut h = sea + 13.0 + cont_elev * 0.36 + hills * 18.0 * rough + spire * 22.0 + detail * 2.4;
+            // Sweeping grand rolling forested amphitheater hills & wide sunlit river valley around Spawn/Citadel
+            let macro_bowl = fbm_2d(ux * 0.0038, uz * 0.0038, seed ^ 0xB12C_0001, 2);
+            let mut h = sea
+                + 13.5
+                + cont_elev * 0.34
+                + macro_bowl * 14.0
+                + hills * 14.0 * rough
+                + spire * 18.0
+                + detail * 1.1;
             let vdx = fx - 40.0;
             let vdz = fz + 28.0;
             let d_sq = vdx * vdx + vdz * vdz;
             if d_sq < 320.0 * 320.0 {
                 let fade = 1.0 - smoothstep(160.0, 320.0, d_sq.sqrt());
-                // Open rolling meadow valley around river/Citadel rising gently into misty backdrop hills far north
+                // Smooth rolling meadow valley around river/Citadel rising gently into grand forested backdrop ridges
                 let backdrop_hill = smoothstep(-105.0, -240.0, fz) * 34.0;
-                let valley_target = sea + 9.5 + hills * 7.5 + backdrop_hill + detail * 1.5;
-                h = lerp(h, valley_target, fade * 0.80);
+                let valley_target = sea + 9.5 + hills * 6.8 + macro_bowl * 4.5 + backdrop_hill + detail * 0.85;
+                h = lerp(h, valley_target, fade * 0.82);
             }
             (h, none)
         }
         BiomeId::GoldenAutumnWoodland => {
-            let h = sea + 18.0 + cont_elev * 0.45 + hills * 22.0 * rough + spire * 28.0 + detail * 3.0;
+            let macro_bowl = fbm_2d(ux * 0.0038 + 23.0, uz * 0.0038 - 17.0, seed ^ 0xA070_0002, 2);
+            let h = sea
+                + 18.0
+                + cont_elev * 0.42
+                + macro_bowl * 15.0
+                + hills * 18.0 * rough
+                + spire * 24.0
+                + detail * 1.4;
             (h, none)
         }
         BiomeId::AncientRedwoodCanopy => {
@@ -1380,6 +1403,148 @@ fn biome_allows_rivers(biome: BiomeId) -> bool {
     )
 }
 
+/// Smooth river attenuation around the Spawn Amphitheater Crater Lake & Lakeside Abbey bluff
+/// so random creek grooves never carve under the Abbey nave or disturb the sandy crater cove.
+#[inline]
+fn spawn_lake_and_abbey_river_damp(fx: f32, fz: f32) -> f32 {
+    let ldx = fx - SPAWN_CRATER_LAKE_POS[0] as f32;
+    let ldz = fz - SPAWN_CRATER_LAKE_POS[1] as f32;
+    let l_dist_sq = ldx * ldx + ldz * ldz;
+    let mut keep = 1.0f32;
+    if l_dist_sq < 82.0 * 82.0 {
+        keep *= smoothstep(56.0, 82.0, l_dist_sq.sqrt());
+    }
+    let adx = fx - ABBEY_BLUFF_POS[0];
+    let adz = fz - ABBEY_BLUFF_POS[1];
+    let a_dist_sq = adx * adx + adz * adz;
+    if a_dist_sq < 30.0 * 30.0 {
+        keep *= smoothstep(18.0, 30.0, a_dist_sq.sqrt());
+    }
+    keep
+}
+
+/// Sculpted Forested Amphitheater Crater Lake (`SPAWN_CRATER_LAKE_POS = [-104, 72]`) with:
+/// - `~58`-block irregular crescent-bay turquoise/sapphire lake basin,
+/// - Concentric stepped white-sand beach shelves (`WHITE_SAND`, `SAND`),
+/// - Sweeping forested amphitheater rim hills + scenic Abbey headland bluff (`[-46, 86]`),
+/// - Two picturesque rocky/sandy wooded islets rising cleanly out of the turquoise shallows!
+///
+/// Called identically from both scalar [`evaluate_column`] and SIMD [`evaluate_columns_x8`].
+#[inline]
+fn apply_spawn_crater_lake(seed: u64, fx: f32, fz: f32, h_f: f32, detail: f32) -> (f32, f32) {
+    let cx = SPAWN_CRATER_LAKE_POS[0] as f32;
+    let cz = SPAWN_CRATER_LAKE_POS[1] as f32;
+    let dx = fx - cx;
+    let dz = fz - cz;
+    let dist_sq = dx * dx + dz * dz;
+    const OUTER_R: f32 = 94.0;
+    if dist_sq >= OUTER_R * OUTER_R {
+        return (h_f, 0.0);
+    }
+
+    let sea = SEA_LEVEL as f32;
+    let dist = dist_sq.sqrt();
+    let ang = dz.atan2(dx);
+
+    // Organic domain-warped crescent-bay shoreline (~58 blocks across, sweeping cove toward Abbey pier on the east!)
+    let warp_a = simplex_2d(fx * 0.024, fz * 0.024, seed ^ 0x1A4E_C2A7) * 4.6;
+    let warp_b = simplex_2d(fx * 0.056 + 17.3, fz * 0.056 - 23.1, seed ^ 0x1A4E_C2A8) * 1.4;
+    let bay_shape = 1.0
+        + 0.16 * (ang - 0.24).cos()
+        - 0.11 * (2.0 * ang + 0.55).sin()
+        + 0.07 * (3.0 * ang - 0.70).cos();
+    let lake_r = (28.5 * bay_shape + warp_a + warp_b).clamp(20.0, 36.5);
+    let shore_d = dist - lake_r;
+
+    // Wide stepped crescent white-sand beaches on the sunny eastern/southern coves (Photo 2!)
+    let beach_w = 6.5 + 4.8 * smoothstep(-0.35, 0.80, (ang - 0.48).cos());
+
+    let mut target_h = if shore_d < 0.0 {
+        // Crystal turquoise stepped shallow shelf (-8..0) dropping smoothly into deep sapphire basin (-12.5m)
+        let shallow_t = smoothstep(0.0, -7.8, shore_d);
+        let deep_t = smoothstep(-6.5, -18.5, shore_d);
+        let raw_bed = sea - 0.8 - shallow_t * 3.0 - deep_t * 8.6 + detail * 0.55;
+        let stepped_shelf = stepped_terrace(raw_bed, 1.0, 0.34);
+        lerp(stepped_shelf, raw_bed, deep_t)
+    } else if shore_d < beach_w {
+        // Concentric stepped white-sand beach shelves rising gracefully above waterline
+        let t = shore_d / beach_w;
+        let raw_beach = sea + 0.25 + t * 2.55 + detail * 0.28;
+        stepped_terrace(raw_beach, 1.0, 0.30)
+    } else {
+        // Grand smooth forested amphitheater rim encircling the lake
+        let rim_d = shore_d - beach_w;
+        let rim_rise = smoothstep(0.0, 26.0, rim_d);
+        let rim_macro = fbm_2d(fx * 0.011 + 19.0, fz * 0.011 - 31.0, seed ^ 0x1A4E_A394, 2);
+        // Slightly taller amphitheater ridge to west/north/south; stately scenic overlook bluff on the east for the Abbey
+        let east_bluff_bias = smoothstep(0.15, 0.92, (ang - 0.24).cos());
+        let crest_h = lerp(21.0, 12.5, east_bluff_bias) + rim_macro * 5.5;
+        sea + 2.7 + rim_rise * crest_h + detail * 0.65
+    };
+
+    let mut shore_factor = if shore_d < beach_w {
+        1.0
+    } else {
+        1.0 - smoothstep(beach_w, beach_w + 3.2, shore_d)
+    };
+
+    // --- Two Charming Rocky Wooded Islets inside the Crater Lake (Direct tribute to Ref Photo 2!) ---
+    // Islet 1: Larger stepped rocky wooded islet at [-96, 67] crowned by slender birches & moss
+    let i1x = fx - SPAWN_CRATER_LAKE_ISLETS[0][0] as f32;
+    let i1z = fz - SPAWN_CRATER_LAKE_ISLETS[0][1] as f32;
+    let r1 = ((i1x / 8.2) * (i1x / 8.2) + (i1z / 6.6) * (i1z / 6.6)).sqrt()
+        + warp_b * 0.045;
+    if r1 < 1.32 {
+        let mask1 = 1.0 - smoothstep(0.68, 1.24, r1);
+        let crown1 = 1.0 - smoothstep(0.0, 0.72, r1);
+        let raw_i1 = sea - 1.5 + mask1 * 4.2 + crown1 * 3.2 + detail * 0.35;
+        let stepped_i1 = stepped_terrace(raw_i1, 1.0, 0.34);
+        if stepped_i1 > target_h {
+            target_h = stepped_i1;
+            // Lower shoreline ring stays sandy/rocky; lush summit (`> sea + 3.0`) grows grass, ferns & trees!
+            if target_h > sea + 3.0 {
+                shore_factor = 0.0;
+            } else {
+                shore_factor = shore_factor.max(0.85);
+            }
+        }
+    }
+
+    // Islet 2: Smaller picturesque white-sand spit & rocky islet at [-88, 76] separated by a crystal turquoise channel
+    let i2x = fx - SPAWN_CRATER_LAKE_ISLETS[1][0] as f32;
+    let i2z = fz - SPAWN_CRATER_LAKE_ISLETS[1][1] as f32;
+    let r2 = ((i2x / 5.1) * (i2x / 5.1) + (i2z / 4.3) * (i2z / 4.3)).sqrt()
+        + warp_b * 0.04;
+    if r2 < 1.28 {
+        let mask2 = 1.0 - smoothstep(0.54, 1.20, r2);
+        let crown2 = 1.0 - smoothstep(0.0, 0.56, r2);
+        let raw_i2 = sea - 1.2 + mask2 * 2.6 + crown2 * 1.9 + detail * 0.22;
+        let stepped_i2 = stepped_terrace(raw_i2, 1.0, 0.32);
+        if stepped_i2 > target_h {
+            target_h = stepped_i2;
+            if target_h > sea + 2.3 {
+                shore_factor = 0.0;
+            } else {
+                shore_factor = shore_factor.max(0.95);
+            }
+        }
+    }
+
+    // Gentle Abbey Bluff leveling pad around `[-46, 86]` (`y ≈ SEA_LEVEL + 12 = 56`) overlooking the lake!
+    let adx = fx - ABBEY_BLUFF_POS[0];
+    let adz = fz - ABBEY_BLUFF_POS[1];
+    let adist_sq = adx * adx + adz * adz;
+    if adist_sq < 26.0 * 26.0 {
+        let pad_t = 1.0 - smoothstep(13.0, 26.0, adist_sq.sqrt());
+        let abbey_bluff_h = sea + 12.0 + detail * 0.35;
+        target_h = lerp(target_h, abbey_bluff_h, pad_t * 0.85);
+        shore_factor *= 1.0 - pad_t;
+    }
+
+    let blend = 1.0 - smoothstep(66.0, OUTER_R, dist);
+    (lerp(h_f, target_h, blend), shore_factor * blend)
+}
+
 /// Evaluates the full 256m terrain column (blended height, biome, rivers, karst pools, sea stacks, craters) at `(wx, wz)`.
 pub fn evaluate_column(seed: u64, wx: i64, wz: i64) -> ColumnSample {
     let blend = sample_biome_blend(seed, wx, wz);
@@ -1458,7 +1623,10 @@ pub fn evaluate_column(seed: u64, wx: i64, wz: i64) -> ColumnSample {
     // Carve winding ribbon rivers & intimate mossy forest creeks through forest/valley biomes!
     let mut river_factor = 0.0f32;
     if biome_allows_rivers(primary) {
-        let (bed, basin) = sample_river_network(seed, fx, fz);
+        let (raw_bed, raw_basin) = sample_river_network(seed, fx, fz);
+        let damp = spawn_lake_and_abbey_river_damp(fx, fz);
+        let bed = raw_bed * damp;
+        let basin = raw_basin * damp;
         if basin > 0.005 {
             // Smooth valley trough slopes gracefully toward sea level so creeks have natural mossy banks
             let sea = SEA_LEVEL as f32;
@@ -1472,6 +1640,9 @@ pub fn evaluate_column(seed: u64, wx: i64, wz: i64) -> ColumnSample {
             river_factor = bed.max(basin * 0.35);
         }
     }
+
+    let (h_with_lake, lake_shore_factor) = apply_spawn_crater_lake(seed, fx, fz, h_f, detail);
+    h_f = h_with_lake;
 
     let final_h = h_f.round().clamp(4.0, 288.0) as i64;
 
@@ -1524,6 +1695,7 @@ pub fn evaluate_column(seed: u64, wx: i64, wz: i64) -> ColumnSample {
         waterfall_top,
         sea_stack_factor: primary_extras.sea_stack_factor * blend.weights[0],
         crater_cliff_factor: primary_extras.crater_cliff_factor * blend.weights[0],
+        lake_shore_factor,
         climate: blend.climate,
     }
 }
@@ -1660,8 +1832,9 @@ pub fn evaluate_columns_x8(seed: u64, wx0: i64, wz: i64) -> [ColumnSample; 8] {
 
         let mut river_factor = 0.0f32;
         if biome_allows_rivers(primary) {
-            let bed = river_bed_arr[lane];
-            let basin = river_basin_arr[lane];
+            let damp = spawn_lake_and_abbey_river_damp(fx, fz);
+            let bed = river_bed_arr[lane] * damp;
+            let basin = river_basin_arr[lane] * damp;
             if basin > 0.005 {
                 let sea = SEA_LEVEL as f32;
                 let valley_floor = sea + 1.8;
@@ -1678,6 +1851,9 @@ pub fn evaluate_columns_x8(seed: u64, wx0: i64, wz: i64) -> [ColumnSample; 8] {
                 river_factor = bed.max(basin * 0.35);
             }
         }
+
+        let (h_with_lake, lake_shore_factor) = apply_spawn_crater_lake(seed, fx, fz, h_f, detail);
+        h_f = h_with_lake;
 
         let final_h = h_f.round().clamp(4.0, 288.0) as i64;
 
@@ -1729,6 +1905,7 @@ pub fn evaluate_columns_x8(seed: u64, wx0: i64, wz: i64) -> [ColumnSample; 8] {
             waterfall_top,
             sea_stack_factor: primary_extras.sea_stack_factor * blend.weights[0],
             crater_cliff_factor: primary_extras.crater_cliff_factor * blend.weights[0],
+            lake_shore_factor,
             climate: blend.climate,
         }
     })

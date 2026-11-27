@@ -12,18 +12,22 @@ use serde::{Deserialize, Serialize};
 use vox_core::WorldPos;
 
 pub use controller::{
-    AETHERIUM_MIN_SAFE_Y, COYOTE_TIME_SECS, FOOTSTEP_STRIDE_METERS, GRAPPLE_MAX_RANGE, GRAVITY,
-    GrappleState, JUMP_BUFFER_SECS, JUMP_VELOCITY, LAVA_BACKWARD_NUDGE, LAVA_BOUNCE_COOLDOWN_SECS,
-    LAVA_BOUNCE_VELOCITY, MAX_FALL_SPEED, MAX_GRAVITY_SCALE, MAX_HEAD_WATER_DEPTH, MAX_STEP_HEIGHT,
-    MIN_GRAVITY_SCALE, MovementMode, OVERWORLD_MIN_SAFE_Y, PLAYER_EYE_HEIGHT, PLAYER_HALF_WIDTH,
-    PLAYER_HEIGHT, PLAYER_WIDTH, PlayerController, PlayerInput, SUBSTEP_SPEED_THRESHOLD,
-    UMBRA_MIN_SAFE_Y, can_place_block, dimension_min_safe_y, player_aabb,
+    AETHERIUM_MIN_SAFE_Y, APEX_HANG_GRAVITY_MULT, APEX_HANG_SPEED_THRESHOLD, COYOTE_TIME_SECS,
+    CROUCH_EYE_HEIGHT, CROUCH_LEDGE_MAX_DROP, FALL_GRAVITY_MULT, FOOTSTEP_STRIDE_METERS,
+    GRAPPLE_MAX_RANGE, GRAVITY, GrappleState, JUMP_BUFFER_SECS, JUMP_VELOCITY, LAVA_BACKWARD_NUDGE,
+    LAVA_BOUNCE_COOLDOWN_SECS, LAVA_BOUNCE_VELOCITY, MANTLE_COOLDOWN_SECS, MANTLE_EXIT_VELOCITY_Y,
+    MANTLE_MAX_HEIGHT, MANTLE_MIN_HEIGHT, MAX_FALL_SPEED, MAX_GRAVITY_SCALE, MAX_HEAD_WATER_DEPTH,
+    MAX_STEP_HEIGHT, MIN_GRAVITY_SCALE, MovementMode, OVERWORLD_MIN_SAFE_Y, PLAYER_EYE_HEIGHT,
+    PLAYER_HALF_WIDTH, PLAYER_HEIGHT, PLAYER_WIDTH, PlayerController, PlayerInput,
+    SPRINT_JUMP_BOOST, SUBSTEP_SPEED_THRESHOLD, UMBRA_MIN_SAFE_Y, VARIABLE_JUMP_CUT_MULT,
+    VARIABLE_JUMP_CUT_SPEED, WATER_EXIT_HOP_VELOCITY, can_place_block, dimension_min_safe_y,
+    player_aabb,
 };
 pub use feel::{
     BlockBreaker, CameraFeel, FRAGILE_TAP_MAX_DURATION_SECS, GRAPPLE_FOV_OFFSET_DEG,
-    HAND_SWING_SECS, OVERWORLD_BEDROCK_CEILING_Y, PORTAL_COOLDOWN_SECS, PORTAL_DWELL_SECS,
-    POST_BREAK_COOLDOWN_SECS, PortalTracker, SPRINT_FOV_OFFSET_DEG, UMBRA_BEDROCK_CEILING_Y,
-    is_unbreakable, material_break_duration,
+    HAND_SWING_SECS, MAX_STRAFE_ROLL_RAD, OVERWORLD_BEDROCK_CEILING_Y, PORTAL_COOLDOWN_SECS,
+    PORTAL_DWELL_SECS, POST_BREAK_COOLDOWN_SECS, PortalTracker, SPRINT_FOV_OFFSET_DEG,
+    UMBRA_BEDROCK_CEILING_Y, is_unbreakable, material_break_duration,
 };
 pub use raycast::{
     FnVoxelQuery, VoxelHit, VoxelQuery, is_solid_voxel, is_targetable_voxel,
@@ -484,11 +488,15 @@ mod tests {
         earth.step(&jump_in, 1.0 / 60.0, &world);
         aether.step(&jump_in, 1.0 / 60.0, &world);
 
+        let jump_hold = PlayerInput {
+            jump: true,
+            ..Default::default()
+        };
         let mut earth_peak = 1.0f32;
         let mut aether_peak = 1.0f32;
         for _ in 0..90 {
-            earth.step(&PlayerInput::default(), 1.0 / 60.0, &world);
-            aether.step(&PlayerInput::default(), 1.0 / 60.0, &world);
+            earth.step(&jump_hold, 1.0 / 60.0, &world);
+            aether.step(&jump_hold, 1.0 / 60.0, &world);
             earth_peak = earth_peak.max(earth.position.y);
             aether_peak = aether_peak.max(aether.position.y);
         }
@@ -1143,6 +1151,579 @@ mod tests {
         assert_eq!(
             breaker.update_in_dimension(0.06, true, Some(block_b), DimensionId::Overworld, false),
             Some(block_b)
+        );
+    }
+
+    #[test]
+    fn full_jump_clears_two_full_blocks_and_sprint_jump_boosts_momentum() {
+        let mut world = flat_floor_world(0, 16);
+        // 2-block-tall platform at x = 4..=8, y = 1..=2 (top surface at y = 3.0).
+        for x in 4..=8 {
+            for y in 1..=2 {
+                for z in -2..=2 {
+                    set_world_voxel(&mut world, x, y, z, VoxelId::STONE);
+                }
+            }
+        }
+
+        // 1. Standing jump on flat ground must clear >= 2.0 full blocks (peak >= 3.05 from y = 1.0).
+        let mut jumper = PlayerController::new(Vec3::new(0.5, 1.0, 0.5)).with_look(0.0, 0.0);
+        jumper.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        assert!(jumper.on_ground);
+
+        let jump_start = PlayerInput {
+            jump: true,
+            jump_pressed: true,
+            ..Default::default()
+        };
+        let jump_hold = PlayerInput {
+            jump: true,
+            ..Default::default()
+        };
+        jumper.update(&jump_start, 1.0 / 60.0, &world);
+        assert!(jumper.just_jumped, "launch tick must set just_jumped");
+
+        let mut peak_y = jumper.position.y;
+        for _ in 0..80 {
+            jumper.update(&jump_hold, 1.0 / 60.0, &world);
+            assert!(!jumper.just_jumped, "just_jumped must clear after takeoff tick");
+            peak_y = peak_y.max(jumper.position.y);
+        }
+        assert!(
+            peak_y >= 3.05,
+            "full jump from y=1.0 must clear 2 full blocks (>= 3.05), got peak_y={peak_y}"
+        );
+
+        // 2. Running jump from y = 1.0 lands cleanly on top of the 2-block platform at y = 3.0!
+        let mut climber = PlayerController::new(Vec3::new(1.8, 1.0, 0.5)).with_look(0.0, 0.0);
+        climber.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        let run_jump_start = PlayerInput {
+            forward: true,
+            jump: true,
+            jump_pressed: true,
+            ..Default::default()
+        };
+        let run_jump_hold = PlayerInput {
+            forward: true,
+            jump: true,
+            ..Default::default()
+        };
+        climber.update(&run_jump_start, 1.0 / 60.0, &world);
+        for _ in 0..45 {
+            climber.update(&run_jump_hold, 1.0 / 60.0, &world);
+            if climber.on_ground && climber.position.x > 4.2 {
+                break;
+            }
+        }
+        assert!(
+            climber.on_ground && (climber.position.y - 3.0).abs() < 1e-3 && climber.position.x > 4.0,
+            "running jump should land cleanly on 2-block platform (y=3.0), got pos={:?}, on_ground={}",
+            climber.position,
+            climber.on_ground
+        );
+
+        // 3. Sprint-jump adds forward momentum boost (+1.25 m/s) over plain walk-jump.
+        let flat = flat_floor_world(0, 24);
+        let mut sprinter = PlayerController::new(Vec3::new(0.5, 1.0, 0.5)).with_look(0.0, 0.0);
+        let sprint_run = PlayerInput {
+            forward: true,
+            sprint: true,
+            ..Default::default()
+        };
+        for _ in 0..30 {
+            sprinter.update(&sprint_run, 1.0 / 60.0, &flat);
+        }
+        let vx_before_jump = sprinter.velocity.x;
+        sprinter.update(
+            &PlayerInput {
+                forward: true,
+                sprint: true,
+                jump: true,
+                jump_pressed: true,
+                ..Default::default()
+            },
+            1.0 / 60.0,
+            &flat,
+        );
+        assert!(
+            sprinter.velocity.x > vx_before_jump + 0.9,
+            "sprint-jump should add forward impulse: before={vx_before_jump}, after={}",
+            sprinter.velocity.x
+        );
+    }
+
+    #[test]
+    fn variable_short_hop_is_measurably_lower_than_full_jump() {
+        let world = flat_floor_world(0, 8);
+        let jump_start = PlayerInput {
+            jump: true,
+            jump_pressed: true,
+            ..Default::default()
+        };
+        let jump_hold = PlayerInput {
+            jump: true,
+            ..Default::default()
+        };
+
+        let mut full = PlayerController::new(Vec3::new(0.5, 1.0, 0.5));
+        let mut short = PlayerController::new(Vec3::new(0.5, 1.0, 0.5));
+        full.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        short.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+
+        full.update(&jump_start, 1.0 / 60.0, &world);
+        short.update(&jump_start, 1.0 / 60.0, &world);
+
+        let mut full_peak = 1.0f32;
+        let mut short_peak = 1.0f32;
+        for tick in 0..80 {
+            full.update(&jump_hold, 1.0 / 60.0, &world);
+            // Release Space early after 2 ticks (~33ms) for a controlled short-hop.
+            let short_in = if tick < 2 {
+                jump_hold
+            } else {
+                PlayerInput::default()
+            };
+            short.update(&short_in, 1.0 / 60.0, &world);
+            full_peak = full_peak.max(full.position.y);
+            short_peak = short_peak.max(short.position.y);
+        }
+
+        assert!(full_peak >= 3.05, "full jump peak={full_peak}");
+        assert!(
+            short_peak > 1.70 && short_peak < full_peak - 0.55,
+            "short-hop should be measurably lower than full jump: short={short_peak}, full={full_peak}"
+        );
+    }
+
+    #[test]
+    fn asymmetric_gravity_falls_faster_than_ascent_and_apex_hang_softens_peak() {
+        let empty: HashMap<ChunkPos, Chunk64> = HashMap::new();
+        let dt = 1.0 / 60.0;
+
+        // Ascending gravity (vy = +8.0 -> 1.0× GRAVITY).
+        let mut asc = PlayerController::new(Vec3::new(0.5, 20.0, 0.5));
+        asc.velocity.y = 8.0;
+        asc.update(&PlayerInput::default(), dt, &empty);
+        let asc_accel = (8.0 - asc.velocity.y) / dt;
+
+        // Descending gravity (vy = -6.0 -> 1.38× GRAVITY).
+        let mut desc = PlayerController::new(Vec3::new(0.5, 20.0, 0.5));
+        desc.velocity.y = -6.0;
+        desc.update(&PlayerInput::default(), dt, &empty);
+        let desc_accel = (-6.0 - desc.velocity.y) / dt;
+
+        // Apex hang-time while holding jump (|vy| < 2.2 -> 0.78× GRAVITY).
+        let mut apex = PlayerController::new(Vec3::new(0.5, 20.0, 0.5));
+        apex.velocity.y = 1.2;
+        let hold_jump = PlayerInput {
+            jump: true,
+            ..Default::default()
+        };
+        apex.update(&hold_jump, dt, &empty);
+        let apex_accel = (1.2 - apex.velocity.y) / dt;
+
+        assert!(
+            (asc_accel - GRAVITY.abs()).abs() < 0.5,
+            "asc_accel={asc_accel}, expected ~{}",
+            GRAVITY.abs()
+        );
+        assert!(
+            desc_accel > asc_accel * 1.32,
+            "falling gravity must accelerate faster than ascent: desc={desc_accel}, asc={asc_accel}"
+        );
+        assert!(
+            apex_accel < asc_accel * 0.84,
+            "apex hang should reduce gravity near jump peak: apex={apex_accel}, asc={asc_accel}"
+        );
+    }
+
+    #[test]
+    fn automatic_two_block_ledge_mantle_climbs_wall_and_checks_headroom() {
+        let mut world = flat_floor_world(0, 12);
+        // 2-block wall at x = 3..=6, y = 1..=2 (standable top at y = 3.0, clear headroom y = 3..=4).
+        for x in 3..=6 {
+            for y in 1..=2 {
+                for z in -2..=2 {
+                    set_world_voxel(&mut world, x, y, z, VoxelId::STONE);
+                }
+            }
+        }
+
+        // Player airborne right against the 2-block wall pressing forward (e.g. mid-short-hop).
+        let mut player = PlayerController::new(Vec3::new(2.68, 1.05, 0.5)).with_look(0.0, 0.0);
+        player.velocity = Vec3::new(3.5, 1.0, 0.0);
+        let press_fwd = PlayerInput {
+            forward: true,
+            ..Default::default()
+        };
+
+        let mut mantled = false;
+        let mut min_step_offset = 0.0f32;
+        for _ in 0..45 {
+            player.update(&press_fwd, 1.0 / 60.0, &world);
+            if player.just_mantled {
+                mantled = true;
+                min_step_offset = min_step_offset.min(player.camera_step_offset_y);
+            }
+        }
+
+        assert!(mantled, "airborne player pressing into 2-block wall should auto-mantle");
+        assert!(
+            min_step_offset < -0.8,
+            "mantle should absorb vertical hoist into camera_step_offset_y, got {min_step_offset}"
+        );
+        assert!(
+            player.position.y >= 2.99 && player.position.x > 3.0,
+            "player should land cleanly on top of 2-block ledge, got pos={:?}",
+            player.position
+        );
+
+        // Low headroom check: seal y = 4 directly above the ledge (only 1 empty block at y = 3).
+        for x in 3..=6 {
+            for z in -2..=2 {
+                set_world_voxel(&mut world, x, 4, z, VoxelId::STONE);
+            }
+        }
+        let mut blocked = PlayerController::new(Vec3::new(2.68, 1.05, 0.5)).with_look(0.0, 0.0);
+        blocked.velocity = Vec3::new(3.5, 1.0, 0.0);
+        for _ in 0..20 {
+            blocked.update(&press_fwd, 1.0 / 60.0, &world);
+            assert!(
+                !blocked.just_mantled,
+                "must NOT mantle into ledge without 2 full blocks of headroom"
+            );
+        }
+        assert!(blocked.position.x + PLAYER_HALF_WIDTH <= 3.0 + 1e-3);
+    }
+
+    #[test]
+    fn smooth_camera_step_offset_absorbs_auto_step_without_eye_teleport() {
+        let mut world = flat_floor_world(0, 12);
+        // 1-block step at x = 3..=8, y = 1 (top at y = 2.0).
+        for x in 3..=8 {
+            for z in -2..=2 {
+                set_world_voxel(&mut world, x, 1, z, VoxelId::GRASS);
+            }
+        }
+
+        let mut player = PlayerController::new(Vec3::new(2.2, 1.0, 0.5)).with_look(0.0, 0.0);
+        player.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        let walk = PlayerInput {
+            forward: true,
+            ..Default::default()
+        };
+
+        let mut saw_step = false;
+        let mut eye_jump_on_step = 0.0f32;
+        let mut offset_on_step = 0.0f32;
+        for _ in 0..60 {
+            let y_before = player.position.y;
+            let eye_before = player.eye_position().y;
+            player.update(&walk, 1.0 / 60.0, &world);
+            if player.position.y - y_before > 0.5 {
+                saw_step = true;
+                eye_jump_on_step = (player.eye_position().y - eye_before).abs();
+                offset_on_step = player.camera_step_offset_y;
+                break;
+            }
+        }
+
+        assert!(saw_step, "player should auto-step onto 1-block ledge");
+        assert!(
+            offset_on_step < -0.7,
+            "auto-step must absorb +1.0 rise into camera_step_offset_y, got {offset_on_step}"
+        );
+        assert!(
+            eye_jump_on_step < 0.25,
+            "eye_position must NOT snap instantaneously on 1-block auto-step: jump={eye_jump_on_step}"
+        );
+
+        // Over ~0.5s the offset smoothly decays back to 0.0.
+        for _ in 0..35 {
+            player.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        }
+        assert!(
+            player.camera_step_offset_y.abs() < 0.02,
+            "camera_step_offset_y should decay smoothly to 0, got {}",
+            player.camera_step_offset_y
+        );
+        assert!((player.eye_position().y - (2.0 + PLAYER_EYE_HEIGHT)).abs() < 0.03);
+    }
+
+    #[test]
+    fn smooth_crouch_eye_height_and_ledge_guard_prevent_cliff_falls() {
+        let mut world = HashMap::new();
+        // Elevated cliff platform at y = 10, x in [-2..=2], z in [-4..=8] (drop > 10m past x = 2).
+        for x in -2..=2 {
+            for z in -4..=8 {
+                set_world_voxel(&mut world, x, 10, z, VoxelId::STONE);
+            }
+        }
+
+        let mut player = PlayerController::new(Vec3::new(2.2, 11.0, 0.5)).with_look(0.0, 0.0);
+        player.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        assert!(player.on_ground);
+        assert!((player.current_eye_height - PLAYER_EYE_HEIGHT).abs() < 1e-4);
+
+        // Crouch while walking diagonally (+X toward cliff drop, +Z along the cliff edge).
+        let crouch_diag = PlayerInput {
+            forward: true,
+            right: true,
+            crouch: true,
+            ..Default::default()
+        };
+        for _ in 0..90 {
+            player.update(&crouch_diag, 1.0 / 60.0, &world);
+        }
+
+        assert!(
+            player.on_ground && (player.position.y - 11.0).abs() < 1e-3,
+            "crouch ledge-guard must stop player from falling off cliff: pos={:?}, on_ground={}",
+            player.position,
+            player.on_ground
+        );
+        assert!(
+            player.position.z > 2.5,
+            "independent X/Z ledge-guard must allow sliding smoothly along cliff edge: z={}",
+            player.position.z
+        );
+        assert!(
+            (player.current_eye_height - CROUCH_EYE_HEIGHT).abs() < 0.02,
+            "crouch should smoothly lower eye height to ~1.24, got {}",
+            player.current_eye_height
+        );
+
+        // Overhead clearance check: place low ceiling directly above player at y = 12, then release crouch.
+        let px = player.position.x.floor() as i64;
+        let pz = player.position.z.floor() as i64;
+        for ox in -1..=1 {
+            for oz in -1..=1 {
+                set_world_voxel(&mut world, px + ox, 12, pz + oz, VoxelId::STONE);
+            }
+        }
+        for _ in 0..30 {
+            player.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        }
+        assert!(
+            player.current_eye_height < CROUCH_EYE_HEIGHT + 0.05,
+            "low overhead ceiling must keep player crouched: eye_h={}",
+            player.current_eye_height
+        );
+
+        // Clearing ceiling lets eye height smoothly interpolate back to standing 1.60.
+        for ox in -1..=1 {
+            for oz in -1..=1 {
+                set_world_voxel(&mut world, px + ox, 12, pz + oz, VoxelId::AIR);
+            }
+        }
+        for _ in 0..40 {
+            player.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        }
+        assert!(
+            (player.current_eye_height - PLAYER_EYE_HEIGHT).abs() < 0.02,
+            "clearing overhead block should smoothly restore standing eye height, got {}",
+            player.current_eye_height
+        );
+
+        // Safe 1-block stair drop (1.0m <= 1.2m) MUST still be traversable while crouching.
+        for x in -2..=2 {
+            for z in 9..=12 {
+                set_world_voxel(&mut world, x, 9, z, VoxelId::STONE);
+            }
+        }
+        let mut stair = PlayerController::new(Vec3::new(0.5, 11.0, 8.5))
+            .with_look(std::f32::consts::FRAC_PI_2, 0.0);
+        stair.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        let crouch_fwd = PlayerInput {
+            forward: true,
+            crouch: true,
+            ..Default::default()
+        };
+        for _ in 0..75 {
+            stair.update(&crouch_fwd, 1.0 / 60.0, &world);
+        }
+        assert!(
+            stair.on_ground && (stair.position.y - 10.0).abs() < 1e-3 && stair.position.z > 9.3,
+            "crouching should allow stepping down a safe 1-block stair (1.0m <= 1.2m), got pos={:?}",
+            stair.position
+        );
+    }
+
+    #[test]
+    fn water_exit_shoreline_hop_clears_bank_and_emits_water_events() {
+        let mut world = flat_floor_world(0, 12);
+        // Water pool at x = -2..=4, y = 1..=3 (surface y = 4.0).
+        for x in -2..=4 {
+            for y in 1..=3 {
+                for z in -3..=3 {
+                    set_world_voxel(&mut world, x, y, z, VoxelId::WATER);
+                }
+            }
+        }
+        // Dry shoreline bank at x = 5..=8, y = 1..=3 (bank top y = 4.0, open air above).
+        for x in 5..=8 {
+            for y in 1..=3 {
+                for z in -3..=3 {
+                    set_world_voxel(&mut world, x, y, z, VoxelId::GRASS);
+                }
+            }
+        }
+
+        // 1. Drop into pool from above -> just_entered_water + positive water_impact_speed.
+        let mut player = PlayerController::new(Vec3::new(3.5, 7.5, 0.5)).with_look(0.0, 0.0);
+        let mut entered = false;
+        let mut impact_speed = 0.0f32;
+        for _ in 0..60 {
+            player.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+            if player.just_entered_water {
+                entered = true;
+                impact_speed = player.water_impact_speed;
+                break;
+            }
+        }
+        assert!(entered, "dropping into water must trigger just_entered_water");
+        assert!(
+            impact_speed > 5.0,
+            "splash impact speed should reflect fall velocity, got {impact_speed}"
+        );
+
+        // Next tick clears just_entered_water & water_impact_speed.
+        player.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+        assert!(!player.just_entered_water);
+        assert_eq!(player.water_impact_speed, 0.0);
+
+        // 2. Swim against the shoreline bank pressing forward + jump -> effortless exit onto shore!
+        player.position = Vec3::new(4.65, 2.5, 0.5);
+        player.velocity = Vec3::ZERO;
+        let exit_input = PlayerInput {
+            forward: true,
+            jump: true,
+            ..Default::default()
+        };
+        let mut exited_water = false;
+        let mut peak_vy = 0.0f32;
+        for _ in 0..90 {
+            player.update(&exit_input, 1.0 / 60.0, &world);
+            peak_vy = peak_vy.max(player.velocity.y);
+            if player.just_exited_water {
+                exited_water = true;
+            }
+            if !player.in_water && player.position.x > 5.2 && player.position.y >= 3.95 {
+                break;
+            }
+        }
+        assert!(
+            peak_vy >= 7.0,
+            "shoreline hop should boost upward velocity (~7.4 m/s), got peak_vy={peak_vy}"
+        );
+        assert!(exited_water, "climbing onto bank must emit just_exited_water");
+        assert!(
+            !player.in_water && player.position.x > 5.0 && player.position.y >= 3.95,
+            "player should climb cleanly onto dry shoreline at y=4.0, got pos={:?}, in_water={}",
+            player.position,
+            player.in_water
+        );
+    }
+
+    #[test]
+    fn lateral_speed_signed_and_camera_feel_v5_roll_jump_kick_and_idle_breath() {
+        let world = flat_floor_world(0, 12);
+        let mut player = PlayerController::new(Vec3::new(0.5, 1.0, 0.5)).with_look(0.0, 0.0);
+        player.update(&PlayerInput::default(), 1.0 / 60.0, &world);
+
+        // Strafing right (yaw=0 -> flat_right=+Z) produces positive lateral_speed_signed.
+        let strafe_right = PlayerInput {
+            right: true,
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            player.update(&strafe_right, 1.0 / 60.0, &world);
+        }
+        assert!(
+            player.lateral_speed_signed > 3.0,
+            "strafing right must yield positive lateral_speed_signed, got {}",
+            player.lateral_speed_signed
+        );
+
+        // Strafing left produces negative lateral_speed_signed.
+        let strafe_left = PlayerInput {
+            left: true,
+            ..Default::default()
+        };
+        for _ in 0..30 {
+            player.update(&strafe_left, 1.0 / 60.0, &world);
+        }
+        assert!(
+            player.lateral_speed_signed < -3.0,
+            "strafing left must yield negative lateral_speed_signed, got {}",
+            player.lateral_speed_signed
+        );
+
+        // CameraFeel::update_v5: strafe roll, jump/mantle kick, and living idle breathing sway.
+        let mut feel = CameraFeel::new();
+        for _ in 0..30 {
+            feel.update_v5(1.0 / 60.0, 5.8, 5.8, true, true, false, false, false, 0.0, false, false);
+        }
+        assert!(
+            feel.roll_rad > 0.008 && feel.roll_rad <= MAX_STRAFE_ROLL_RAD + 1e-5,
+            "strafing right should bank roll_rad smoothly within ±0.018 rad, got {}",
+            feel.roll_rad
+        );
+
+        // Flying mode damps roll cleanly toward 0.
+        for _ in 0..45 {
+            feel.update_v5(1.0 / 60.0, 20.0, 12.0, false, false, true, false, false, 0.0, false, false);
+        }
+        assert!(
+            feel.roll_rad.abs() < 0.001,
+            "roll_rad should damp cleanly to 0 in Fly mode, got {}",
+            feel.roll_rad
+        );
+
+        // Jump takeoff & mantle hoist trigger tactile jump_kick_y and settle back to 0.
+        feel.reset();
+        feel.update_v5(1.0 / 60.0, 4.0, 0.0, false, true, false, false, false, 0.0, true, false);
+        let mut min_jump_kick = feel.jump_kick_y;
+        for _ in 0..6 {
+            feel.update_v5(1.0 / 60.0, 4.0, 0.0, false, true, false, false, false, 0.0, false, false);
+            min_jump_kick = min_jump_kick.min(feel.jump_kick_y);
+        }
+        assert!(
+            min_jump_kick < -0.01,
+            "just_jumped should induce tactile jump_kick_y, got {min_jump_kick}"
+        );
+        // eye_world_offset includes jump_kick_y.
+        let offset_with_kick = feel.eye_world_offset(Vec3::Z);
+        assert!(
+            (offset_with_kick.y - (feel.bob_offset.y + feel.landing_dip + feel.jump_kick_y)).abs()
+                < 1e-6
+        );
+
+        // Mantle triggers a stronger hoist kick than a plain jump.
+        feel.reset();
+        feel.update_v5(1.0 / 60.0, 3.0, 0.0, false, true, false, false, false, 0.0, false, true);
+        let mut min_mantle_kick = feel.jump_kick_y;
+        for _ in 0..6 {
+            feel.update_v5(1.0 / 60.0, 3.0, 0.0, false, true, false, false, false, 0.0, false, false);
+            min_mantle_kick = min_mantle_kick.min(feel.jump_kick_y);
+        }
+        assert!(
+            min_mantle_kick < min_jump_kick,
+            "mantle hoist kick ({min_mantle_kick}) should be stronger than jump kick ({min_jump_kick})"
+        );
+
+        // Idle living breathing sway gently moves viewmodel_bob while bob_offset remains 0.
+        feel.reset();
+        let mut max_idle_sway = 0.0f32;
+        for _ in 0..90 {
+            feel.update_v5(1.0 / 60.0, 0.0, 0.0, true, true, false, false, false, 0.0, false, false);
+            assert_eq!(feel.bob_offset, glam::Vec2::ZERO);
+            max_idle_sway =
+                max_idle_sway.max(feel.viewmodel_bob[0].hypot(feel.viewmodel_bob[1]));
+        }
+        assert!(
+            max_idle_sway > 0.002 && max_idle_sway < 0.01,
+            "idle breathing should produce subtle living viewmodel sway, got {max_idle_sway}"
         );
     }
 }

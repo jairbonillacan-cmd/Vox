@@ -115,6 +115,9 @@ pub fn sun_direction_from_time_of_day(time_of_day_hours: f32) -> Vec3 {
     Vec3::new(horiz * 0.82, elev * 0.94, -horiz * 0.52 - 0.22).normalize()
 }
 
+/// Límite seguro de inclinación lateral (roll) en modo Primera Persona (`±0.15 rad ≈ ±8.6°`).
+pub const MAX_CAMERA_ROLL_RAD: f32 = 0.15;
+
 #[derive(Debug, Clone)]
 pub struct DualCamera {
     pub mode: CameraMode,
@@ -122,6 +125,8 @@ pub struct DualCamera {
     pub velocity: Vec3,
     pub yaw: f32,
     pub pitch: f32,
+    /// Inclinación lateral suave (roll) alrededor del eje frontal en modo Primera Persona (clamped a `±0.15 rad`).
+    pub roll_rad: f32,
     pub fov_y_rad: f32,
     /// Escala de vista ortográfica en modo Isométrico (altura media en metros).
     pub iso_zoom: f32,
@@ -137,6 +142,7 @@ impl DualCamera {
             velocity: Vec3::ZERO,
             yaw: -0.65,
             pitch: -0.18,
+            roll_rad: 0.0,
             fov_y_rad: 72.0_f32.to_radians(),
             iso_zoom: 52.0,
             iso_yaw: std::f32::consts::FRAC_PI_4,
@@ -190,6 +196,52 @@ impl DualCamera {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
         Vec3::new(cy * cp, sp, sy * cp).normalize()
+    }
+
+    /// Vector `up` para Primera Persona incorporando `roll_rad` (clamped a `±0.15 rad`).
+    /// Cuando `roll_rad == 0.0`, devuelve exactamente `Vec3::Y` para una matriz vista idéntica bit a bit.
+    #[inline]
+    pub fn up_fps(&self) -> Vec3 {
+        if !self.roll_rad.is_finite() || self.roll_rad == 0.0 {
+            return Vec3::Y;
+        }
+        let roll = self
+            .roll_rad
+            .clamp(-MAX_CAMERA_ROLL_RAD, MAX_CAMERA_ROLL_RAD);
+        let fwd = self.forward_fps();
+        let base_right = fwd.cross(Vec3::Y).normalize_or_zero();
+        if base_right.length_squared() < 1e-6 {
+            return Vec3::Y;
+        }
+        let base_up = base_right.cross(fwd).normalize();
+        let (sr, cr) = roll.sin_cos();
+        (base_up * cr + base_right * sr).normalize()
+    }
+
+    #[inline]
+    fn isometric_eye(&self) -> Vec3 {
+        let pitch = 35.264_f32.to_radians();
+        let dist = 340.0;
+        let (sy, cy) = self.iso_yaw.sin_cos();
+        let (sp, cp) = pitch.sin_cos();
+        let offset = Vec3::new(cy * cp, sp, sy * cp) * dist;
+        self.position + offset
+    }
+
+    /// Calcula la matriz de vista (`view`) aplicando rotación `roll_rad` suave alrededor del eje frontal
+    /// en modo `FirstPerson` (clamped a `±0.15 rad`).
+    pub fn view_matrix(&self) -> Mat4 {
+        match self.mode {
+            CameraMode::FirstPerson => {
+                let fwd = self.forward_fps();
+                let up = self.up_fps();
+                Mat4::look_to_rh(self.position, fwd, up)
+            }
+            CameraMode::Isometric => {
+                let eye = self.isometric_eye();
+                Mat4::look_at_rh(eye, self.position, Vec3::Y)
+            }
+        }
     }
 
     pub fn update(&mut self, input: &CameraInput, dt: f32) {
@@ -269,8 +321,7 @@ impl DualCamera {
         let aspect = aspect.max(0.1);
         match self.mode {
             CameraMode::FirstPerson => {
-                let fwd = self.forward_fps();
-                let view = Mat4::look_to_rh(self.position, fwd, Vec3::Y);
+                let view = self.view_matrix();
                 let proj = Mat4::perspective_infinite_reverse_rh(
                     self.fov_y_rad,
                     aspect,
@@ -280,12 +331,7 @@ impl DualCamera {
                 (vp, vp.inverse(), self.position)
             }
             CameraMode::Isometric => {
-                let pitch = 35.264_f32.to_radians();
-                let dist = 340.0;
-                let (sy, cy) = self.iso_yaw.sin_cos();
-                let (sp, cp) = pitch.sin_cos();
-                let offset = Vec3::new(cy * cp, sp, sy * cp) * dist;
-                let eye = self.position + offset;
+                let eye = self.isometric_eye();
                 let view = Mat4::look_at_rh(eye, self.position, Vec3::Y);
                 let half_h = self.iso_zoom;
                 let half_w = half_h * aspect;
@@ -382,5 +428,73 @@ mod tests {
         let iso_frustum = cam.frustum(16.0 / 9.0);
         assert!(iso_frustum.is_chunk_visible(ChunkPos::new(0, 0, 0)));
         assert!(!iso_frustum.is_chunk_visible(ChunkPos::new(20, 0, 20)));
+    }
+
+    #[test]
+    fn camera_roll_zero_is_bit_identical_and_nonzero_tilts_right_and_up_smoothly() {
+        let mut cam = DualCamera::new(Vec3::new(4.0, 12.0, -7.0));
+        cam.yaw = 0.0; // mira hacia +X
+        cam.pitch = 0.0;
+        assert_eq!(cam.roll_rad, 0.0);
+
+        let expected_zero = Mat4::look_to_rh(cam.position, cam.forward_fps(), Vec3::Y);
+        let actual_zero = cam.view_matrix();
+        let expected_arr = expected_zero.to_cols_array();
+        let actual_arr = actual_zero.to_cols_array();
+        for (a, b) in actual_arr.iter().zip(expected_arr.iter()) {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "roll_rad = 0.0 must produce a bit-identical view matrix"
+            );
+        }
+
+        // Nonzero positive roll (+0.08 rad) rotates right/up around forward (+X) smoothly
+        let angle = 0.08_f32;
+        cam.roll_rad = angle;
+        let rolled = cam.view_matrix();
+        let right_vec = rolled.row(0).truncate();
+        let up_vec = rolled.row(1).truncate();
+        let neg_fwd = rolled.row(2).truncate();
+
+        // Forward axis stays strictly unchanged (-X in row 2 of right-handed view matrix)
+        assert!((neg_fwd - (-Vec3::X)).length() < 1e-5);
+        // Orthonormal basis preserved
+        assert!((right_vec.length() - 1.0).abs() < 1e-5);
+        assert!((up_vec.length() - 1.0).abs() < 1e-5);
+        assert!(right_vec.dot(up_vec).abs() < 1e-5);
+
+        // Expected tilt: base_right = +Z, base_up = +Y
+        let (sa, ca) = angle.sin_cos();
+        let exp_right = Vec3::new(0.0, -sa, ca);
+        let exp_up = Vec3::new(0.0, ca, sa);
+        assert!(
+            (right_vec - exp_right).length() < 1e-5,
+            "rolled right={right_vec:?}, expected={exp_right:?}"
+        );
+        assert!(
+            (up_vec - exp_up).length() < 1e-5,
+            "rolled up={up_vec:?}, expected={exp_up:?}"
+        );
+
+        // Extreme roll values are safely clamped to ±MAX_CAMERA_ROLL_RAD (±0.15 rad)
+        cam.roll_rad = 0.90;
+        let clamped_pos = cam.view_matrix();
+        cam.roll_rad = MAX_CAMERA_ROLL_RAD;
+        let at_limit = cam.view_matrix();
+        for (a, b) in clamped_pos
+            .to_cols_array()
+            .iter()
+            .zip(at_limit.to_cols_array().iter())
+        {
+            assert_eq!(a.to_bits(), b.to_bits(), "roll must clamp safely to +0.15 rad");
+        }
+
+        // Isometric mode ignores roll_rad completely
+        cam.mode = CameraMode::Isometric;
+        let iso_with_roll = cam.view_matrix();
+        cam.roll_rad = 0.0;
+        let iso_no_roll = cam.view_matrix();
+        assert_eq!(iso_with_roll.to_cols_array(), iso_no_roll.to_cols_array());
     }
 }

@@ -48,7 +48,7 @@ fn decode_normal(dir: u32) -> vec3<f32> {
     switch dir {
         case 0u: { return vec3<f32>(1.0, 0.0, 0.0); }
         case 1u: { return vec3<f32>(-1.0, 0.0, 0.0); }
-        case 2u: { return vec3<f32>(0.0, 1.0, 0.0); }
+        case 2u, 6u, 7u: { return vec3<f32>(0.0, 1.0, 0.0); }
         case 3u: { return vec3<f32>(0.0, -1.0, 0.0); }
         case 4u: { return vec3<f32>(0.0, 0.0, 1.0); }
         default: { return vec3<f32>(0.0, 0.0, -1.0); }
@@ -84,6 +84,40 @@ fn vs_main(v: VsIn) -> VsOut {
     var world_pos = chunk.origin.xyz + vec3<f32>(lx, ly, lz);
     let is_alpha_cutout = (flags & 8u) != 0u;
     let wind_amp = clamp(frame.env_params.y, 0.25, 2.0);
+
+    // 3-plane star/fan volumetric undergrowth (`FLORA_STAR = 32u`: FERN=81, TALL_GRASS=80, WILDFLOWER_BLUE=15).
+    // Zero cost for opaque/foliage/Low terrain (never runs when !is_alpha_cutout!).
+    if is_alpha_cutout && (flags & 32u) != 0u {
+        let u = tile_u;
+        let is_top = select(0.0, 1.0, (flags & 1u) != 0u);
+        var cx = lx - u;
+        var cz = lz - u;
+        if face_dir == 6u {
+            cx = lx - (1.0 - u);
+            cz = lz - u;
+        } else if face_dir == 7u {
+            cx = lx - u;
+            cz = lz - is_top;
+        }
+        let cy = ly - is_top;
+        let world_cell = chunk.origin.xyz + vec3<f32>(cx, cy, cz);
+
+        let h1 = hash21_vox(world_cell.xz + vec2<f32>(13.7, 29.3));
+        let h2 = hash21_vox(world_cell.xz + vec2<f32>(71.9, 41.1));
+        let h3 = hash21_vox(world_cell.xz + vec2<f32>(19.3, 83.7));
+        let plane_idx = select(select(0.0, 1.0, face_dir == 6u), 2.0, face_dir == 7u);
+        let base_ang = h1 * 6.2831853 + plane_idx * 1.04719755; // 0°, 60°, 120° star
+        let jitter = (vec2<f32>(h2, h3) - vec2<f32>(0.5)) * 0.28; // ±0.14m organic placement
+        let plant_h = mix(0.72, 1.25, fract(h1 * 3.71 + h2 * 1.93));
+        let side = u * 2.0 - 1.0;
+        let radius = select(mix(0.46, 0.54, is_top), mix(0.42, 0.68, is_top), tex_layer == 81u);
+        let lean_ang = h3 * 6.2831853;
+        let lean_mag = mix(0.04, 0.14, fract(h2 * 5.17)) * is_top;
+        let lean = vec2<f32>(cos(lean_ang), sin(lean_ang)) * lean_mag;
+        let dir_xz = vec2<f32>(cos(base_ang), sin(base_ang));
+        let pos_xz = world_cell.xz + vec2<f32>(0.5) + jitter + dir_xz * (side * radius) + lean;
+        world_pos = vec3<f32>(pos_xz.x, world_cell.y + is_top * plant_h, pos_xz.y);
+    }
 
     if is_alpha_cutout && tex_layer == 82u {
         let t = frame.camera_pos.w;
@@ -335,7 +369,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let rtgi_enabled = frame.render_flags.w > 0.5 && probe_grid.origin_probes.w != 0;
     if rtgi_enabled {
         let rtgi = sample_rtgi_probes(in.world_pos, geom_n, frame.render_flags.w);
-        let cool_sky_tint = atm.sky_hemi * rtgi.sky_vis * surface_sun_mask * (0.12 + 0.08 * max(geom_n.y, 0.0));
+        // Luminous cool sky-blue bounce on shaded vertical trunks & open-sky surfaces (Photos 1, 3, 4!)
+        let vertical_shade_bounce = 0.09 * (1.0 - shadow) * (1.0 - abs(geom_n.y));
+        let cool_sky_tint = atm.sky_hemi * rtgi.sky_vis * surface_sun_mask * (0.15 + 0.08 * max(geom_n.y, 0.0) + vertical_shade_bounce);
         let shaded_floor = vec3<f32>(0.014, 0.018, 0.026)
             * max(light_energy, 0.16 + atm.moon_energy * 0.25)
             * surface_sun_mask
@@ -397,16 +433,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if is_foliage && atm.direct_sun_energy > 0.01 {
         let v_dot_sun = max(dot(view_dir, eff_sun), 0.0);
         let is_conifer = in.tex_layer == 63u || in.tex_layer == 64u;
+        let is_birch_oak = in.tex_layer == 6u || in.tex_layer == 61u;
+        let is_gold_leaf = in.tex_layer == 7u;
+        let warm_mix = max(atm.golden, atm.deep_sunset) * 0.65;
+
         let conifer_scale = select(1.0, 0.40, is_conifer);
-        let forward_glow = pow(v_dot_sun, 4.5) * 0.86 + pow(v_dot_sun, 1.8) * 0.26;
-        let back_wrap = max(-ndl_geom, 0.0) * 0.36 + (1.0 - abs(ndl_geom)) * 0.14;
-        let canopy_pass = max(shadow * 0.90, canopy_sky_vis * (0.28 + 0.50 * cloud_vis) * 0.80);
-        let sss_tint = mix(
-            albedo * vec3<f32>(1.24, 1.16, 0.68),
-            albedo * vec3<f32>(1.52, 0.92, 0.42),
-            max(atm.golden, atm.deep_sunset) * 0.65
+        let up_look = smoothstep(-0.15, 0.48, view_dir.y);
+        let canopy_boost = select(1.0, 1.18 + 0.42 * up_look, is_birch_oak || is_gold_leaf);
+
+        let forward_glow = pow(v_dot_sun, 5.0) * 1.18 + pow(v_dot_sun, 2.0) * 0.38;
+        let back_wrap = max(-ndl_geom, 0.0) * 0.42 + (1.0 - abs(ndl_geom)) * 0.16;
+        let canopy_pass = max(shadow * 0.94, canopy_sky_vis * (0.30 + 0.56 * cloud_vis) * 0.86);
+
+        var sss_tint = mix(
+            albedo * vec3<f32>(1.26, 1.18, 0.68),
+            albedo * vec3<f32>(1.56, 0.94, 0.42),
+            warm_mix
         );
-        foliage_sss = sss_tint * sun_color * (forward_glow * 0.42 + back_wrap * 0.22) * canopy_pass * conifer_scale;
+        if is_birch_oak {
+            // Luminous translucent chartreuse-emerald chlorophyll glow when backlit against the sun
+            let chart_day = albedo * vec3<f32>(1.48, 1.66, 0.44) + vec3<f32>(0.075, 0.135, 0.008) * albedo.g;
+            let chart_gold = albedo * vec3<f32>(1.82, 1.38, 0.30) + vec3<f32>(0.115, 0.095, 0.006) * albedo.g;
+            sss_tint = mix(chart_day, chart_gold, warm_mix);
+        } else if is_gold_leaf {
+            // Radiant translucent warm honey-gold birch canopy glow
+            let gold_day = albedo * vec3<f32>(1.72, 1.40, 0.34) + vec3<f32>(0.095, 0.058, 0.004);
+            let gold_warm = albedo * vec3<f32>(1.96, 1.16, 0.24) + vec3<f32>(0.115, 0.048, 0.003);
+            sss_tint = mix(gold_day, gold_warm, warm_mix);
+        }
+        foliage_sss = sss_tint * sun_color * (forward_glow * 0.46 + back_wrap * 0.24) * canopy_pass * canopy_boost * conifer_scale;
     }
 
     var lit = (direct_diffuse + moon_diffuse + albedo * indirect * dir_shade + foliage_sss) * combined_ao + direct_spec + moon_spec + wet_env_spec;
@@ -555,16 +610,46 @@ fn fs_flora(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let v_dot_sun = max(dot(view_dir, eff_sun), 0.0);
-    let forward_glow = pow(v_dot_sun, 4.0) * 0.92 + pow(v_dot_sun, 1.6) * 0.30;
-    let canopy_pass = max(shadow * 0.94, canopy_sky_vis * (0.28 + 0.46 * cloud_vis) * 0.72);
-    let sss_tint = mix(
-        albedo * vec3<f32>(1.28, 1.20, 0.74),
-        albedo * vec3<f32>(1.56, 0.94, 0.46),
-        max(atm.golden, atm.deep_sunset) * 0.65
-    );
     let is_conifer = in.tex_layer == 63u || in.tex_layer == 64u;
-    let sss_scale = select(1.0, 0.45, is_conifer);
-    let flora_sss = sss_tint * sun_color * (forward_glow * 0.46 + 0.14) * canopy_pass * sss_scale * atm.direct_sun_energy;
+    let is_birch_oak = in.tex_layer == 6u || in.tex_layer == 61u;
+    let is_gold_leaf = in.tex_layer == 7u;
+    let is_fern = in.tex_layer == 81u;
+    let is_bluebell = in.tex_layer == 15u;
+    let warm_mix = max(atm.golden, atm.deep_sunset) * 0.65;
+
+    let up_look = smoothstep(-0.15, 0.48, view_dir.y);
+    let tip_glow = 1.0 - clamp(in.uv.y, 0.0, 1.0);
+    let forward_glow = pow(v_dot_sun, 4.6) * 1.16 + pow(v_dot_sun, 1.8) * 0.38;
+    let canopy_pass = max(shadow * 0.95, canopy_sky_vis * (0.30 + 0.54 * cloud_vis) * 0.82);
+
+    var sss_tint = mix(
+        albedo * vec3<f32>(1.28, 1.20, 0.72),
+        albedo * vec3<f32>(1.58, 0.96, 0.44),
+        warm_mix
+    );
+    var hero_scale = select(1.0, 0.45, is_conifer);
+    if is_birch_oak {
+        let chart_day = albedo * vec3<f32>(1.50, 1.70, 0.44) + vec3<f32>(0.08, 0.145, 0.008) * albedo.g;
+        let chart_gold = albedo * vec3<f32>(1.86, 1.40, 0.30) + vec3<f32>(0.12, 0.10, 0.006) * albedo.g;
+        sss_tint = mix(chart_day, chart_gold, warm_mix);
+        hero_scale = 1.20 + 0.44 * up_look;
+    } else if is_gold_leaf {
+        let gold_day = albedo * vec3<f32>(1.74, 1.42, 0.34) + vec3<f32>(0.10, 0.062, 0.004);
+        let gold_warm = albedo * vec3<f32>(1.98, 1.18, 0.24) + vec3<f32>(0.12, 0.052, 0.003);
+        sss_tint = mix(gold_day, gold_warm, warm_mix);
+        hero_scale = 1.20 + 0.42 * up_look;
+    } else if is_fern {
+        // Feathery sunlit chartreuse-emerald fern translucency (strongest along arching upper frond tips)
+        let fern_day = albedo * vec3<f32>(1.44, 1.66, 0.42) + vec3<f32>(0.06, 0.12, 0.006) * albedo.g;
+        let fern_gold = albedo * vec3<f32>(1.76, 1.42, 0.32) + vec3<f32>(0.09, 0.09, 0.005) * albedo.g;
+        sss_tint = mix(fern_day, fern_gold, warm_mix);
+        hero_scale = 1.10 + 0.34 * tip_glow;
+    } else if is_bluebell {
+        // Keep cobalt-blue bellflower petals crisp & vibrant when backlit
+        sss_tint = albedo * vec3<f32>(0.96, 1.14, 1.38);
+        hero_scale = 0.85;
+    }
+    let flora_sss = sss_tint * sun_color * (forward_glow * 0.48 + 0.16) * canopy_pass * hero_scale * atm.direct_sun_energy;
 
     let is_plant = is_ground_plant_layer(in.tex_layer);
     let root_grad = select(1.0, mix(1.04, 0.74, clamp(in.uv.y, 0.0, 1.0)), is_plant);

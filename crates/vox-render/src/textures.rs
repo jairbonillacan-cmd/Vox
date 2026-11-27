@@ -449,73 +449,107 @@ fn make_white_daisies_cutout(x: u32, y: u32, salt: u32) -> Texel {
     Texel::transparent(mid_g, 0.80, 0.74, 0.10)
 }
 
-/// Genera textura alpha-cutout 16×16 de flores silvestres azules (`WILDFLOWER_BLUE`, Imagen 6!).
+/// Genera textura alpha-cutout 16×16 de racimos colgantes de campanillas azul cobalto sobre
+/// tallos arqueados esmeralda (`WILDFLOWER_BLUE`, Photos 1, 3, 4!).
 fn make_blue_wildflowers_cutout(x: u32, y: u32, salt: u32) -> Texel {
-    let shadow_g = [28, 58, 32];
-    let mid_g = [50, 92, 44];
-    let light_g = [82, 122, 56];
+    let shadow_g = [20, 62, 34];
+    let mid_g = [36, 102, 48];
+    let light_g = [68, 142, 62];
 
     let ix = x as i32;
     let iy = y as i32;
+    let n = hash_f(x, y, salt ^ 0xB10E);
 
-    const BLOOMS: [(i32, i32, bool); 4] = [
-        (4, 4, true),
-        (11, 5, true),
-        (8, 8, false),
-        (14, 9, false),
+    // 1. Campanillas azul cobalto colgantes en racimos arqueados (prioridad visual sobre tallos):
+    //    (cx, crown_y, is_large) — cada campana cuelga hacia abajo con cáliz cobalto oscuro y borde celeste luminoso
+    const BELLS: [(i32, i32, bool); 5] = [
+        (6, 5, true),   // Campana principal izquierda
+        (4, 6, false),  // Capullo colgante izquierdo
+        (12, 5, true),  // Campana principal superior derecha
+        (10, 6, false), // Capullo medio derecho
+        (12, 10, true), // Campana inferior derecha
     ];
 
-    for &(cx, cy, large) in &BLOOMS {
+    for &(cx, cy, large) in &BELLS {
         let dx = (ix - cx).abs();
-        let dy = (iy - cy).abs();
-        if dx == 0 && dy == 0 {
-            return Texel::new([236, 224, 152], 0.72, 0.98, 0.0, 0.94);
-        }
-        let is_petal = if large {
-            (dx <= 1 && dy <= 1) || (dx == 0 && dy == 2)
+        let dy = iy - cy;
+        if large {
+            if dy == 0 && dx == 0 {
+                // Cáliz superior cobalto real profundo
+                let rgb = lerp_rgb([30, 68, 196], [46, 98, 228], n);
+                return Texel::new(rgb, 0.72, 0.88, 0.0, 0.90);
+            }
+            if dy == 1 && dx <= 1 {
+                // Cuerpo acampanado azul cobalto vibrante
+                let rgb = if dx == 0 {
+                    lerp_rgb([54, 120, 246], [78, 148, 255], n)
+                } else {
+                    lerp_rgb([40, 96, 224], [62, 128, 248], n)
+                };
+                return Texel::new(rgb, 0.68, 0.94, 0.0, 0.94);
+            }
+            if dy == 2 && dx <= 1 {
+                // Borde acampanado inferior iluminado azul cielo / pervinca
+                let rgb = if dx == 1 {
+                    lerp_rgb([126, 190, 255], [174, 222, 255], n)
+                } else {
+                    lerp_rgb([74, 144, 248], [108, 174, 255], n)
+                };
+                return Texel::new(rgb, 0.66, 0.98, 0.0, 0.92);
+            }
         } else {
-            dx + dy == 1
-        };
-        if is_petal {
-            let n = hash_f(x, y, salt ^ 0xB10E);
-            let blue = if iy > cy {
-                ramp3([54, 94, 188], [72, 122, 220], [98, 150, 240], n)
-            } else {
-                ramp3([72, 124, 222], [104, 156, 246], [142, 188, 255], n)
-            };
-            return Texel::new(blue, 0.72, 0.94, 0.0, 0.88);
+            if dy == 0 && dx == 0 {
+                let rgb = lerp_rgb([34, 78, 210], [52, 112, 238], n);
+                return Texel::new(rgb, 0.72, 0.90, 0.0, 0.88);
+            }
+            if dy == 1 && (ix == cx || ix == cx - 1) {
+                let rgb = lerp_rgb([60, 128, 246], [96, 164, 255], n);
+                return Texel::new(rgb, 0.68, 0.94, 0.0, 0.90);
+            }
+            if dy == 2 && (ix == cx || ix == cx - 1) {
+                let rgb = lerp_rgb([122, 186, 255], [166, 216, 255], n);
+                return Texel::new(rgb, 0.66, 0.98, 0.0, 0.88);
+            }
         }
     }
 
-    let on_stem = (ix == 4 && iy >= 6)
-        || (ix == 11 && iy >= 7)
-        || (ix == 8 && iy >= 9)
-        || (ix == 13 && iy >= 10);
-    if on_stem {
+    // 2. Tres tallos finos verde esmeralda arqueados graciosamente en la punta
+    let on_stem_left = (ix == 2 && (7..=15).contains(&iy))
+        || (ix == 3 && iy == 6)
+        || (ix == 4 && iy == 5)
+        || ((ix == 5 || ix == 6) && iy == 4);
+    let on_stem_mid = (ix == 9 && (6..=15).contains(&iy))
+        || (ix == 10 && iy == 5)
+        || ((ix == 11 || ix == 12) && iy == 4);
+    let on_stem_right = (ix == 14 && (11..=15).contains(&iy))
+        || (ix == 13 && iy == 10)
+        || (ix == 12 && iy == 9);
+    if on_stem_left || on_stem_mid || on_stem_right {
         let h_t = (1.0 - y as f32 / 15.0).clamp(0.0, 1.0);
         return Texel::new(
-            ramp3(shadow_g, mid_g, light_g, 0.28 + h_t * 0.56),
-            0.80,
-            0.70 + h_t * 0.25,
+            ramp3(shadow_g, mid_g, light_g, 0.25 + h_t * 0.62),
+            0.78,
+            0.72 + h_t * 0.24,
             0.0,
-            0.50,
+            0.54 + h_t * 0.14,
         );
     }
 
-    const GRASS_TUFTS: [(f32, f32, f32); 6] = [
-        (1.8, 9.0, -0.9),
-        (6.0, 8.2, -0.3),
-        (9.5, 9.6, 0.4),
-        (12.2, 8.8, 0.7),
-        (3.0, 11.0, -0.4),
-        (14.5, 11.4, 0.8),
+    // 3. Hojas basales finas verde esmeralda anclando los racimos al suelo boscoso
+    const BASAL_LEAVES: [(f32, f32, f32); 6] = [
+        (1.4, 9.8, -0.9),
+        (4.5, 9.4, 0.6),
+        (6.8, 10.2, -0.6),
+        (8.4, 10.6, -0.4),
+        (11.2, 11.4, -0.7),
+        (14.8, 10.6, 0.8),
     ];
-    if let Some((shade, bvar)) = eval_grass_blades(x, y, &GRASS_TUFTS, salt ^ 0xF10B) {
-        let rgb = ramp3(shadow_g, mid_g, light_g, (shade * 0.8 + bvar * 0.2).clamp(0.0, 1.0));
-        return Texel::new(rgb, 0.82, 0.68 + shade * 0.28, 0.0, 0.38 + shade * 0.40);
+    if let Some((shade, bvar)) = eval_grass_blades(x, y, &BASAL_LEAVES, salt ^ 0xF10B) {
+        let rgb = ramp3(shadow_g, mid_g, light_g, (shade * 0.78 + bvar * 0.22).clamp(0.0, 1.0));
+        return Texel::new(rgb, 0.80, 0.68 + shade * 0.28, 0.0, 0.38 + shade * 0.42);
     }
 
-    Texel::transparent(mid_g, 0.80, 0.72, 0.10)
+    Texel::transparent([46, 112, 134], 0.78, 0.74, 0.10)
 }
 
 /// Genera textura alpha-cutout 16×16 de espigas elegantes de lavanda (`LAVENDER_TUFT`).
@@ -579,49 +613,88 @@ fn make_lavender_cutout(x: u32, y: u32, salt: u32) -> Texel {
     Texel::transparent([106, 86, 138], 0.80, 0.74, 0.10)
 }
 
-/// Genera textura alpha-cutout 16×16 de helecho frondoso con frondas arqueadas dentadas (`FERN`).
+/// Genera textura alpha-cutout 16×16 de helecho frondoso plumoso con frondas arqueadas
+/// verde esmeralda-lima luminoso (`FERN`, Photo 4!).
 fn make_fern_cutout(x: u32, y: u32, salt: u32) -> Texel {
-    let shadow = [24, 54, 30];
-    let mid = [46, 92, 44];
-    let light = [78, 126, 60];
+    let shadow = [20, 72, 28];
+    let mid = [54, 138, 38];
+    let light = [138, 210, 48];
+    let tip_hi = [166, 226, 62];
 
     let fx = x as f32 + 0.5;
     let fy = y as f32 + 0.5;
     let n = hash_f(x, y, salt ^ 0xFE40);
 
-    // 3 frondas arqueadas desde el centro basal (8.0, 15.8)
-    let fronds: [(f32, f32, f32); 3] = [
-        (0.0, 2.2, 3.8),  // Fronda central alta
-        (-5.2, 5.2, 3.0), // Fronda izquierda arqueada
-        (5.2, 5.2, 3.0),  // Fronda derecha arqueada
+    // 5 frondas plumosas arqueadas en abanico exuberante desde la corona basal (8.0, 15.8)
+    let fronds: [(f32, f32, f32); 5] = [
+        (0.0, 1.4, 3.2),  // Fronda central alta
+        (-4.6, 3.0, 2.8), // Fronda media-izquierda arqueada
+        (4.6, 3.0, 2.8),  // Fronda media-derecha arqueada
+        (-6.8, 6.6, 2.3), // Fronda baja izquierda desplegada
+        (6.8, 6.6, 2.3),  // Fronda baja derecha desplegada
     ];
 
-    for &(lean, tip_y, max_span) in &fronds {
-        if fy < tip_y - 0.3 {
+    let mut best_v = -1.0_f32;
+    let mut best_is_rachis = false;
+    let mut best_h = 0.0_f32;
+
+    for (fi, &(lean, tip_y, max_span)) in fronds.iter().enumerate() {
+        if fy < tip_y - 0.35 {
             continue;
         }
         let h_norm = ((16.0 - fy) / (16.0 - tip_y).max(1.0)).clamp(0.0, 1.0);
-        let spine_x = 8.0 + lean * h_norm.powf(1.35);
+        let spine_x = 8.0 + lean * h_norm.powf(1.38);
         let dx = (fx - spine_x).abs();
 
-        // Raquis central oscuro
-        if dx < 0.65 && h_norm < 0.96 {
-            let rgb = lerp_rgb(shadow, mid, h_norm * 0.65);
-            return Texel::new(rgb, 0.78, 0.74 + h_norm * 0.22, 0.0, 0.68);
+        // Raquis central nítido
+        if dx < 0.58 && h_norm < 0.96 {
+            let v = (0.22 + h_norm * 0.56).clamp(0.0, 1.0);
+            if v > best_v {
+                best_v = v;
+                best_is_rachis = true;
+                best_h = h_norm;
+            }
+            continue;
         }
 
-        // Pinnas alternadas dentadas (ancho máximo en zona media, estrechándose hacia la punta y la base)
-        let envelope = (h_norm * std::f32::consts::PI).sin().max(0.0) * max_span;
-        let is_pinna_row = (y & 1) == 0 || dx < envelope * 0.45;
-        if is_pinna_row && dx <= envelope && h_norm > 0.14 {
-            let edge_t = 1.0 - (dx / envelope.max(0.1)).clamp(0.0, 1.0);
-            let v = (h_norm * 0.52 + edge_t * 0.30 + n * 0.18).clamp(0.0, 1.0);
-            let rgb = ramp3(shadow, mid, light, v);
-            return Texel::new(rgb, 0.78, 0.76 + v * 0.22, 0.0, 0.48 + v * 0.44);
+        // Pinnas plumosas finamente dentadas con muescas nítidas alternadas
+        let envelope = (h_norm * std::f32::consts::PI).sin().max(0.0).powf(0.82) * max_span;
+        let phase_row = ((y + (fi as u32 & 1)) & 1) == 0;
+        let serrate_reach = if phase_row { 1.0 } else { 0.48 };
+        if dx <= envelope * serrate_reach && h_norm > 0.10 {
+            let edge_t = (dx / envelope.max(0.1)).clamp(0.0, 1.0);
+            // Puntas y bordes exteriores brillan en lima-chartreuse fresco (Photo 4!)
+            let v = (0.14 + h_norm * 0.56 + edge_t * 0.24 + n * 0.12).clamp(0.0, 1.0);
+            if v > best_v {
+                best_v = v;
+                best_is_rachis = false;
+                best_h = h_norm;
+            }
         }
     }
 
-    Texel::transparent(mid, 0.80, 0.72, 0.10)
+    if best_v >= 0.0 {
+        let base_rgb = if best_is_rachis {
+            lerp_rgb(shadow, mid, best_h * 0.72)
+        } else if best_v > 0.82 {
+            lerp_rgb(light, tip_hi, ((best_v - 0.82) / 0.18).clamp(0.0, 1.0))
+        } else {
+            ramp3(shadow, mid, light, best_v)
+        };
+        let ao = if best_is_rachis {
+            0.72 + best_h * 0.22
+        } else {
+            0.76 + best_v * 0.24
+        };
+        let h_val = if best_is_rachis {
+            0.66
+        } else {
+            0.46 + best_v * 0.48
+        };
+        return Texel::new(base_rgb, 0.74 - best_v * 0.06, ao, 0.0, h_val);
+    }
+
+    Texel::transparent([50, 128, 38], 0.76, 0.72, 0.10)
 }
 
 /// Genera textura alpha-cutout 16×16 de coral marino ramificado (`CORAL_*`).
@@ -1042,35 +1115,51 @@ fn eval_texel(layer: u32, x: u32, y: u32) -> Texel {
             Texel::new(rgb, 0.92, 0.78 + v * 0.20, 0.0, 0.28 + v * 0.54)
         }
         tile::BIRCH_SIDE => {
-            let lenticel_seed = hash_u32(x / 3, y, salt ^ 0xB14C);
-            let is_lenticel = (y % 4 == 1 && (lenticel_seed & 7) < 3)
-                || (y % 5 == 3 && (lenticel_seed & 15) == 0);
-            let is_knot = (y == 6 || y == 7) && (x == 9 || x == 10);
-            let paper = tile_noise(x, y, 4, salt ^ 0x9911);
+            // Sharpened silvery-white papery birch bark with crisp horizontal charcoal lenticels & weathered grain (Photos 1, 3, 4!)
+            let grain_h = tile_noise(x / 2, y, 8, salt ^ 0x9911);
+            let peel = tile_noise(x, y, 4, salt ^ 0x41B2);
+            let micro = hash_f(x, y, salt ^ 0xB17C);
+
+            let is_knot = (y == 6 && (x == 10 || x == 11)) || (y == 7 && x == 10);
+            let is_lenticel = (y == 1 && (2..=5).contains(&x))
+                || (y == 4 && (11..=14).contains(&x))
+                || (y == 8 && (1..=3).contains(&x))
+                || (y == 10 && (6..=10).contains(&x))
+                || (y == 13 && (12..=15).contains(&x))
+                || (y == 15 && (3..=5).contains(&x));
+            let is_peel_shadow = (y == 2 && (2..=4).contains(&x))
+                || (y == 5 && (11..=13).contains(&x))
+                || (y == 11 && (7..=9).contains(&x))
+                || (y == 7 && (x == 9 || x == 11));
+
             if is_knot {
                 Texel::new(
-                    lerp_rgb([38, 36, 36], [64, 58, 54], fbm),
+                    lerp_rgb([28, 28, 32], [50, 48, 48], micro),
                     0.88,
-                    0.60,
+                    0.56,
                     0.0,
-                    0.20,
+                    0.16,
                 )
             } else if is_lenticel {
+                let edge_fade = if x == 2 || x == 5 || x == 6 || x == 10 || x == 14 {
+                    0.45
+                } else {
+                    0.12
+                };
                 Texel::new(
-                    lerp_rgb([54, 52, 52], [96, 92, 88], fbm),
-                    0.84,
-                    0.70,
+                    lerp_rgb([34, 34, 38], [84, 82, 80], (edge_fade + micro * 0.25).clamp(0.0, 1.0)),
+                    0.85,
+                    0.62,
                     0.0,
-                    0.30,
+                    0.24,
                 )
+            } else if is_peel_shadow {
+                let rgb = lerp_rgb([154, 150, 144], [186, 182, 174], micro * 0.6 + grain_h * 0.4);
+                Texel::new(rgb, 0.80, 0.78, 0.0, 0.46)
             } else {
-                let rgb = ramp3(
-                    [192, 188, 178],
-                    [216, 212, 202],
-                    [236, 232, 224],
-                    paper * 0.7 + fbm * 0.3,
-                );
-                Texel::new(rgb, 0.76, 0.88 + paper * 0.12, 0.0, 0.64 + paper * 0.28)
+                let v = (grain_h * 0.56 + peel * 0.30 + micro * 0.14).clamp(0.0, 1.0);
+                let rgb = ramp3([202, 200, 194], [228, 226, 220], [246, 244, 238], v);
+                Texel::new(rgb, 0.74 - v * 0.04, 0.88 + v * 0.12, 0.0, 0.66 + v * 0.28)
             }
         }
         tile::BIRCH_TOP => {
@@ -1292,19 +1381,43 @@ fn eval_texel(layer: u32, x: u32, y: u32) -> Texel {
 
         // --- 31..=50: Suelos, pastos de biomas, nieve y hielo ---
         tile::GRASS_AUTUMN_TOP => {
-            make_grass_top(x, y, salt, [112, 76, 32], [148, 106, 46], [180, 138, 64])
+            // Dappled golden-ochre fallen birch/oak leaf litter over dark rich woodland humus soil (Photos 1 & 3!)
+            let leaf_patch = tile_noise(x, y, 4, salt ^ 0xA070);
+            let leaf_fine = tile_noise(x, y, 8, salt ^ 0x3C91);
+            let fleck = hash_f(x, y, salt ^ 0x7E4F);
+            let hue_var = hash_f(x, y, salt ^ 0x1EAF);
+            let leaf_cov = leaf_patch * 0.44 + leaf_fine * 0.30 + fleck * 0.26;
+            if leaf_cov > 0.41 {
+                let t = ((leaf_cov - 0.41) / 0.59).clamp(0.0, 1.0);
+                let rgb = if hue_var > 0.76 {
+                    // Sunlit bright golden-ochre fallen leaf highlight
+                    lerp_rgb([204, 152, 42], [238, 194, 68], t)
+                } else if hue_var < 0.22 {
+                    // Warm burnished russet-amber leaf
+                    lerp_rgb([126, 70, 22], [164, 102, 32], t)
+                } else {
+                    // Rich honey-ochre woodland leaf carpet
+                    ramp3([144, 94, 28], [186, 134, 38], [220, 170, 54], t)
+                };
+                Texel::new(rgb, 0.82 - t * 0.05, 0.86 + t * 0.14, 0.0, 0.58 + t * 0.34)
+            } else {
+                // Dark rich woodland earth peeking between fallen golden leaves
+                let soil_t = (leaf_cov / 0.41).clamp(0.0, 1.0);
+                let rgb = ramp3([36, 24, 16], [56, 38, 24], [78, 54, 32], soil_t * 0.7 + fbm * 0.3);
+                Texel::new(rgb, 0.93, 0.64 + soil_t * 0.16, 0.0, 0.18 + soil_t * 0.22)
+            }
         }
         tile::GRASS_AUTUMN_SIDE => make_grass_side(
             x,
             y,
             salt,
-            [112, 76, 32],
-            [148, 106, 46],
-            [176, 132, 60],
-            [72, 50, 38],
-            [100, 72, 52],
-            [124, 92, 66],
-            0.91,
+            [128, 82, 24],
+            [180, 128, 36],
+            [224, 174, 54],
+            [52, 34, 22],
+            [78, 54, 34],
+            [106, 76, 48],
+            0.92,
         ),
         tile::GRASS_TAIGA_TOP => {
             make_grass_top(x, y, salt, [34, 64, 46], [52, 86, 62], [74, 110, 78])
@@ -3085,5 +3198,68 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert_eq!(stone_em, 0, "stone should have zero emissive mask");
+    }
+
+    #[test]
+    fn v5_painterly_flora_and_bark_palettes_match_reference_targets() {
+        // 1. WILDFLOWER_BLUE: drooping cobalt-blue bellflowers on emerald stems
+        let (blue_mips, _) = generate_layer_mips(tile::WILDFLOWER_BLUE as u32);
+        let blue_px = blue_mips[0].as_chunks::<4>().0;
+        let cobalt_bells = blue_px
+            .iter()
+            .filter(|px| px[3] == 255 && px[2] > 180 && px[2] > px[0].saturating_add(50))
+            .count();
+        let emerald_stems = blue_px
+            .iter()
+            .filter(|px| px[3] == 255 && px[1] > px[0].saturating_add(20) && px[1] > px[2])
+            .count();
+        assert!(
+            cobalt_bells >= 20 && emerald_stems >= 30,
+            "wildflower_blue should have rich cobalt bells ({cobalt_bells}) and emerald stems ({emerald_stems})"
+        );
+
+        // 2. FERN: lush bright emerald-lime arching fronds
+        let (fern_mips, _) = generate_layer_mips(tile::FERN as u32);
+        let fern_px = fern_mips[0].as_chunks::<4>().0;
+        let bright_lime = fern_px
+            .iter()
+            .filter(|px| px[3] == 255 && px[1] >= 150 && px[0] >= 70 && px[1] > px[2].saturating_add(60))
+            .count();
+        assert!(
+            bright_lime >= 28,
+            "fern should have bright chartreuse-lime frond tips, got {bright_lime}"
+        );
+
+        // 3. GRASS_AUTUMN_TOP: dappled golden-ochre fallen leaf litter over dark woodland soil
+        let (autumn_mips, _) = generate_layer_mips(tile::GRASS_AUTUMN_TOP as u32);
+        let autumn_px = autumn_mips[0].as_chunks::<4>().0;
+        let golden_leaves = autumn_px
+            .iter()
+            .filter(|px| px[3] == 255 && px[0] >= 150 && px[1] >= 100 && px[2] <= 80)
+            .count();
+        let dark_soil = autumn_px
+            .iter()
+            .filter(|px| px[3] == 255 && px[0] <= 85 && px[1] <= 60 && px[2] <= 40)
+            .count();
+        assert!(
+            golden_leaves >= 50 && dark_soil >= 30,
+            "grass_autumn_top should mix golden-ochre leaves ({golden_leaves}) over dark soil ({dark_soil})"
+        );
+
+        // 4. BIRCH_SIDE: crisp pearl-white bark with dark charcoal horizontal lenticels
+        let (birch_mips, _) = generate_layer_mips(tile::BIRCH_SIDE as u32);
+        let birch_px = birch_mips[0].as_chunks::<4>().0;
+        let bright_white = birch_px
+            .iter()
+            .filter(|px| px[3] == 255 && px[0] >= 210 && px[1] >= 208 && px[2] >= 200)
+            .count();
+        let dark_lenticels = birch_px
+            .iter()
+            .filter(|px| px[3] == 255 && px[0] <= 95 && px[1] <= 95 && px[2] <= 95)
+            .count();
+        assert!(
+            bright_white >= 160 && (16..=45).contains(&dark_lenticels),
+            "birch_side should have crisp white bark ({bright_white}) and subtle dark lenticels ({dark_lenticels})"
+        );
     }
 }

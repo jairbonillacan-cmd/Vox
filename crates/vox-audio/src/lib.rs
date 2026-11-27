@@ -13,7 +13,10 @@ use vox_physics::{VoxelQuery, raycast_voxels};
 use vox_voxel::VoxelId;
 
 pub use engine::{AudioEngine, f32_to_i32_sample};
-pub use synth::{AudioCommand, COMMAND_QUEUE_CAPACITY, MAX_MUSIC_NOTES, MAX_SFX_VOICES, SynthState};
+pub use synth::{
+    AudioCommand, COMMAND_QUEUE_CAPACITY, MAX_MUSIC_NOTES, MAX_PLUCKED_STRINGS, MAX_SFX_VOICES,
+    SynthState,
+};
 
 /// Probes the default OS audio host (WASAPI on Windows) safely without panicking on headless hosts.
 pub fn has_audio_output_device() -> bool {

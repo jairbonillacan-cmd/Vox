@@ -50,8 +50,73 @@ const DAY_CYCLE_HOURS_PER_SEC: f32 = 0.035;
 const RAYCAST_REACH: f32 = 8.0;
 const FRAME_HISTORY_CAPACITY: usize = 120;
 const AUTOSAVE_INTERVAL_SECS: f32 = 15.0;
+const DOUBLE_TAP_W_WINDOW: Duration = Duration::from_millis(280);
+const MINE_HIT_SFX_INTERVAL_SECS: f32 = 0.18;
 
 type DebugLinesCacheKey = (Option<WorldPos>, Option<([u32; 3], [u32; 3])>);
+
+/// Estado ergonómico de teclas de sprint (`ShiftLeft`/`ShiftRight` o doble toque `W` en `<= 0.28s`)
+/// y agacharse / descender (`ControlLeft`/`ControlRight`/`KeyC`), sincronizado en Walk, Fly e Isométrico.
+#[derive(Debug, Default)]
+struct MovementKeyTracker {
+    shift_left: bool,
+    shift_right: bool,
+    ctrl_left: bool,
+    ctrl_right: bool,
+    crouch_c: bool,
+    w_double_tap_sprint: bool,
+    last_w_tap: Option<Instant>,
+}
+
+impl MovementKeyTracker {
+    fn clear(&mut self) {
+        self.shift_left = false;
+        self.shift_right = false;
+        self.ctrl_left = false;
+        self.ctrl_right = false;
+        self.crouch_c = false;
+        self.w_double_tap_sprint = false;
+        self.last_w_tap = None;
+    }
+
+    fn on_key_w(&mut self, pressed: bool, repeat: bool, now: Instant) {
+        if pressed {
+            if !repeat {
+                if self
+                    .last_w_tap
+                    .is_some_and(|prev| now.duration_since(prev) <= DOUBLE_TAP_W_WINDOW)
+                {
+                    self.w_double_tap_sprint = true;
+                    self.last_w_tap = None;
+                } else {
+                    self.last_w_tap = Some(now);
+                }
+            }
+        } else {
+            self.w_double_tap_sprint = false;
+        }
+    }
+
+    #[inline]
+    fn sprint_active(&self) -> bool {
+        self.shift_left || self.shift_right || self.w_double_tap_sprint
+    }
+
+    #[inline]
+    fn crouch_active(&self) -> bool {
+        self.ctrl_left || self.ctrl_right || self.crouch_c
+    }
+
+    #[inline]
+    fn apply_to_inputs(&self, player_input: &mut PlayerInput, iso_input: &mut CameraInput) {
+        let sprint = self.sprint_active();
+        let crouch = self.crouch_active();
+        player_input.sprint = sprint;
+        iso_input.sprint = sprint;
+        player_input.crouch = crouch;
+        iso_input.down = crouch;
+    }
+}
 
 struct VoxApp {
     cli: CliArgs,
@@ -65,9 +130,10 @@ struct VoxApp {
     camera: DualCamera,
     player_input: PlayerInput,
     iso_input: CameraInput,
+    movement_keys: MovementKeyTracker,
     hud: HudState,
 
-    // Subsistemas Vox Engine v4 (Mobs, Partículas, Game Feel, Portales, Clima, Audio)
+    // Subsistemas Vox Engine v5 (Mobs, Partículas, Game Feel, Portales, Clima, Audio)
     mobs: MobWorld,
     mob_instances_buf: Vec<MobBoxInstance>,
     debug_lines_buf: Vec<LineVertex>,
@@ -81,6 +147,8 @@ struct VoxApp {
     weather: WeatherController,
     audio: AudioEngine,
     last_acoustic_env: AcousticEnvironment,
+    last_audio_underwater: bool,
+    mine_hit_sfx_timer: f32,
     lava_feedback_cooldown: f32,
     screenshot_seq: u64,
 
@@ -195,6 +263,7 @@ impl VoxApp {
             camera,
             player_input: PlayerInput::default(),
             iso_input: CameraInput::default(),
+            movement_keys: MovementKeyTracker::default(),
             hud,
             mobs,
             mob_instances_buf: Vec::with_capacity(MAX_RENDER_INSTANCES),
@@ -209,6 +278,8 @@ impl VoxApp {
             weather,
             audio,
             last_acoustic_env: initial_acoustic_env,
+            last_audio_underwater: false,
+            mine_hit_sfx_timer: 0.0,
             lava_feedback_cooldown: 0.0,
             screenshot_seq: 0,
             window: None,
@@ -269,10 +340,20 @@ impl VoxApp {
     fn clear_movement_inputs(&mut self) {
         self.player_input = PlayerInput::default();
         self.iso_input = CameraInput::default();
+        self.movement_keys.clear();
         self.sun_forward = false;
         self.sun_backward = false;
         self.holding_left_mouse = false;
+        self.mine_hit_sfx_timer = 0.0;
         self.block_breaker.reset();
+    }
+
+    fn sync_audio_underwater(&mut self, force: bool) {
+        let submerged = !self.cli.is_automated() && self.player.head_submerged;
+        if force || submerged != self.last_audio_underwater {
+            self.last_audio_underwater = submerged;
+            self.audio.set_underwater(submerged);
+        }
     }
 
     fn sync_camera_from_player(&mut self) {
@@ -285,6 +366,11 @@ impl VoxApp {
         self.camera.position = self.player.eye_position() + eye_offset;
         self.camera.yaw = self.player.yaw;
         self.camera.pitch = self.player.pitch;
+        self.camera.roll_rad = if walk_mode && self.camera.mode == CameraMode::FirstPerson {
+            self.feel.roll_rad
+        } else {
+            0.0
+        };
         self.camera.velocity = self.player.velocity;
         self.camera.speed_mps = self.player.speed_mps;
         let fov_offset = if self.camera.mode == CameraMode::FirstPerson {
@@ -410,9 +496,11 @@ impl VoxApp {
         self.block_breaker.reset();
         self.feel.reset();
         self.holding_left_mouse = false;
+        self.mine_hit_sfx_timer = 0.0;
         self.player_input.grapple_reel = false;
         self.sim_accumulator = 0.0;
         self.sync_camera_from_player();
+        self.sync_audio_underwater(true);
         if let Some(renderer) = &mut self.renderer {
             renderer.set_break_progress(None);
             renderer.set_underwater_state(
@@ -514,6 +602,7 @@ impl VoxApp {
         self.hud.portal_charge = 0.0;
         self.audio.play_portal_travel(target_dim);
         self.sync_audio_and_acoustics_now();
+        self.sync_audio_underwater(true);
         self.hud.active_dimension = target_dim;
         self.hud.active_weather = weather_state;
         self.hud.active_mobs = self.mobs.active_count();
@@ -742,6 +831,7 @@ impl VoxApp {
                             self.hud.show_dimension_banner(DimensionId::Overworld);
                         }
                         self.sync_audio_and_acoustics_now();
+                        self.sync_audio_underwater(true);
                         if was_other_dim {
                             self.save_world_quietly();
                         }
@@ -802,6 +892,7 @@ impl VoxApp {
                         self.hud.active_mobs = self.mobs.active_count();
                         self.hud.pending_seed_text = new_seed.to_string();
                         self.sync_audio_and_acoustics_now();
+                        self.sync_audio_underwater(true);
                         self.save_world_quietly();
                         tracing::info!("Mundo regenerado con nueva semilla: {new_seed}");
                     }
@@ -826,8 +917,10 @@ impl VoxApp {
                     if self.camera.mode == CameraMode::FirstPerson {
                         self.sync_camera_from_player();
                     } else {
+                        self.camera.roll_rad = 0.0;
                         self.hud.inventory_open = false;
                         self.block_breaker.reset();
+                        self.mine_hit_sfx_timer = 0.0;
                     }
                 }
                 UiAction::ToggleWalkMode => {
@@ -862,7 +955,7 @@ impl ApplicationHandler for VoxApp {
             .with_title("Vox Engine v4 — Vulkan RTGI")
             .with_visible(true);
         if self.cli.capture_shots_dir.is_some() {
-            // Resolución física exacta 1280×720 para la suite QA de 18 PNGs reproducibles
+            // Resolución física exacta 1280×720 para la suite QA de 21 PNGs reproducibles
             attrs = attrs
                 .with_inner_size(PhysicalSize::new(1280u32, 720u32))
                 .with_resizable(false);
@@ -959,6 +1052,7 @@ impl ApplicationHandler for VoxApp {
             self.last_acoustic_env,
             self.settings.graphics.time_of_day,
         );
+        self.sync_audio_underwater(true);
 
         apply_vox_theme(&self.egui_ctx);
         self.hud.theme_applied = true;
@@ -991,10 +1085,10 @@ impl ApplicationHandler for VoxApp {
             self.world.total_stream_radius()
         );
         tracing::info!(
-            "Controles: Click=Capturar/Minar | Click Der=Colocar | WASD+Space/Shift (+Ctrl sprint) | F=Gancho | V=Walk/Fly | I=Isométrico | E/Tab=Inventario | 1-9/Scroll=Hotbar | F2=Captura | F3=Debug/Profiler | F5=Recargar Shaders | ESC=Pausa"
+            "Controles: WASD Mover · Shift / W×2 Correr · Ctrl / C Agacharse · Espacio Saltar / Trepar 2 bloques · LMB/RMB Minar/Colocar · E/Tab Bloques · F Gancho · V Volar/Caminar · I Isométrico · F2 Captura · F3 Diagnóstico · F5 Shaders · ESC Pausa"
         );
 
-        // Modo automatizado --capture-shots <dir>: capturar las 18 escenas QA v4.1 (1280×720) y salir
+        // Modo automatizado --capture-shots <dir>: capturar las 21 escenas QA v5 (1280×720) y salir
         if let Some(shots_dir) = self.cli.capture_shots_dir.clone() {
             let preserve_low_preset = self.cli.profile_override == Some(GraphicsPreset::Low);
             let res = run_capture_shots_suite(
@@ -1093,6 +1187,7 @@ impl ApplicationHandler for VoxApp {
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left && state == ElementState::Released {
                     self.holding_left_mouse = false;
+                    self.mine_hit_sfx_timer = 0.0;
                 }
                 if state == ElementState::Pressed && !self.hud.is_modal_open() && !egui_consumed {
                     match button {
@@ -1101,6 +1196,7 @@ impl ApplicationHandler for VoxApp {
                                 self.set_cursor_capture(true);
                             } else if self.camera.mode == CameraMode::FirstPerson {
                                 self.holding_left_mouse = true;
+                                self.mine_hit_sfx_timer = 0.0;
                                 self.feel.trigger_swing();
                                 self.block_breaker.on_tap_press();
                                 let targeted =
@@ -1239,8 +1335,11 @@ impl ApplicationHandler for VoxApp {
 
                 match code {
                     KeyCode::KeyW => {
+                        self.movement_keys.on_key_w(pressed, event.repeat, Instant::now());
                         self.player_input.forward = pressed;
                         self.iso_input.forward = pressed;
+                        self.movement_keys
+                            .apply_to_inputs(&mut self.player_input, &mut self.iso_input);
                     }
                     KeyCode::KeyS => {
                         self.player_input.backward = pressed;
@@ -1261,13 +1360,30 @@ impl ApplicationHandler for VoxApp {
                         self.player_input.jump = pressed;
                         self.iso_input.up = pressed;
                     }
-                    KeyCode::ShiftLeft | KeyCode::ShiftRight => {
-                        self.player_input.crouch = pressed;
-                        self.iso_input.down = pressed;
+                    KeyCode::ShiftLeft => {
+                        self.movement_keys.shift_left = pressed;
+                        self.movement_keys
+                            .apply_to_inputs(&mut self.player_input, &mut self.iso_input);
                     }
-                    KeyCode::ControlLeft | KeyCode::ControlRight => {
-                        self.player_input.sprint = pressed;
-                        self.iso_input.sprint = pressed;
+                    KeyCode::ShiftRight => {
+                        self.movement_keys.shift_right = pressed;
+                        self.movement_keys
+                            .apply_to_inputs(&mut self.player_input, &mut self.iso_input);
+                    }
+                    KeyCode::ControlLeft => {
+                        self.movement_keys.ctrl_left = pressed;
+                        self.movement_keys
+                            .apply_to_inputs(&mut self.player_input, &mut self.iso_input);
+                    }
+                    KeyCode::ControlRight => {
+                        self.movement_keys.ctrl_right = pressed;
+                        self.movement_keys
+                            .apply_to_inputs(&mut self.player_input, &mut self.iso_input);
+                    }
+                    KeyCode::KeyC => {
+                        self.movement_keys.crouch_c = pressed;
+                        self.movement_keys
+                            .apply_to_inputs(&mut self.player_input, &mut self.iso_input);
                     }
                     KeyCode::KeyQ => {
                         self.iso_input.orbit_left = pressed;
@@ -1291,8 +1407,10 @@ impl ApplicationHandler for VoxApp {
                         if self.camera.mode == CameraMode::FirstPerson {
                             self.sync_camera_from_player();
                         } else {
+                            self.camera.roll_rad = 0.0;
                             self.hud.inventory_open = false;
                             self.block_breaker.reset();
+                            self.mine_hit_sfx_timer = 0.0;
                         }
                         tracing::info!("Modo de cámara cambiado a {:?}", self.camera.mode);
                     }
@@ -1313,10 +1431,12 @@ impl ApplicationHandler for VoxApp {
                         self.feel.reset();
                         self.block_breaker.reset();
                         self.holding_left_mouse = false;
+                        self.mine_hit_sfx_timer = 0.0;
                         self.player.teleport(safe_spawn);
                         self.player.yaw = self.world.default_spawn_yaw;
                         self.player.pitch = self.world.default_spawn_pitch;
                         self.sync_camera_from_player();
+                        self.sync_audio_underwater(true);
                         if let Some(renderer) = &mut self.renderer {
                             renderer.set_break_progress(None);
                         }
@@ -1403,6 +1523,7 @@ impl ApplicationHandler for VoxApp {
                 let mut touched_lava = false;
                 if let Some(bench) = &mut self.benchmark {
                     bench.step_flight(dt, &mut self.camera, &self.world);
+                    self.camera.roll_rad = 0.0;
                     self.player.position = self.camera.position - Vec3::new(0.0, 1.6, 0.0);
                     self.player.yaw = self.camera.yaw;
                     self.player.pitch = self.camera.pitch;
@@ -1412,7 +1533,12 @@ impl ApplicationHandler for VoxApp {
                         CameraMode::FirstPerson => {
                             let grapple_was_active = self.player.grapple.active;
                             let mut max_landed_speed = 0.0_f32;
+                            let mut landed_surface = self.player.ground_voxel;
                             let mut footstep_surface: Option<VoxelId> = None;
+                            let mut any_jumped = false;
+                            let mut any_mantled = false;
+                            let mut entered_water_speed: Option<f32> = None;
+                            let mut exited_water_speed: Option<f32> = None;
                             self.sim_accumulator = (self.sim_accumulator + dt).min(0.15);
                             while self.sim_accumulator >= FIXED_SIM_DT {
                                 self.player.update(
@@ -1430,9 +1556,28 @@ impl ApplicationHandler for VoxApp {
                                 }
                                 if self.player.just_landed_speed > max_landed_speed {
                                     max_landed_speed = self.player.just_landed_speed;
+                                    landed_surface = self.player.ground_voxel;
                                 }
                                 if self.player.footstep_triggered {
                                     footstep_surface = Some(self.player.ground_voxel);
+                                }
+                                if self.player.just_jumped {
+                                    any_jumped = true;
+                                }
+                                if self.player.just_mantled {
+                                    any_mantled = true;
+                                }
+                                if self.player.just_entered_water {
+                                    let speed = self.player.water_impact_speed;
+                                    entered_water_speed = Some(
+                                        entered_water_speed.map_or(speed, |prev| prev.max(speed)),
+                                    );
+                                }
+                                if self.player.just_exited_water {
+                                    let speed = self.player.water_impact_speed;
+                                    exited_water_speed = Some(
+                                        exited_water_speed.map_or(speed, |prev| prev.max(speed)),
+                                    );
                                 }
                                 if pending_portal_dim.is_none() {
                                     pending_portal_dim = self.portal_tracker.update(
@@ -1446,28 +1591,54 @@ impl ApplicationHandler for VoxApp {
                                 self.sim_accumulator -= FIXED_SIM_DT;
                             }
                             if !void_rescued {
-                                if grapple_was_active && !self.player.grapple.active {
-                                    self.audio.play_grapple_detach();
-                                }
-                                if let Some(ground_voxel) = footstep_surface {
-                                    self.audio.play_footstep(ground_voxel.surface_sound());
+                                if !self.cli.is_automated() {
+                                    if grapple_was_active && !self.player.grapple.active {
+                                        self.audio.play_grapple_detach();
+                                    }
+                                    if let Some(ground_voxel) = footstep_surface {
+                                        self.audio.play_footstep(ground_voxel.surface_sound());
+                                    }
+                                    if any_jumped {
+                                        self.audio.play_jump();
+                                    }
+                                    if any_mantled {
+                                        self.audio.play_mantle();
+                                    }
+                                    if max_landed_speed > 2.4 {
+                                        self.audio.play_land(
+                                            landed_surface.surface_sound(),
+                                            max_landed_speed,
+                                        );
+                                    }
+                                    if let Some(speed) = entered_water_speed {
+                                        self.audio.play_water_splash(true, speed);
+                                    }
+                                    if let Some(speed) = exited_water_speed {
+                                        self.audio.play_water_splash(false, speed);
+                                    }
                                 }
                                 let horiz_speed =
                                     self.player.velocity.x.hypot(self.player.velocity.z);
                                 let walk_mode = matches!(self.player.mode, MovementMode::Walk);
-                                self.feel.update(
+                                self.feel.update_v5(
                                     dt,
                                     horiz_speed,
+                                    self.player.lateral_speed_signed,
                                     self.player.on_ground,
                                     walk_mode,
                                     self.player_input.sprint,
+                                    self.player_input.crouch,
                                     self.player.grapple.active,
                                     max_landed_speed,
+                                    any_jumped,
+                                    any_mantled,
                                 );
                                 self.sync_camera_from_player();
+                                self.sync_audio_underwater(false);
                             }
                         }
                         CameraMode::Isometric => {
+                            self.camera.roll_rad = 0.0;
                             self.camera.update(&self.iso_input, dt);
                         }
                     }
@@ -1552,10 +1723,23 @@ impl ApplicationHandler for VoxApp {
                 }
 
                 self.sync_debug_lines_to_renderer();
-                let break_state = self
-                    .block_breaker
-                    .active_progress()
-                    .map(|(wp, prog)| ([wp.x as i32, wp.y as i32, wp.z as i32], prog));
+                let active_break = self.block_breaker.active_progress();
+                if !self.cli.is_automated()
+                    && holding_mine
+                    && let Some((_, prog)) = active_break
+                    && prog > 0.0
+                    && let Some((_, voxel)) = targeted
+                {
+                    self.mine_hit_sfx_timer -= dt;
+                    if self.mine_hit_sfx_timer <= 0.0 {
+                        self.audio.play_mine_hit(voxel.surface_sound(), prog);
+                        self.mine_hit_sfx_timer = MINE_HIT_SFX_INTERVAL_SECS;
+                    }
+                } else {
+                    self.mine_hit_sfx_timer = 0.0;
+                }
+                let break_state =
+                    active_break.map(|(wp, prog)| ([wp.x as i32, wp.y as i32, wp.z as i32], prog));
                 let viewmodel = if self.camera.mode == CameraMode::FirstPerson
                     && !self.hud.is_modal_open()
                     && self.benchmark.is_none()
@@ -2192,4 +2376,80 @@ fn main() {
         process_start,
     );
     event_loop.run_app(&mut app).expect("ejecutar loop Vox");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn movement_key_tracker_handles_shift_ctrl_c_and_double_tap_w_cleanly() {
+        let mut tracker = MovementKeyTracker::default();
+        let mut p = PlayerInput::default();
+        let mut iso = CameraInput::default();
+        let t0 = Instant::now();
+
+        // 1. ShiftLeft / ShiftRight activate sprint in BOTH PlayerInput & CameraInput
+        tracker.shift_left = true;
+        tracker.apply_to_inputs(&mut p, &mut iso);
+        assert!(p.sprint && iso.sprint && !p.crouch && !iso.down);
+
+        tracker.shift_right = true;
+        tracker.shift_left = false;
+        tracker.apply_to_inputs(&mut p, &mut iso);
+        assert!(p.sprint && iso.sprint, "releasing ShiftLeft while ShiftRight is held keeps sprint");
+
+        tracker.shift_right = false;
+        tracker.apply_to_inputs(&mut p, &mut iso);
+        assert!(!p.sprint && !iso.sprint);
+
+        // 2. ControlLeft / ControlRight / KeyC activate crouch & iso_input.down
+        tracker.ctrl_left = true;
+        tracker.apply_to_inputs(&mut p, &mut iso);
+        assert!(p.crouch && iso.down && !p.sprint);
+        tracker.ctrl_left = false;
+        tracker.crouch_c = true;
+        tracker.apply_to_inputs(&mut p, &mut iso);
+        assert!(p.crouch && iso.down);
+        tracker.ctrl_right = true;
+        tracker.crouch_c = false;
+        tracker.apply_to_inputs(&mut p, &mut iso);
+        assert!(p.crouch && iso.down);
+        tracker.ctrl_right = false;
+        tracker.apply_to_inputs(&mut p, &mut iso);
+        assert!(!p.crouch && !iso.down);
+
+        // 3. Double-tap W within 0.28s triggers sprint; OS key repeat keeps it; release W resets cleanly!
+        tracker.on_key_w(true, false, t0);
+        tracker.apply_to_inputs(&mut p, &mut iso);
+        assert!(!p.sprint);
+        tracker.on_key_w(false, false, t0 + Duration::from_millis(70));
+        tracker.on_key_w(true, false, t0 + Duration::from_millis(190));
+        tracker.apply_to_inputs(&mut p, &mut iso);
+        assert!(p.sprint && iso.sprint, "double-tap W within 280ms must engage sprint");
+
+        // Key repeat events while holding W keep sprint active
+        tracker.on_key_w(true, true, t0 + Duration::from_millis(500));
+        tracker.apply_to_inputs(&mut p, &mut iso);
+        assert!(p.sprint && iso.sprint);
+
+        // Releasing W resets double-tap sprint cleanly
+        tracker.on_key_w(false, false, t0 + Duration::from_millis(620));
+        tracker.apply_to_inputs(&mut p, &mut iso);
+        assert!(!p.sprint && !iso.sprint, "releasing W must reset double-tap sprint");
+
+        // Slow double-tap (> 280ms) must NOT trigger sprint
+        tracker.on_key_w(true, false, t0 + Duration::from_millis(1000));
+        tracker.on_key_w(false, false, t0 + Duration::from_millis(1120));
+        tracker.on_key_w(true, false, t0 + Duration::from_millis(1350));
+        tracker.apply_to_inputs(&mut p, &mut iso);
+        assert!(!p.sprint && !iso.sprint, "taps > 280ms apart must not sprint");
+
+        // Clear resets all modifier & double-tap state
+        tracker.shift_left = true;
+        tracker.crouch_c = true;
+        tracker.clear();
+        tracker.apply_to_inputs(&mut p, &mut iso);
+        assert!(!p.sprint && !p.crouch && !iso.sprint && !iso.down);
+    }
 }

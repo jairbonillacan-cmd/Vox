@@ -3541,7 +3541,8 @@ fn build_viewmodel_uniforms(
     let mvp = proj * model;
 
     let fwd = camera.forward_fps();
-    let right = fwd.cross(Vec3::Y).normalize_or_zero();
+    let up_hint = camera.up_fps();
+    let right = fwd.cross(up_hint).normalize_or_zero();
     let up = right.cross(fwd).normalize_or_zero();
 
     let vis = vm.voxel.visual();

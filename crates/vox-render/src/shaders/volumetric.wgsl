@@ -60,8 +60,9 @@ fn eval_cloud_shaft(world_pos: vec3<f32>, sun: vec3<f32>, cloud_y: f32) -> f32 {
     let c2 = sin(q.x * 2.7 - q.y * 2.1) * 0.45;
     let cloud_density = smoothstep(0.05, 0.65, c1 + c2);
     let opening = 1.0 - cloud_density;
-    let ribbon = smoothstep(0.46, 0.92, opening);
-    return ribbon * ribbon * 1.45;
+    let ribbon = smoothstep(0.42, 0.90, opening);
+    // Preserve crisp sunlit forest canopy shafts in open clearings while sculpting dramatic cloud-gap beams
+    return 0.36 + ribbon * ribbon * 1.18;
 }
 
 @fragment
@@ -143,9 +144,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var air_open = 1.0;
         if use_probes {
             air_open = sample_air_sky_visibility(p);
-            if air_open < 0.08 {
+            if air_open < 0.12 {
                 continue;
             }
+            air_open = smoothstep(0.12, 0.68, air_open);
         }
 
         let cloud_shaft = select(1.0, eval_cloud_shaft(p, eff_sun, cloud_y), use_clouds);
@@ -157,16 +159,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             continue;
         }
         let h_above = max(p.y - (sea_level + 2.0), 0.0);
-        let mist_density = 0.34 + 0.66 * exp(-h_above * 0.014);
+        let mist_density = 0.32 + 0.68 * exp(-h_above * 0.015);
         accum += cloud_shaft * mist_density * air_open * (step_len / 180.0);
     }
 
     let sun_cos = clamp(dot(ray_dir, eff_sun), -1.0, 1.0);
-    let phase_fp = 0.14 + hg_phase(sun_cos, 0.68) * 1.08 + hg_phase(sun_cos, 0.28) * 0.30;
+    // Tighter forward Mie cone: radiant golden-honey shafts toward sun, zero milky haze looking away!
+    let phase_fp = 0.075 + hg_phase(sun_cos, 0.74) * 1.32 + hg_phase(sun_cos, 0.34) * 0.32;
     let phase_iso = 0.48;
     let phase = select(phase_fp, phase_iso, is_iso);
 
-    let intensity = select(0.115, 0.085, is_iso) * strength * beam_energy * underground_fade;
-    let radiance = min(atm.beam_tint * accum * phase * intensity, vec3<f32>(0.24));
+    let golden_lift = 1.0 + atm.golden * 0.28;
+    let intensity = select(0.138, 0.085, is_iso) * strength * beam_energy * underground_fade * golden_lift;
+    let radiance = min(atm.beam_tint * accum * phase * intensity, vec3<f32>(0.32));
     return vec4<f32>(radiance, 1.0);
 }
