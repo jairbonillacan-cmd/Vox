@@ -67,6 +67,9 @@ pub struct GpuBrickmapVolume {
     /// Slots compartidos (solo lectura, `occupancy == 0`) para bricks uniformes no oclusores
     /// (agua y flora cruzada). Evitan duplicar memoria y usan copy-on-write en `patch_voxel`.
     shared_non_occluding_slots: Vec<(VoxelId, u32)>,
+    /// Pool LIFO de slots detallados liberados al colapsar un brick a aire en `patch_voxel`,
+    /// reciclados en futuras asignaciones sin crecer los buffers GPU indefinidamente.
+    free_detailed_slots: Vec<u32>,
 }
 
 impl GpuBrickmapVolume {
@@ -129,6 +132,7 @@ impl GpuBrickmapVolume {
             brick_materials: vec![0u32; MATERIAL_WORDS_PER_BRICK],
             materials_lut: Self::build_materials_lut(),
             shared_non_occluding_slots: Vec::new(),
+            free_detailed_slots: Vec::new(),
         }
     }
 
@@ -147,6 +151,7 @@ impl GpuBrickmapVolume {
             brick_materials: Vec::new(),
             materials_lut: Self::build_materials_lut(),
             shared_non_occluding_slots: Vec::new(),
+            free_detailed_slots: Vec::new(),
         };
 
         let bricks_per_chunk_axis = BRICKS_PER_AXIS as i32;
@@ -310,9 +315,11 @@ impl GpuBrickmapVolume {
 
         self.write_detailed_voxel(slot, local_idx, voxel, mat_byte);
 
-        // Si el brick quedó completamente de aire, colapsarlo a 0 para acelerar saltos DDA.
+        // Si el brick quedó completamente de aire, colapsarlo a 0 y reciclar su slot detallado.
         if voxel.is_air() && self.is_slot_all_air(slot) {
             self.brick_grid[g_idx] = 0;
+            debug_assert!(!self.is_shared_non_occluding_slot(slot));
+            self.free_detailed_slots.push(slot);
         }
 
         true
@@ -357,6 +364,12 @@ impl GpuBrickmapVolume {
     #[inline]
     pub const fn detailed_brick_count(&self) -> u32 {
         self.header.dims_bricks[3]
+    }
+
+    /// Devuelve el número de slots detallados liberados y listos para reciclaje inmediato.
+    #[inline]
+    pub fn free_detailed_slot_count(&self) -> usize {
+        self.free_detailed_slots.len()
     }
 
     /// Límites en voxels de mundo `(min_inclusive, max_exclusive)` cubiertos por este volumen.
@@ -419,6 +432,14 @@ impl GpuBrickmapVolume {
     }
 
     fn alloc_detailed_slot(&mut self) -> u32 {
+        if let Some(slot) = self.free_detailed_slots.pop() {
+            let occ_start = (slot as usize) * OCCUPANCY_WORDS_PER_BRICK;
+            let mat_start = (slot as usize) * MATERIAL_WORDS_PER_BRICK;
+            self.brick_occupancy[occ_start..occ_start + OCCUPANCY_WORDS_PER_BRICK].fill(0);
+            self.brick_materials[mat_start..mat_start + MATERIAL_WORDS_PER_BRICK].fill(0);
+            return slot;
+        }
+
         let slot = self.header.dims_bricks[3];
         let occ_start = (slot as usize) * OCCUPANCY_WORDS_PER_BRICK;
         let occ_end = occ_start + OCCUPANCY_WORDS_PER_BRICK;
@@ -721,5 +742,51 @@ mod tests {
         assert_eq!(bm.brick_materials.len(), 2 * MATERIAL_WORDS_PER_BRICK);
         assert_eq!(bm.sample_voxel(25, 10, -7), VoxelId::BIRCH_LOG);
         assert_eq!(bm.sample_voxel(5, 10, -7), VoxelId::LANTERN_WARM);
+    }
+
+    #[test]
+    fn patch_voxel_recycles_freed_detailed_brick_slots() {
+        let mut bm = GpuBrickmapVolume::empty([0, 32, 0]);
+
+        // Place and break 64 voxels in 64 distinct empty bricks: slot 0 must be recycled every time!
+        for i in 0..64i64 {
+            let bx = (i % 16) * 8 + 1;
+            let bz = (i / 16) * 8 + 2;
+            assert!(bm.patch_voxel(bx, 10, bz, VoxelId::STONE));
+            assert_eq!(bm.sample_voxel(bx, 10, bz), VoxelId::STONE);
+            assert!(bm.is_occupied(bx, 10, bz));
+            assert!(bm.patch_voxel(bx, 10, bz, VoxelId::AIR));
+            assert_eq!(bm.sample_voxel(bx, 10, bz), VoxelId::AIR);
+            assert!(!bm.is_occupied(bx, 10, bz));
+        }
+
+        assert_eq!(
+            bm.detailed_brick_count(),
+            1,
+            "repeated place/break cycles must recycle slot 0 instead of growing indefinitely"
+        );
+        assert_eq!(bm.free_detailed_slot_count(), 1);
+        assert_eq!(bm.brick_occupancy.len(), OCCUPANCY_WORDS_PER_BRICK);
+        assert_eq!(bm.brick_materials.len(), MATERIAL_WORDS_PER_BRICK);
+
+        // Allocate 2 simultaneous bricks (reusing slot 0 + allocating slot 1), free both, then reuse both cleanly
+        assert!(bm.patch_voxel(1, 10, 1, VoxelId::MARBLE));
+        assert!(bm.patch_voxel(9, 10, 1, VoxelId::GOLD_BLOCK));
+        assert_eq!(bm.detailed_brick_count(), 2);
+        assert_eq!(bm.free_detailed_slot_count(), 0);
+        assert!(bm.patch_voxel(1, 10, 1, VoxelId::AIR));
+        assert!(bm.patch_voxel(9, 10, 1, VoxelId::AIR));
+        assert_eq!(bm.free_detailed_slot_count(), 2);
+
+        // Reuse both freed slots in new bricks and ensure zero stale voxels leak from old positions!
+        assert!(bm.patch_voxel(17, 18, 25, VoxelId::UMBRA_CRYSTAL));
+        assert!(bm.patch_voxel(25, 18, 25, VoxelId::GLOW_RUNE_CYAN));
+        assert_eq!(bm.detailed_brick_count(), 2);
+        assert_eq!(bm.free_detailed_slot_count(), 0);
+        assert_eq!(bm.sample_voxel(17, 18, 25), VoxelId::UMBRA_CRYSTAL);
+        assert_eq!(bm.sample_voxel(18, 18, 25), VoxelId::AIR);
+        assert_eq!(bm.sample_voxel(25, 18, 25), VoxelId::GLOW_RUNE_CYAN);
+        assert_eq!(bm.sample_voxel(1, 10, 1), VoxelId::AIR);
+        assert_eq!(bm.sample_voxel(9, 10, 1), VoxelId::AIR);
     }
 }

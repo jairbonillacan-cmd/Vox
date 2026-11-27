@@ -16,22 +16,26 @@
 //!   Fallen Gothic Pointed-Arch Sandstone Ruins, Multi-Arch Aqueducts, and Badlands Monoliths (`structures`).
 //! - Fast `<0.05 ms` empty-sky chunk culling in `cy = 2..=4` + dynamic 3D vertical window `ChunkStreamer` (`streamer`).
 
+pub mod aetherium;
 pub mod biomes;
 pub mod flora;
 pub mod noise;
 pub mod streamer;
 pub mod structures;
+pub mod umbra;
 
+use glam::Vec3;
 use serde::{Deserialize, Serialize};
-pub use vox_core::BiomeId;
+pub use vox_core::{BiomeId, DimensionId};
 use vox_core::ChunkPos;
 use vox_voxel::{BRICKS_PER_AXIS, CHUNK_SIZE, Chunk64, VoxelId};
 
 pub use biomes::{
     BiomeBlend, BiomePalette, CaveStyle, Climate5D, ColumnSample, evaluate_column,
-    evaluate_surface_height, locate_biome, max_possible_biome_y, palette_for_biome, sample_biome,
-    sample_biome_blend, sample_climate_5d,
+    evaluate_columns_x8, evaluate_surface_height, locate_biome, max_possible_biome_y,
+    palette_for_biome, sample_biome, sample_biome_blend, sample_climate_5d, sample_climate_5d_x8,
 };
+pub use noise::{fbm_2d_x8, ridged_2d_x8, simplex_2d_x8};
 pub use streamer::{ChunkStreamer, StreamUpdate, StreamerConfig};
 
 use noise::{
@@ -87,6 +91,12 @@ pub struct ClimateSample {
 
 pub trait WorldGenerator: Send + Sync {
     fn generate_chunk(&self, pos: ChunkPos) -> Chunk64;
+
+    /// Generates a chunk for a specific playable dimension (defaults to [`WorldGenerator::generate_chunk`]).
+    fn generate_chunk_for_dimension(&self, pos: ChunkPos, dim: DimensionId) -> Chunk64 {
+        let _ = dim;
+        self.generate_chunk(pos)
+    }
 }
 
 /// Macro voxelized cloud block (`16×16` footprint soaring at `y = 272..282`).
@@ -182,6 +192,21 @@ impl BaselineGenerator {
         let col = evaluate_column(self.seed.0, wx, wz);
         let safe_floor = col.water_level.max(col.cliff_pool_level).max(SEA_LEVEL) + 2;
         col.height.max(safe_floor).min(WORLD_MAX_Y - 12)
+    }
+
+    /// Generates a deterministic 64³ chunk for any playable dimension (`Overworld`, `Aetherium`, `Umbra`).
+    /// Preserves `generate_chunk(&self, pos)` as `DimensionId::Overworld` for 100% backwards compatibility.
+    pub fn generate_chunk_for_dimension(&self, pos: ChunkPos, dim: DimensionId) -> Chunk64 {
+        match dim {
+            DimensionId::Overworld => self.generate_overworld_chunk(pos),
+            DimensionId::Aetherium => aetherium::generate_aetherium_chunk(self.seed.0, pos),
+            DimensionId::Umbra => umbra::generate_umbra_chunk(self.seed.0, pos),
+        }
+    }
+
+    /// Returns a guaranteed safe, open, scenic standing position on solid ground for any dimension.
+    pub fn find_dimension_spawn(&self, dim: DimensionId) -> Vec3 {
+        find_dimension_spawn(self.seed.0, dim)
     }
 
     /// Generates macro `16×16` voxelized cloud volumes floating high at `y = 272..282`.
@@ -798,9 +823,10 @@ impl BaselineGenerator {
         wz: i64,
         col: &ColumnSample,
         palette: &BiomePalette,
-        steep: bool,
+        slope: i64,
         surface_roll: f32,
     ) -> VoxelId {
+        let steep = slope >= 2;
         let h = col.height;
         let depth = h - wy;
 
@@ -982,6 +1008,42 @@ impl BaselineGenerator {
             };
         }
 
+        // 7b. Snow-capped Alpine Snow Peaks: blanket ridges, slopes & cliff ledges in crisp
+        // SNOW / SNOW_CAP over cool alpine SLATE / LIMESTONE / GLACIER_ICE (no warm brown granite!).
+        if col.biome == BiomeId::AlpineSnowPeaks {
+            if depth == 0 {
+                if wy >= 110 || (wy >= 86 && slope <= 4) {
+                    return if wy >= 116 || surface_roll > 0.35 {
+                        VoxelId::SNOW
+                    } else {
+                        VoxelId::SNOW_CAP
+                    };
+                }
+                if wy >= 76 && slope <= 2 {
+                    return VoxelId::SNOW_CAP;
+                }
+                return if slope <= 2 {
+                    VoxelId::GRASS_TAIGA
+                } else {
+                    VoxelId::SLATE
+                };
+            }
+            if depth <= 2 && wy >= 118 && slope <= 4 {
+                return VoxelId::SNOW;
+            }
+            if depth == 1 && wy >= 92 && slope <= 3 {
+                return VoxelId::SNOW_CAP;
+            }
+            let band = (wy + ((wx - wz) >> 4)).rem_euclid(11);
+            return if wy >= 146 && band == 0 && surface_roll > 0.50 {
+                VoxelId::GLACIER_ICE
+            } else if (3..=5).contains(&band) {
+                VoxelId::LIMESTONE
+            } else {
+                VoxelId::SLATE
+            };
+        }
+
         // 8. Steep exposed cliff faces
         if steep {
             return if (wy / 5) & 1 == 0 {
@@ -1064,10 +1126,8 @@ impl BaselineGenerator {
             palette.deep_stone
         }
     }
-}
 
-impl WorldGenerator for BaselineGenerator {
-    fn generate_chunk(&self, pos: ChunkPos) -> Chunk64 {
+    fn generate_overworld_chunk(&self, pos: ChunkPos) -> Chunk64 {
         let base_x = pos.0.x as i64 * CHUNK_SIZE as i64;
         let base_y = pos.0.y as i64 * CHUNK_SIZE as i64;
         let base_z = pos.0.z as i64 * CHUNK_SIZE as i64;
@@ -1169,28 +1229,29 @@ impl WorldGenerator for BaselineGenerator {
 
         for z in 0..CHUNK_SIZE {
             let wz = base_z + z as i64;
-            for x in 0..CHUNK_SIZE {
-                let wx = base_x + x as i64;
-                let col = evaluate_column(self.seed.0, wx, wz);
-                let top = col
-                    .height
-                    .max(col.water_level)
-                    .max(col.cliff_pool_level)
-                    .max(col.waterfall_top);
-                if top > max_terrain_y {
-                    max_terrain_y = top;
+            for lx in (0..CHUNK_SIZE).step_by(8) {
+                let batch = biomes::evaluate_columns_x8(self.seed.0, base_x + lx as i64, wz);
+                for (lane, col) in batch.into_iter().enumerate() {
+                    let top = col
+                        .height
+                        .max(col.water_level)
+                        .max(col.cliff_pool_level)
+                        .max(col.waterfall_top);
+                    if top > max_terrain_y {
+                        max_terrain_y = top;
+                    }
+                    let f_reach = col.height + flora::max_flora_height_for_biome(col.biome) + 12;
+                    if f_reach > max_flora_reach_y {
+                        max_flora_reach_y = f_reach;
+                    }
+                    if col.biome == BiomeId::ShatteredSkyPillars {
+                        has_sky_pillars = true;
+                    }
+                    if matches!(col.biome, BiomeId::CoastalSeaArches | BiomeId::ChalkWhiteCliffs) {
+                        has_coastal_arches = true;
+                    }
+                    columns[z * CHUNK_SIZE + lx + lane] = col;
                 }
-                let f_reach = col.height + flora::max_flora_height_for_biome(col.biome) + 12;
-                if f_reach > max_flora_reach_y {
-                    max_flora_reach_y = f_reach;
-                }
-                if col.biome == BiomeId::ShatteredSkyPillars {
-                    has_sky_pillars = true;
-                }
-                if matches!(col.biome, BiomeId::CoastalSeaArches | BiomeId::ChalkWhiteCliffs) {
-                    has_coastal_arches = true;
-                }
-                columns[z * CHUNK_SIZE + x] = col;
             }
         }
 
@@ -1281,7 +1342,7 @@ impl WorldGenerator for BaselineGenerator {
                 }
             }
             if any_cliff_pool {
-                for _iter in 0..10 {
+                for _iter in 0..48 {
                     let mut changed = false;
                     for z in 0..CHUNK_SIZE {
                         let wz = base_z + z as i64;
@@ -1376,7 +1437,7 @@ impl WorldGenerator for BaselineGenerator {
                     } else {
                         0
                     };
-                    let steep = (h - h_xp).abs().max((h - h_zp).abs()) >= 2;
+                    let slope = (h - h_xp).abs().max((h - h_zp).abs());
                     let surface_roll = hash_f32_2(wx, wz, self.seed.0 ^ 0xF00D);
 
                     let col_max_y = {
@@ -1448,6 +1509,7 @@ impl WorldGenerator for BaselineGenerator {
 
                         // 3D Caves descending seamlessly through y = 0 into the `-256..0` underworld!
                         let cave_eligible = col.cliff_pool_level == 0
+                            && !(col.biome == BiomeId::ShatteredSkyPillars && wy > 68)
                             && match palette.cave_style {
                                 CaveStyle::SeaArches => {
                                     (depth >= 4
@@ -1537,7 +1599,7 @@ impl WorldGenerator for BaselineGenerator {
                             wz,
                             &col,
                             &palette,
-                            steep,
+                            slope,
                             surface_roll,
                         );
                         chunk.set(x, y, z, voxel);
@@ -1557,6 +1619,77 @@ impl WorldGenerator for BaselineGenerator {
 
         chunk
     }
+}
+
+impl WorldGenerator for BaselineGenerator {
+    fn generate_chunk(&self, pos: ChunkPos) -> Chunk64 {
+        self.generate_overworld_chunk(pos)
+    }
+
+    fn generate_chunk_for_dimension(&self, pos: ChunkPos, dim: DimensionId) -> Chunk64 {
+        BaselineGenerator::generate_chunk_for_dimension(self, pos, dim)
+    }
+}
+
+/// Returns a guaranteed safe, open, scenic standing spot (`Vec3` at player feet) on solid ground
+/// with clear forward sightline and `>= 3` blocks of open headroom for ANY of the 3 dimensions:
+/// - `Overworld`: dry valley meadow near `(-34, y, 42)` facing the Citadel Spire, Outpost & valley river.
+/// - `Aetherium`: Central Sanctuary Island near `(-10, y, 14)` facing the Golden Sun-Temple & waterfalls.
+/// - `Umbra`: Obsidian Sanctuary overlook near `(0, y, 9)` facing the Return Portal & glowing magma canyon.
+pub fn find_dimension_spawn(seed: u64, dim: DimensionId) -> Vec3 {
+    match dim {
+        DimensionId::Overworld => find_overworld_spawn(seed),
+        DimensionId::Aetherium => aetherium::find_aetherium_spawn(seed),
+        DimensionId::Umbra => umbra::find_umbra_spawn(seed),
+    }
+}
+
+fn find_overworld_spawn(seed: u64) -> Vec3 {
+    let generator = BaselineGenerator::new(seed);
+    // Search a compact spiral around the iconic valley vista `(-34, 42)` so we always land
+    // on solid dry ground clear of rivers, trees, and structures.
+    let origin_x = -34i64;
+    let origin_z = 42i64;
+    for radius in 0..=16i64 {
+        for dz in -radius..=radius {
+            for dx in -radius..=radius {
+                if dx.abs() != radius && dz.abs() != radius {
+                    continue;
+                }
+                let wx = origin_x + dx;
+                let wz = origin_z + dz;
+                if structures::is_in_structure_clearing(seed, wx, wz) {
+                    continue;
+                }
+                let col = evaluate_column(seed, wx, wz);
+                if col.height <= col.water_level + 1 || col.river_factor > 0.30 {
+                    continue;
+                }
+                let wy_feet = col.height + 1;
+                let cx = wx.div_euclid(CHUNK_SIZE as i64) as i32;
+                let cy = wy_feet.div_euclid(CHUNK_SIZE as i64) as i32;
+                let cz = wz.div_euclid(CHUNK_SIZE as i64) as i32;
+                let chunk = generator.generate_overworld_chunk(ChunkPos::new(cx, cy, cz));
+                let lx = (wx - cx as i64 * CHUNK_SIZE as i64) as usize;
+                let ly = (wy_feet - cy as i64 * CHUNK_SIZE as i64) as usize;
+                let lz = (wz - cz as i64 * CHUNK_SIZE as i64) as usize;
+                if ly >= 1 && ly + 2 < CHUNK_SIZE {
+                    let floor = chunk.get(lx, ly - 1, lz);
+                    if floor.is_opaque()
+                        && floor != VoxelId::LAVA_MAGMA
+                        && !floor.is_foliage()
+                        && chunk.get(lx, ly, lz).is_passable()
+                        && chunk.get(lx, ly + 1, lz).is_passable()
+                        && chunk.get(lx, ly + 2, lz).is_passable()
+                    {
+                        return Vec3::new(wx as f32 + 0.5, wy_feet as f32, wz as f32 + 0.5);
+                    }
+                }
+            }
+        }
+    }
+    let sy = generator.spawn_height(origin_x, origin_z) + 1;
+    Vec3::new(origin_x as f32 + 0.5, sy as f32, origin_z as f32 + 0.5)
 }
 
 #[cfg(test)]
@@ -2143,5 +2276,610 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn simd_2d_noise_matches_scalar_within_1e4_and_beats_scalar_throughput() {
+        // 1. Exact numerical parity (< 1e-4) across negative, positive, fractional & large coordinates
+        let mut max_simplex_err = 0.0f32;
+        let mut max_fbm_err = 0.0f32;
+        let mut max_ridged_err = 0.0f32;
+
+        for &seed in &[42u64, 2026u64, 0xDEAD_BEEF_CAFE_BABEu64] {
+            for row in -16..16 {
+                let z = row as f32 * 0.73 - 12.4;
+                let zs = f32x8::splat(z);
+                for bx in (-64..64).step_by(8) {
+                    let x_arr: [f32; 8] = std::array::from_fn(|i| (bx + i as i32) as f32 * 0.41 + 3.17);
+                    let xs = f32x8::new(x_arr);
+
+                    let s_simd = noise::simplex_2d_x8(xs, zs, seed).to_array();
+                    let f_simd = noise::fbm_2d_x8(xs, zs, seed, 3).to_array();
+                    let r_simd = noise::ridged_2d_x8(xs, zs, seed, 3).to_array();
+
+                    for i in 0..8 {
+                        let s_sc = noise::simplex_2d(x_arr[i], z, seed);
+                        let f_sc = noise::fbm_2d(x_arr[i], z, seed, 3);
+                        let r_sc = noise::ridged_2d(x_arr[i], z, seed, 3);
+
+                        max_simplex_err = max_simplex_err.max((s_simd[i] - s_sc).abs());
+                        max_fbm_err = max_fbm_err.max((f_simd[i] - f_sc).abs());
+                        max_ridged_err = max_ridged_err.max((r_simd[i] - r_sc).abs());
+                    }
+                }
+            }
+        }
+
+        assert!(
+            max_simplex_err < 1e-4,
+            "simplex_2d_x8 parity error {max_simplex_err} exceeded 1e-4"
+        );
+        assert!(
+            max_fbm_err < 1e-4,
+            "fbm_2d_x8 parity error {max_fbm_err} exceeded 1e-4"
+        );
+        assert!(
+            max_ridged_err < 1e-4,
+            "ridged_2d_x8 parity error {max_ridged_err} exceeded 1e-4"
+        );
+
+        // 2. Column-batch parity between evaluate_column and evaluate_columns_x8
+        for &(wx0, wz) in &[(0i64, 0i64), (-128, 64), (512, -320), (-768, -448)] {
+            let batch = biomes::evaluate_columns_x8(2026, wx0, wz);
+            for (lane, simd_col) in batch.iter().enumerate() {
+                let sc_col = evaluate_column(2026, wx0 + lane as i64, wz);
+                assert_eq!(simd_col.biome, sc_col.biome, "biome mismatch at ({}, {wz})", wx0 + lane as i64);
+                assert!(
+                    (simd_col.height - sc_col.height).abs() <= 1,
+                    "height mismatch at ({}, {wz}): simd={} scalar={}",
+                    wx0 + lane as i64,
+                    simd_col.height,
+                    sc_col.height
+                );
+            }
+        }
+
+        // 3. Throughput benchmark: best-of-5 interleaved trials so OS preemption during parallel
+        //    `cargo test --workspace` never flakes while verifying SIMD 8-wide beats scalar cleanly!
+        const ROWS: i32 = 128;
+        const COLS: i32 = 256; // 32,768 samples per trial × 5 trials
+        const TRIALS: usize = 5;
+        let offsets = f32x8::new([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        let freq = 0.0173f32;
+        let freq_v = f32x8::splat(freq);
+
+        // Warmup
+        let mut warm = 0.0f32;
+        for z in 0..16 {
+            let zv = f32x8::splat(z as f32 * freq);
+            for x in (0..64).step_by(8) {
+                let xv = (f32x8::splat(x as f32) + offsets) * freq_v;
+                warm += noise::fbm_2d_x8(xv, zv, 2026, 3).reduce_add();
+            }
+        }
+        std::hint::black_box(warm);
+
+        let mut scalar_best_ms = f64::MAX;
+        let mut simd_best_ms = f64::MAX;
+
+        for trial in 0..TRIALS {
+            let seed_t = 2026u64.wrapping_add(trial as u64 * 17);
+
+            let t_scalar = Instant::now();
+            let mut sum_scalar = 0.0f32;
+            for z in 0..ROWS {
+                let fz = z as f32 * freq;
+                for x in 0..COLS {
+                    let fx = x as f32 * freq;
+                    sum_scalar += noise::fbm_2d(fx, fz, seed_t, 3)
+                        + noise::ridged_2d(fx * 1.13, fz * 1.13, seed_t ^ 0x5555, 3);
+                }
+            }
+            std::hint::black_box(sum_scalar);
+            scalar_best_ms = scalar_best_ms.min(t_scalar.elapsed().as_secs_f64() * 1000.0);
+
+            let t_simd = Instant::now();
+            let mut sum_simd = f32x8::ZERO;
+            for z in 0..ROWS {
+                let fz = f32x8::splat(z as f32 * freq);
+                let fz_r = fz * f32x8::splat(1.13);
+                for x in (0..COLS).step_by(8) {
+                    let fx = (f32x8::splat(x as f32) + offsets) * freq_v;
+                    let fx_r = fx * f32x8::splat(1.13);
+                    sum_simd += noise::fbm_2d_x8(fx, fz, seed_t, 3)
+                        + noise::ridged_2d_x8(fx_r, fz_r, seed_t ^ 0x5555, 3);
+                }
+            }
+            std::hint::black_box(sum_simd.reduce_add());
+            simd_best_ms = simd_best_ms.min(t_simd.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let speedup = scalar_best_ms / simd_best_ms.max(1e-6);
+        println!(
+            "SIMD f32x8 2D noise parity: simplex_err={max_simplex_err:.2e}, fbm_err={max_fbm_err:.2e}, ridged_err={max_ridged_err:.2e} | best-of-{TRIALS} throughput (32k fbm3+ridged3): scalar={scalar_best_ms:.2} ms, simd={simd_best_ms:.2} ms ({speedup:.2}x speedup)"
+        );
+        assert!(
+            simd_best_ms < scalar_best_ms,
+            "SIMD 8-wide noise best-of-{TRIALS} ({simd_best_ms:.2} ms) must be faster than scalar ({scalar_best_ms:.2} ms)"
+        );
+    }
+
+    #[test]
+    fn aetherium_floating_islands_sky_gaps_waterfalls_clouds_and_sun_temple_portal() {
+        let generator = BaselineGenerator::new(2026);
+
+        // Below-cloud sky (`cy = -1`) must be empty open sky
+        let below_sky =
+            generator.generate_chunk_for_dimension(ChunkPos::new(0, -1, 0), DimensionId::Aetherium);
+        assert_eq!(below_sky.non_empty_brick_count(), 0, "Aetherium cy=-1 should be open sky");
+
+        // Cloud sea bank chunk `cy = 0` must contain CLOUD_SOLID in y=12..=28 AND open sky gaps
+        let mut cloud_voxels = 0usize;
+        let mut cloud_air_gaps = 0usize;
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                let c0 = generator
+                    .generate_chunk_for_dimension(ChunkPos::new(cx, 0, cz), DimensionId::Aetherium);
+                for z in (0..CHUNK_SIZE).step_by(2) {
+                    for x in (0..CHUNK_SIZE).step_by(2) {
+                        for y in 12..=28 {
+                            if c0.get(x, y, z) == VoxelId::CLOUD_SOLID {
+                                cloud_voxels += 1;
+                            } else if y == 19 && c0.get(x, y, z).is_air() {
+                                cloud_air_gaps += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cloud_voxels > 200, "Aetherium must generate billowing CLOUD_SOLID banks at y=12..28");
+        assert!(cloud_air_gaps > 200, "Aetherium cloud sea must retain open sky gaps between banks");
+
+        // Central Sanctuary Island, Golden Sun-Temple, Aetherium Return Portal, Aether Trees & Hero Waterfall Spire
+        let mut aether_grass = 0usize;
+        let mut aether_stone = 0usize;
+        let mut aether_log = 0usize;
+        let mut aether_leaves = 0usize;
+        let mut amethyst = 0usize;
+        let mut glow_gold = 0usize;
+        let mut temple_gold_brick = 0usize;
+        let mut marble = 0usize;
+        let mut stained_cyan = 0usize;
+        let mut stained_amber = 0usize;
+        let mut portal_frame = 0usize;
+        let mut portal_core = 0usize;
+        let mut sky_waterfall_water = 0usize;
+        let mut island_sky_air = 0usize;
+
+        for cy in 1..=2 {
+            for cz in -1..=0 {
+                for cx in -1..=1 {
+                    let chunk = generator.generate_chunk_for_dimension(
+                        ChunkPos::new(cx, cy, cz),
+                        DimensionId::Aetherium,
+                    );
+                    let by = cy as i64 * CHUNK_SIZE as i64;
+                    for y in 0..CHUNK_SIZE {
+                        let wy = by + y as i64;
+                        for z in 0..CHUNK_SIZE {
+                            for x in 0..CHUNK_SIZE {
+                                match chunk.get(x, y, z) {
+                                    VoxelId::AIR => island_sky_air += 1,
+                                    VoxelId::AETHER_GRASS => aether_grass += 1,
+                                    VoxelId::AETHER_STONE => aether_stone += 1,
+                                    VoxelId::AETHER_LOG => aether_log += 1,
+                                    VoxelId::AETHER_LEAVES => aether_leaves += 1,
+                                    VoxelId::AMETHYST_CRYSTAL => amethyst += 1,
+                                    VoxelId::GLOW_RUNE_GOLD => glow_gold += 1,
+                                    VoxelId::GOLD_TEMPLE_BRICK => temple_gold_brick += 1,
+                                    VoxelId::MARBLE => marble += 1,
+                                    VoxelId::STAINED_GLASS_CYAN => stained_cyan += 1,
+                                    VoxelId::STAINED_GLASS_AMBER => stained_amber += 1,
+                                    VoxelId::PORTAL_AETHER_FRAME => portal_frame += 1,
+                                    VoxelId::PORTAL_AETHER_CORE => portal_core += 1,
+                                    VoxelId::WATER if wy >= 64 => sky_waterfall_water += 1,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify determinism
+        let c_a = generator
+            .generate_chunk_for_dimension(ChunkPos::new(0, 1, -1), DimensionId::Aetherium);
+        let c_b = generator
+            .generate_chunk_for_dimension(ChunkPos::new(0, 1, -1), DimensionId::Aetherium);
+        assert_eq!(c_a.brick_occupancy, c_b.brick_occupancy);
+
+        assert!(aether_grass > 500, "Aetherium must feature lush AETHER_GRASS plateaus");
+        assert!(aether_stone > 2000, "Aetherium islands must have sculpted AETHER_STONE undersides");
+        assert!(aether_log > 40 && aether_leaves > 300, "Aetherium must grow branching Aether trees");
+        assert!(amethyst > 40, "Aetherium island undersides must feature hanging AMETHYST_CRYSTAL roots");
+        assert!(glow_gold > 10, "Aetherium must feature GLOW_RUNE_GOLD accents");
+        assert!(temple_gold_brick > 50 && marble > 200, "Golden Sun-Temple must use MARBLE & GOLD_TEMPLE_BRICK");
+        assert!(stained_cyan > 8 && stained_amber > 4, "Golden Sun-Temple must include cyan & amber stained glass");
+        assert_eq!(portal_frame, 18, "Aetherium Return Portal 5x6 frame must have exact 18 frame blocks");
+        assert_eq!(portal_core, 12, "Aetherium Return Portal 3x4 interior must have exact 12 core blocks");
+        assert!(sky_waterfall_water > 80, "Aetherium high islands must cascade sky waterfalls (found {sky_waterfall_water})");
+        assert!(island_sky_air > 1_000_000, "Aetherium must preserve dramatic open sky gaps between islands");
+    }
+
+    #[test]
+    fn umbra_cathedral_void_vaulted_ceiling_lava_crystals_monoliths_and_portal() {
+        let generator = BaselineGenerator::new(2026);
+
+        let mut umbra_basalt = 0usize;
+        let mut obsidian = 0usize;
+        let mut umbra_moss = 0usize;
+        let mut umbra_crystal = 0usize;
+        let mut lava = 0usize;
+        let mut glow_magenta = 0usize;
+        let mut glow_cyan = 0usize;
+        let mut stained_violet = 0usize;
+        let mut rune_cyan = 0usize;
+        let mut brazier = 0usize;
+        let mut portal_frame = 0usize;
+        let mut portal_core = 0usize;
+        let mut cathedral_void_air = 0usize;
+        let mut vaulted_ceil_solid = 0usize;
+
+        for cy in -2..=2 {
+            for cz in -1..=0 {
+                for cx in -1..=0 {
+                    let chunk = generator.generate_chunk_for_dimension(
+                        ChunkPos::new(cx, cy, cz),
+                        DimensionId::Umbra,
+                    );
+                    let by = cy as i64 * CHUNK_SIZE as i64;
+                    for y in 0..CHUNK_SIZE {
+                        let wy = by + y as i64;
+                        for z in 0..CHUNK_SIZE {
+                            for x in 0..CHUNK_SIZE {
+                                let v = chunk.get(x, y, z);
+                                if wy >= 125 && !v.is_air() {
+                                    vaulted_ceil_solid += 1;
+                                }
+                                if (-20..=115).contains(&wy) && v.is_air() {
+                                    cathedral_void_air += 1;
+                                }
+                                match v {
+                                    VoxelId::UMBRA_BASALT => umbra_basalt += 1,
+                                    VoxelId::OBSIDIAN => obsidian += 1,
+                                    VoxelId::UMBRA_MOSS => umbra_moss += 1,
+                                    VoxelId::UMBRA_CRYSTAL => umbra_crystal += 1,
+                                    VoxelId::LAVA_MAGMA => lava += 1,
+                                    VoxelId::GLOW_MUSHROOM_MAGENTA => glow_magenta += 1,
+                                    VoxelId::GLOW_MUSHROOM_CYAN => glow_cyan += 1,
+                                    VoxelId::STAINED_GLASS_VIOLET => stained_violet += 1,
+                                    VoxelId::GLOW_RUNE_CYAN => rune_cyan += 1,
+                                    VoxelId::BRAZIER_FIRE => brazier += 1,
+                                    VoxelId::PORTAL_UMBRA_FRAME => portal_frame += 1,
+                                    VoxelId::PORTAL_UMBRA_CORE => portal_core += 1,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Solid bedrock floor at y = -128..-124 (`cy = -2`, local y = 0..=4)
+        let bed =
+            generator.generate_chunk_for_dimension(ChunkPos::new(0, -2, 0), DimensionId::Umbra);
+        for y in 0..=4 {
+            for z in (0..CHUNK_SIZE).step_by(8) {
+                for x in (0..CHUNK_SIZE).step_by(8) {
+                    assert!(
+                        matches!(bed.get(x, y, z), VoxelId::OBSIDIAN | VoxelId::UMBRA_BASALT),
+                        "Umbra bedrock at local y={y} must be solid obsidian/umbra_basalt"
+                    );
+                }
+            }
+        }
+
+        assert!(cathedral_void_air > 1_200_000, "Umbra must carve a vast 100m-tall cathedral cavern void");
+        assert!(vaulted_ceil_solid > 100_000, "Umbra must have monumental vaulted ceiling arches at y=125..192");
+        assert!(umbra_basalt > 50_000 && obsidian > 10_000, "Umbra must feature dark basalt & obsidian");
+        assert!(lava > 5_000, "Umbra must contain glowing LAVA_MAGMA rivers & lavafalls");
+        assert!(umbra_moss > 200, "Umbra plateaus must feature glowing UMBRA_MOSS");
+        assert!(umbra_crystal > 200, "Umbra must contain giant glowing UMBRA_CRYSTAL clusters & ceiling fissures");
+        assert!(glow_magenta > 30 && glow_cyan > 30, "Umbra must grow giant bioluminescent mushroom groves");
+        assert!(stained_violet > 10 && rune_cyan > 20, "Umbra hovering monoliths & sanctuary must include STAINED_GLASS_VIOLET & GLOW_RUNE_CYAN");
+        assert!(brazier >= 4, "Umbra Obsidian Sanctuary must have blazing BRAZIER_FIRE pedestals");
+        assert_eq!(portal_frame, 18, "Umbra Return Portal 5x6 frame must have exact 18 frame blocks");
+        assert_eq!(portal_core, 12, "Umbra Return Portal 3x4 interior must have exact 12 core blocks");
+    }
+
+    #[test]
+    fn overworld_portal_shrines_explorers_outpost_and_safe_spawns_all_3_dimensions() {
+        let generator = BaselineGenerator::new(2026);
+
+        // Helper to count blocks in a 24x32x24 box centered around a landmark
+        let scan_box = |cx: i64, cz: i64| -> std::collections::HashMap<VoxelId, usize> {
+            let mut counts = std::collections::HashMap::new();
+            let min_ch_x = (cx - 12).div_euclid(CHUNK_SIZE as i64) as i32;
+            let max_ch_x = (cx + 12).div_euclid(CHUNK_SIZE as i64) as i32;
+            let min_ch_z = (cz - 12).div_euclid(CHUNK_SIZE as i64) as i32;
+            let max_ch_z = (cz + 12).div_euclid(CHUNK_SIZE as i64) as i32;
+            for chz in min_ch_z..=max_ch_z {
+                for chx in min_ch_x..=max_ch_x {
+                    for chy in 0..=1 {
+                        let chunk = generator.generate_chunk(ChunkPos::new(chx, chy, chz));
+                        let bx = chx as i64 * CHUNK_SIZE as i64;
+                        let bz = chz as i64 * CHUNK_SIZE as i64;
+                        for z in 0..CHUNK_SIZE {
+                            let wz = bz + z as i64;
+                            if (wz - cz).abs() > 12 {
+                                continue;
+                            }
+                            for x in 0..CHUNK_SIZE {
+                                let wx = bx + x as i64;
+                                if (wx - cx).abs() > 12 {
+                                    continue;
+                                }
+                                for y in 0..CHUNK_SIZE {
+                                    let v = chunk.get(x, y, z);
+                                    if !v.is_air() {
+                                        *counts.entry(v).or_insert(0) += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            counts
+        };
+
+        // 1. Overworld Aetherium Portal Shrine at [-36, -22]
+        let aether_shrine = scan_box(
+            structures::SPAWN_AETHER_PORTAL_POS[0],
+            structures::SPAWN_AETHER_PORTAL_POS[1],
+        );
+        assert_eq!(aether_shrine.get(&VoxelId::PORTAL_AETHER_FRAME).copied().unwrap_or(0), 18);
+        assert_eq!(aether_shrine.get(&VoxelId::PORTAL_AETHER_CORE).copied().unwrap_or(0), 12);
+        assert!(aether_shrine.get(&VoxelId::MARBLE).copied().unwrap_or(0) > 50);
+        assert!(aether_shrine.get(&VoxelId::GOLD_TEMPLE_BRICK).copied().unwrap_or(0) > 20);
+        assert!(aether_shrine.get(&VoxelId::STAINED_GLASS_CYAN).copied().unwrap_or(0) >= 8);
+        assert!(aether_shrine.get(&VoxelId::GLOW_RUNE_GOLD).copied().unwrap_or(0) >= 8);
+
+        // 2. Overworld Umbra Portal Shrine at [36, 38]
+        let umbra_shrine = scan_box(
+            structures::SPAWN_UMBRA_PORTAL_POS[0],
+            structures::SPAWN_UMBRA_PORTAL_POS[1],
+        );
+        assert_eq!(umbra_shrine.get(&VoxelId::PORTAL_UMBRA_FRAME).copied().unwrap_or(0), 18);
+        assert_eq!(umbra_shrine.get(&VoxelId::PORTAL_UMBRA_CORE).copied().unwrap_or(0), 12);
+        assert!(umbra_shrine.get(&VoxelId::UMBRA_BASALT).copied().unwrap_or(0) > 50);
+        assert!(umbra_shrine.get(&VoxelId::UMBRA_CRYSTAL).copied().unwrap_or(0) >= 8);
+        assert!(umbra_shrine.get(&VoxelId::BRAZIER_FIRE).copied().unwrap_or(0) >= 4);
+        assert!(umbra_shrine.get(&VoxelId::STAINED_GLASS_VIOLET).copied().unwrap_or(0) >= 4);
+
+        // 3. Cozy Explorer's Outpost / Watchtower at [-18, 26] showcasing v4 block palette!
+        let outpost = scan_box(structures::SPAWN_OUTPOST_POS[0], structures::SPAWN_OUTPOST_POS[1]);
+        for required in [
+            VoxelId::OAK_PLANKS,
+            VoxelId::BIRCH_PLANKS,
+            VoxelId::COBBLESTONE,
+            VoxelId::STONE_BRICKS,
+            VoxelId::GLASS,
+            VoxelId::STAINED_GLASS_AMBER,
+            VoxelId::BOOKSHELF,
+            VoxelId::WOOD_CRATE,
+            VoxelId::CAMPFIRE,
+            VoxelId::LANTERN_WARM,
+        ] {
+            assert!(
+                outpost.get(&required).copied().unwrap_or(0) > 0,
+                "Explorer's Outpost must showcase v4 block {required:?}"
+            );
+        }
+
+        // 4. Safe standing spawns verified directly against generated voxels for ALL 3 dimensions!
+        for &seed in &[2026u64, 42u64] {
+            let g = BaselineGenerator::new(seed);
+            for dim in DimensionId::ALL {
+                let spawn = find_dimension_spawn(seed, dim);
+                let wx = spawn.x.floor() as i64;
+                let wy = spawn.y.floor() as i64;
+                let wz = spawn.z.floor() as i64;
+
+                let sample = |y: i64| -> VoxelId {
+                    let chx = wx.div_euclid(CHUNK_SIZE as i64) as i32;
+                    let chy = y.div_euclid(CHUNK_SIZE as i64) as i32;
+                    let chz = wz.div_euclid(CHUNK_SIZE as i64) as i32;
+                    let chunk = g.generate_chunk_for_dimension(ChunkPos::new(chx, chy, chz), dim);
+                    chunk.get(
+                        (wx - chx as i64 * CHUNK_SIZE as i64) as usize,
+                        (y - chy as i64 * CHUNK_SIZE as i64) as usize,
+                        (wz - chz as i64 * CHUNK_SIZE as i64) as usize,
+                    )
+                };
+
+                let floor = sample(wy - 1);
+                let feet = sample(wy);
+                let head = sample(wy + 1);
+                let above = sample(wy + 2);
+                assert!(
+                    floor.is_opaque() && floor != VoxelId::LAVA_MAGMA,
+                    "seed {seed} {dim:?} spawn {spawn} must stand on solid non-lava floor (got {floor:?})"
+                );
+                assert!(
+                    feet.is_passable() && head.is_passable() && above.is_passable(),
+                    "seed {seed} {dim:?} spawn {spawn} must have 3 open headroom blocks (got {feet:?}, {head:?}, {above:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_streamer_dimension_switching_updates_y_bounds_and_generates_dimension_chunks() {
+        let cfg = StreamerConfig {
+            sync_core_radius: 1,
+            render_distance_chunks: 3,
+            lod4_extra_chunks: 0,
+            ..StreamerConfig::default()
+        };
+        let mut streamer = ChunkStreamer::with_seed(2026, cfg);
+        assert_eq!(streamer.dimension(), DimensionId::Overworld);
+        assert_eq!((streamer.config().min_chunk_y, streamer.config().max_chunk_y), (-4, 4));
+
+        let ow_spawn = find_dimension_spawn(2026, DimensionId::Overworld);
+        let ow_core = streamer.generate_sync_core(ow_spawn);
+        assert!(!ow_core.is_empty());
+        assert!(streamer.loaded_count() > 0);
+
+        // Switch to Aetherium
+        streamer.set_dimension(DimensionId::Aetherium);
+        assert_eq!(streamer.dimension(), DimensionId::Aetherium);
+        assert_eq!(streamer.loaded_count(), 0);
+        assert_eq!(streamer.in_flight_count(), 0);
+        assert_eq!((streamer.config().min_chunk_y, streamer.config().max_chunk_y), (-1, 3));
+
+        let ae_spawn = find_dimension_spawn(2026, DimensionId::Aetherium);
+        let ae_core = streamer.generate_sync_core(ae_spawn);
+        assert!(!ae_core.is_empty());
+        for c in &ae_core {
+            assert!((-1..=3).contains(&c.pos.0.y));
+        }
+        let has_aether_grass = ae_core.iter().any(|c| {
+            (0..CHUNK_SIZE).step_by(4).any(|y| {
+                (0..CHUNK_SIZE).step_by(4).any(|z| {
+                    (0..CHUNK_SIZE)
+                        .step_by(4)
+                        .any(|x| c.get(x, y, z) == VoxelId::AETHER_GRASS)
+                })
+            })
+        });
+        assert!(has_aether_grass, "ChunkStreamer in Aetherium must stream Aetherium floating islands");
+
+        // Switch to Umbra
+        streamer.set_dimension(DimensionId::Umbra);
+        assert_eq!(streamer.dimension(), DimensionId::Umbra);
+        assert_eq!(streamer.loaded_count(), 0);
+        assert_eq!((streamer.config().min_chunk_y, streamer.config().max_chunk_y), (-2, 2));
+
+        let um_spawn = find_dimension_spawn(2026, DimensionId::Umbra);
+        let um_core = streamer.generate_sync_core(um_spawn);
+        assert!(!um_core.is_empty());
+        for c in &um_core {
+            assert!((-2..=2).contains(&c.pos.0.y));
+        }
+        let has_umbra_basalt = um_core.iter().any(|c| {
+            (0..CHUNK_SIZE).step_by(4).any(|y| {
+                (0..CHUNK_SIZE).step_by(4).any(|z| {
+                    (0..CHUNK_SIZE)
+                        .step_by(4)
+                        .any(|x| c.get(x, y, z) == VoxelId::UMBRA_BASALT)
+                })
+            })
+        });
+        assert!(has_umbra_basalt, "ChunkStreamer in Umbra must stream Umbra volcanic cathedral chunks");
+    }
+
+    #[test]
+    fn wave3_perf_culling_outpost_meadow_and_alpine_snow_peaks() {
+        let generator = BaselineGenerator::new(2026);
+
+        // 1. Aetherium empty sky Y-band culling (`cy = 3`, y = 192..256 above central island): instant empty!
+        let t_ae = Instant::now();
+        let ae_sky =
+            generator.generate_chunk_for_dimension(ChunkPos::new(0, 3, 0), DimensionId::Aetherium);
+        let ae_sky_ms = t_ae.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(ae_sky.non_empty_brick_count(), 0, "Aetherium (0,3,0) above central island must be empty");
+        assert!(ae_sky_ms < 5.0, "Aetherium Y-band culled sky chunk took {ae_sky_ms:.3} ms");
+
+        // 2. Umbra cy = -2 (`-128..-64`) 17^3 trilinear undercrust speed + scalar column parity!
+        let t_um = Instant::now();
+        let um_deep =
+            generator.generate_chunk_for_dimension(ChunkPos::new(0, -2, 0), DimensionId::Umbra);
+        let um_deep_ms = t_um.elapsed().as_secs_f64() * 1000.0;
+        assert!(um_deep.non_empty_brick_count() > 400);
+        assert!(um_deep_ms < 80.0, "Umbra cy=-2 trilinear chunk should be fast (took {um_deep_ms:.2} ms)");
+        let sample_y = umbra::evaluate_umbra_column_y(2026, 4, 2);
+        assert!((18..=30).contains(&sample_y), "Umbra sanctuary plateau y={sample_y} out of expected range");
+
+        // 3. Explorer's Outpost grassy meadow clearing: zero overhanging forest leaves over cabin/porch/campfire!
+        let ox = structures::SPAWN_OUTPOST_POS[0];
+        let oz = structures::SPAWN_OUTPOST_POS[1];
+        for dz in -10..=10 {
+            for dx in -10..=12 {
+                assert!(
+                    structures::is_in_structure_clearing(2026, ox + dx, oz + dz),
+                    "Explorer's Outpost meadow clearing should suppress trees at ({}, {})",
+                    ox + dx,
+                    oz + dz
+                );
+            }
+        }
+        let mut outpost_encroaching_leaves = 0usize;
+        let out_ch = generator.generate_chunk(ChunkPos::new(-1, 0, 0));
+        let bx = -64i64;
+        for z in 0..CHUNK_SIZE {
+            let wz = z as i64;
+            if (wz - oz).abs() > 7 {
+                continue;
+            }
+            for x in 0..CHUNK_SIZE {
+                let wx = bx + x as i64;
+                if wx < ox - 6 || wx > ox + 10 {
+                    continue;
+                }
+                for y in 0..CHUNK_SIZE {
+                    if out_ch.get(x, y, z).is_tree_leaves() {
+                        outpost_encroaching_leaves += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            outpost_encroaching_leaves, 0,
+            "Zero tree leaves should clip over the Explorer's Outpost roof, porch, or campfire patio"
+        );
+
+        // 4. Snow-capped AlpineSnowPeaks: abundant crisp SNOW/SNOW_CAP across slopes & ZERO warm brown GRANITE!
+        let [ax, az] = generator.locate_biome([0, 0], BiomeId::AlpineSnowPeaks);
+        let acx = ax.div_euclid(CHUNK_SIZE as i64) as i32;
+        let acz = az.div_euclid(CHUNK_SIZE as i64) as i32;
+        let mut alpine_snow = 0usize;
+        let mut alpine_granite = 0usize;
+        for cy in 1..=3 {
+            let ch = generator.generate_chunk(ChunkPos::new(acx, cy, acz));
+            let cbx = acx as i64 * CHUNK_SIZE as i64;
+            let cbz = acz as i64 * CHUNK_SIZE as i64;
+            for z in 0..CHUNK_SIZE {
+                for x in 0..CHUNK_SIZE {
+                    if generator.sample_biome(cbx + x as i64, cbz + z as i64)
+                        != BiomeId::AlpineSnowPeaks
+                    {
+                        continue;
+                    }
+                    for y in 0..CHUNK_SIZE {
+                        match ch.get(x, y, z) {
+                            VoxelId::SNOW | VoxelId::SNOW_CAP => alpine_snow += 1,
+                            VoxelId::GRANITE => alpine_granite += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            alpine_snow > 1500,
+            "AlpineSnowPeaks should blanket slopes & peaks in abundant SNOW/SNOW_CAP (found {alpine_snow})"
+        );
+        assert_eq!(
+            alpine_granite, 0,
+            "AlpineSnowPeaks cliffs must use cool SLATE/LIMESTONE/GLACIER_ICE instead of warm brown GRANITE"
+        );
+
+        println!(
+            "Wave 3 audit verified: aetherium_sky_cy3={ae_sky_ms:.3} ms | umbra_cy_m2={um_deep_ms:.2} ms | outpost_leaves={outpost_encroaching_leaves} | alpine_snow={alpine_snow} (granite={alpine_granite})"
+        );
     }
 }

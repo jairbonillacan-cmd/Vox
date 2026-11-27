@@ -6,24 +6,31 @@ mod qa_modes;
 mod world_session;
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use glam::Vec3;
-use vox_audio::{AudioConfig, measure_cave_enclosure};
-use vox_core::{EngineConfig, GameSettings, GraphicsPreset, GraphicsSettings, PortablePaths};
+use vox_audio::{AcousticEnvironment, AudioConfig, AudioEngine, measure_cave_enclosure};
+use vox_core::{
+    BiomeId, DimensionId, EngineConfig, GameSettings, GraphicsPreset, GraphicsSettings,
+    PortablePaths,
+};
+use vox_ecs::{MAX_RENDER_INSTANCES, MobBoxInstance, MobWorld, ParticleSystem};
 use vox_net::{ClientMessage, ServerMessage, create_local_transport};
-use vox_physics::{MovementMode, PlayerController, PlayerInput, VoxelHit, raycast_voxels};
+use vox_physics::{
+    BlockBreaker, CameraFeel, MovementMode, PlayerController, PlayerInput, PortalTracker, VoxelHit,
+    WeatherController, raycast_voxels, resolve_weather_for_environment,
+};
 use vox_render::{
-    CameraMode, RenderConfig, RenderStats,
+    CameraMode, RenderConfig, RenderStats, ViewmodelState,
     camera::{CameraInput, DualCamera, sun_direction_from_time_of_day},
     egui_wgpu::ScreenDescriptor,
     renderer::{EguiRenderPayload, LineVertex, VoxRenderer},
 };
 use vox_ui::{HudState, UiAction, UiTelemetry, apply_vox_theme, draw_game_ui};
 use vox_voxel::VoxelId;
-use vox_worldgen::locate_biome;
+use vox_worldgen::{find_dimension_spawn, locate_biome};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalSize},
@@ -33,7 +40,7 @@ use winit::{
     window::{CursorGrabMode, Window, WindowId},
 };
 
-use cli::CliArgs;
+use cli::{CliArgs, CliWeatherOverride};
 use qa_modes::{BenchmarkRunner, run_capture_shots_suite};
 use world_session::{DEFAULT_SPAWN_XZ, DEFAULT_UPLOAD_BUDGET_PER_FRAME, WorldSession};
 
@@ -41,6 +48,7 @@ const FIXED_SIM_DT: f32 = 1.0 / 60.0;
 const DAY_CYCLE_HOURS_PER_SEC: f32 = 0.035;
 const RAYCAST_REACH: f32 = 8.0;
 const FRAME_HISTORY_CAPACITY: usize = 120;
+const AUTOSAVE_INTERVAL_SECS: f32 = 15.0;
 
 struct VoxApp {
     cli: CliArgs,
@@ -48,6 +56,7 @@ struct VoxApp {
     settings_path: PathBuf,
     settings: GameSettings,
     first_boot_auto_preset: bool,
+    ephemeral_weather: Option<CliWeatherOverride>,
     world: WorldSession,
     player: PlayerController,
     camera: DualCamera,
@@ -55,21 +64,42 @@ struct VoxApp {
     iso_input: CameraInput,
     hud: HudState,
 
+    // Subsistemas Vox Engine v4 (Mobs, Partículas, Game Feel, Portales, Clima, Audio)
+    mobs: MobWorld,
+    mob_instances_buf: Vec<MobBoxInstance>,
+    debug_lines_buf: Vec<LineVertex>,
+    telemetry: UiTelemetry,
+    particles: ParticleSystem,
+    feel: CameraFeel,
+    block_breaker: BlockBreaker,
+    portal_tracker: PortalTracker,
+    weather: WeatherController,
+    audio: AudioEngine,
+    last_acoustic_env: AcousticEnvironment,
+
     window: Option<Arc<Window>>,
     renderer: Option<VoxRenderer>,
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
 
     cursor_captured: bool,
+    holding_left_mouse: bool,
     sun_forward: bool,
     sun_backward: bool,
     current_hit: Option<VoxelHit>,
     cached_biome_cell: Option<(i64, i64)>,
-    cached_biome: vox_core::BiomeId,
+    cached_biome: BiomeId,
     cave_enclosure: f32,
     acoustics_timer: f32,
+    autosave_timer: f32,
     sim_accumulator: f32,
     pending_screenshot: bool,
+
+    // Tiempos CPU por etapa en microsegundos (combinados con GPU timestamps en `hud.stage_timings`)
+    cpu_sim_physics_us: u32,
+    cpu_mobs_ai_us: u32,
+    cpu_chunk_stream_us: u32,
+    cpu_brickmap_us: u32,
 
     process_start: Instant,
     boot_ms: f64,
@@ -96,14 +126,45 @@ impl VoxApp {
         settings: GameSettings,
         first_boot_auto_preset: bool,
         world: WorldSession,
-        player: PlayerController,
+        mut player: PlayerController,
+        weather: WeatherController,
+        audio: AudioEngine,
         process_start: Instant,
     ) -> Self {
+        player.set_dimension_gravity(world.active_dimension);
         let mut camera = DualCamera::new(player.eye_position());
         camera.yaw = player.yaw;
         camera.pitch = player.pitch;
         camera.set_fov_deg(settings.graphics.fov_deg);
 
+        let mut mobs = MobWorld::with_seed(world.seed ^ 0x4D4F_4253);
+        mobs.populate_showcase_for_dimension(world.active_dimension, player.position, &world);
+
+        let mut particles = ParticleSystem::new();
+        particles.set_quality_scale(particle_quality_for_preset(settings.graphics.preset));
+
+        let mut hud = HudState {
+            active_dimension: world.active_dimension,
+            active_weather: weather.state(),
+            active_mobs: mobs.active_count(),
+            pending_world_name: world.world_name.clone(),
+            pending_seed_text: world.seed.to_string(),
+            ..HudState::default()
+        };
+        if !cli.is_automated() {
+            hud.show_dimension_banner(world.active_dimension);
+        }
+
+        let mut telemetry = UiTelemetry {
+            gpu_name: "GPU".to_string(),
+            gpu_backend: "Vulkan".to_string(),
+            world_name: world.world_name.clone(),
+            world_seed: world.seed,
+            ..UiTelemetry::default()
+        };
+        telemetry.frame_history.reserve(FRAME_HISTORY_CAPACITY);
+
+        let ephemeral_weather = cli.weather_override;
         let now = Instant::now();
         Self {
             cli,
@@ -111,26 +172,44 @@ impl VoxApp {
             settings_path,
             settings,
             first_boot_auto_preset,
+            ephemeral_weather,
             world,
             player,
             camera,
             player_input: PlayerInput::default(),
             iso_input: CameraInput::default(),
-            hud: HudState::default(),
+            hud,
+            mobs,
+            mob_instances_buf: Vec::with_capacity(MAX_RENDER_INSTANCES),
+            debug_lines_buf: Vec::with_capacity(32),
+            telemetry,
+            particles,
+            feel: CameraFeel::new(),
+            block_breaker: BlockBreaker::new(),
+            portal_tracker: PortalTracker::new(),
+            weather,
+            audio,
+            last_acoustic_env: AcousticEnvironment::default(),
             window: None,
             renderer: None,
             egui_ctx: egui::Context::default(),
             egui_state: None,
             cursor_captured: false,
+            holding_left_mouse: false,
             sun_forward: false,
             sun_backward: false,
             current_hit: None,
             cached_biome_cell: None,
-            cached_biome: vox_core::BiomeId::BirchWhisperForest,
+            cached_biome: BiomeId::BirchWhisperForest,
             cave_enclosure: 0.0,
             acoustics_timer: 0.0,
+            autosave_timer: 0.0,
             sim_accumulator: 0.0,
             pending_screenshot: false,
+            cpu_sim_physics_us: 0,
+            cpu_mobs_ai_us: 0,
+            cpu_chunk_stream_us: 0,
+            cpu_brickmap_us: 0,
             process_start,
             boot_ms: 0.0,
             start_time: now,
@@ -171,14 +250,29 @@ impl VoxApp {
         self.iso_input = CameraInput::default();
         self.sun_forward = false;
         self.sun_backward = false;
+        self.holding_left_mouse = false;
+        self.block_breaker.reset();
     }
 
     fn sync_camera_from_player(&mut self) {
-        self.camera.position = self.player.eye_position();
+        let walk_mode = matches!(self.player.mode, MovementMode::Walk);
+        let eye_offset = if walk_mode && self.camera.mode == CameraMode::FirstPerson {
+            self.feel.eye_world_offset(self.player.flat_right())
+        } else {
+            Vec3::ZERO
+        };
+        self.camera.position = self.player.eye_position() + eye_offset;
         self.camera.yaw = self.player.yaw;
         self.camera.pitch = self.player.pitch;
         self.camera.velocity = self.player.velocity;
         self.camera.speed_mps = self.player.speed_mps;
+        let fov_offset = if self.camera.mode == CameraMode::FirstPerson {
+            self.feel.fov_offset_deg
+        } else {
+            0.0
+        };
+        self.camera
+            .set_fov_deg((self.settings.graphics.fov_deg + fov_offset).clamp(45.0, 120.0));
     }
 
     fn save_settings_quietly(&self) {
@@ -193,10 +287,14 @@ impl VoxApp {
         }
     }
 
-    fn save_world_quietly(&self) {
-        if let Err(err) = self
-            .world
-            .save_metadata(&self.player, self.settings.graphics.time_of_day)
+    fn save_world_quietly(&mut self) {
+        if self.cli.is_automated() {
+            return;
+        }
+        let weather_kind = self.weather.state().kind;
+        if let Err(err) =
+            self.world
+                .save_metadata(&self.player, self.settings.graphics.time_of_day, weather_kind)
         {
             tracing::warn!("{err}");
         }
@@ -205,15 +303,123 @@ impl VoxApp {
     fn apply_live_settings(&mut self) {
         self.settings = self.settings.clone().sanitized();
         self.save_settings_quietly();
-        self.camera.set_fov_deg(self.settings.graphics.fov_deg);
+        let fov_offset = if self.camera.mode == CameraMode::FirstPerson {
+            self.feel.fov_offset_deg
+        } else {
+            0.0
+        };
+        self.camera
+            .set_fov_deg((self.settings.graphics.fov_deg + fov_offset).clamp(45.0, 120.0));
         self.world
             .set_render_distance(self.settings.graphics.render_distance_chunks);
         let needs_brickmap =
             self.settings.graphics.rt_sun_shadows || self.settings.graphics.probe_gi_enabled;
         self.world
             .set_brickmap_enabled(needs_brickmap, self.camera.position);
+        self.particles
+            .set_quality_scale(particle_quality_for_preset(self.settings.graphics.preset));
+        self.audio.set_settings(self.settings.audio.clone());
         if let Some(renderer) = &mut self.renderer {
             renderer.apply_settings(&self.settings.graphics);
+        }
+    }
+
+    /// Transición dimensional completa y libre de fugas (`Overworld` ↔ `Aetherium` ↔ `Umbra`).
+    fn switch_dimension(&mut self, target_dim: DimensionId) {
+        if self.renderer.is_none() {
+            return;
+        }
+        self.clear_movement_inputs();
+        self.feel.reset();
+
+        let (safe_feet, yaw, pitch) = {
+            let Some(renderer) = self.renderer.as_mut() else {
+                return;
+            };
+            renderer.set_break_progress(None);
+            self.world.switch_dimension_world(target_dim, renderer)
+        };
+
+        self.mobs.clear_for_dimension_switch();
+        self.particles.clear();
+        self.player.set_dimension_gravity(target_dim);
+        self.player.teleport(safe_feet);
+        self.player.yaw = yaw;
+        self.player.pitch = pitch;
+        self.sync_camera_from_player();
+        self.cached_biome_cell = None;
+
+        self.mobs
+            .populate_showcase_for_dimension(target_dim, safe_feet, &self.world);
+
+        // Adaptar clima inmediatamente al nuevo entorno dimensional si está en modo automático
+        let (weather_auto, weather_override) = self.effective_weather_policy();
+        if weather_auto && weather_override.is_none() {
+            let biome = self.world.biome_at(safe_feet);
+            let natural = resolve_weather_for_environment(self.weather.state().kind, target_dim, biome);
+            self.weather.set_immediate(natural, target_dim);
+        }
+        let weather_state = self.weather.state();
+
+        self.portal_tracker.trigger_cooldown();
+        self.audio.play_portal_travel(target_dim);
+        self.audio.set_environment(
+            target_dim,
+            weather_state,
+            self.last_acoustic_env,
+            self.settings.graphics.time_of_day,
+        );
+        self.hud.active_dimension = target_dim;
+        self.hud.active_weather = weather_state;
+        self.hud.active_mobs = self.mobs.active_count();
+        self.hud.show_dimension_banner(target_dim);
+        self.particles
+            .spawn_portal_burst(safe_feet + Vec3::new(0.0, 1.1, 0.0), target_dim);
+
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_dimension(target_dim);
+            renderer.set_weather(weather_state);
+        }
+
+        self.save_world_quietly();
+        tracing::info!(
+            "Viaje dimensional completado -> {} en ({:.1}, {:.1}, {:.1}) | gravedad {:.2}x | mobs: {}",
+            target_dim.display_name(),
+            safe_feet.x,
+            safe_feet.y,
+            safe_feet.z,
+            target_dim.gravity_scale(),
+            self.mobs.active_count()
+        );
+    }
+
+    /// Recarga en caliente (`F5` o botón en Ajustes Avanzados) de todos los shaders WGSL sin crashear.
+    fn reload_shaders_hot(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            match renderer.reload_shaders() {
+                Ok(count) => {
+                    tracing::info!("Shaders WGSL recargados en caliente ({count} módulos)");
+                    self.hud
+                        .push_toast(format!("Shaders recargados ({count} módulos)"), false, 3.0);
+                }
+                Err(msg) => {
+                    tracing::warn!("Error WGSL (revertido): {msg}");
+                    self.hud
+                        .push_toast(format!("Error WGSL (revertido): {msg}"), true, 5.0);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn effective_weather_policy(&self) -> (bool, Option<vox_core::WeatherKind>) {
+        match self.ephemeral_weather {
+            Some(CliWeatherOverride::Auto) => (true, None),
+            Some(CliWeatherOverride::Forced(k)) => (false, Some(k)),
+            None => (
+                self.settings.graphics.weather_auto,
+                self.settings.graphics.weather_override,
+            ),
         }
     }
 
@@ -227,15 +433,15 @@ impl VoxApp {
         dir.join(format!("vox_{stamp}.png"))
     }
 
-    fn build_debug_lines(&self) -> Vec<LineVertex> {
-        let mut lines = Vec::new();
+    fn fill_debug_lines(&mut self) {
+        self.debug_lines_buf.clear();
         if self.camera.mode == CameraMode::FirstPerson
             && !self.hud.is_modal_open()
             && let Some(hit) = self.current_hit
         {
             let p = hit.voxel_pos.as_vec3();
             let eps = Vec3::splat(0.005);
-            lines.extend(LineVertex::block_outline(
+            self.debug_lines_buf.extend(LineVertex::block_outline(
                 p - eps,
                 p + Vec3::ONE + eps,
                 [0.95, 0.99, 1.0, 0.92],
@@ -244,15 +450,15 @@ impl VoxApp {
 
         if let Some((hand, anchor)) = self.player.grapple_rope_endpoints() {
             let rope_color = [0.98, 0.78, 0.30, 1.0];
-            lines.extend_from_slice(&LineVertex::segment(hand, anchor, rope_color));
+            self.debug_lines_buf
+                .extend_from_slice(&LineVertex::segment(hand, anchor, rope_color));
             let offset = Vec3::new(0.015, 0.015, 0.0);
-            lines.extend_from_slice(&LineVertex::segment(
+            self.debug_lines_buf.extend_from_slice(&LineVertex::segment(
                 hand + offset,
                 anchor + offset,
                 [0.95, 0.62, 0.18, 0.85],
             ));
         }
-        lines
     }
 
     fn handle_ui_actions(&mut self, actions: Vec<UiAction>, event_loop: &ActiveEventLoop) {
@@ -266,19 +472,66 @@ impl VoxApp {
                 UiAction::SettingsChanged => {
                     self.apply_live_settings();
                 }
+                UiAction::SwitchDimension(dim) => {
+                    self.hud.close_pause();
+                    self.hud.inventory_open = false;
+                    self.switch_dimension(dim);
+                    self.set_cursor_capture(true);
+                }
+                UiAction::SetWeatherOverride(opt) => {
+                    // Interacción explícita del usuario en ESC sustituye cualquier flag `--weather` efímero.
+                    self.ephemeral_weather = None;
+                    self.settings.graphics.weather_auto = opt.is_none();
+                    self.settings.graphics.weather_override = opt;
+                    if let Some(kind) = opt {
+                        self.weather.set_immediate(kind, self.world.active_dimension);
+                    }
+                    let state = self.weather.state();
+                    self.hud.active_weather = state;
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.set_weather(state);
+                    }
+                    self.audio.set_environment(
+                        self.world.active_dimension,
+                        state,
+                        self.last_acoustic_env,
+                        self.settings.graphics.time_of_day,
+                    );
+                    self.apply_live_settings();
+                }
+                UiAction::ReloadShaders => {
+                    self.reload_shaders_hot();
+                }
                 UiAction::TeleportToBiome(biome) => {
                     self.hud.close_pause();
                     self.hud.inventory_open = false;
                     self.clear_movement_inputs();
+                    self.feel.reset();
+                    let was_other_dim = self.world.active_dimension != DimensionId::Overworld;
                     if let Some(renderer) = &mut self.renderer {
                         let safe_feet = self.world.teleport_to_biome(
                             biome,
                             self.player.position,
                             renderer,
                         );
+                        self.player.set_dimension_gravity(DimensionId::Overworld);
                         self.player.teleport(safe_feet);
                         self.sync_camera_from_player();
                         self.cached_biome_cell = None;
+                        self.mobs.clear_for_dimension_switch();
+                        self.particles.clear();
+                        self.mobs.populate_showcase_for_dimension(
+                            DimensionId::Overworld,
+                            safe_feet,
+                            &self.world,
+                        );
+                        self.hud.active_dimension = DimensionId::Overworld;
+                        self.hud.active_mobs = self.mobs.active_count();
+                        if was_other_dim {
+                            self.portal_tracker.trigger_cooldown();
+                            self.audio.play_portal_travel(DimensionId::Overworld);
+                            self.hud.show_dimension_banner(DimensionId::Overworld);
+                        }
                         tracing::info!(
                             "Teletransportado a bioma '{}' en ({:.1}, {:.1}, {:.1})",
                             biome.display_name(),
@@ -293,13 +546,24 @@ impl VoxApp {
                     self.hud.close_pause();
                     self.hud.inventory_open = false;
                     self.clear_movement_inputs();
+                    self.feel.reset();
                     if let Some(renderer) = &mut self.renderer {
                         let (feet, yaw, pitch) = self.world.regenerate_seed(new_seed, renderer);
+                        self.player.set_dimension_gravity(DimensionId::Overworld);
                         self.player.teleport(feet);
                         self.player.yaw = yaw;
                         self.player.pitch = pitch;
                         self.sync_camera_from_player();
                         self.cached_biome_cell = None;
+                        self.mobs = MobWorld::with_seed(new_seed ^ 0x4D4F_4253);
+                        self.mobs.populate_showcase_for_dimension(
+                            DimensionId::Overworld,
+                            feet,
+                            &self.world,
+                        );
+                        self.particles.clear();
+                        self.hud.active_dimension = DimensionId::Overworld;
+                        self.hud.active_mobs = self.mobs.active_count();
                         self.hud.pending_seed_text = new_seed.to_string();
                         self.save_world_quietly();
                         tracing::info!("Mundo regenerado con nueva semilla: {new_seed}");
@@ -310,9 +574,10 @@ impl VoxApp {
                     self.save_settings_quietly();
                     self.save_world_quietly();
                     tracing::info!(
-                        "Mundo '{}' guardado ({} chunks modificados)",
+                        "Mundo '{}' guardado ({} chunks, {} regiones .voxr)",
                         self.world.world_name,
-                        self.world.storage.count_saved_chunks()
+                        self.world.storage.count_saved_chunks(),
+                        self.world.storage.count_region_files()
                     );
                 }
                 UiAction::TakeScreenshot => {
@@ -346,12 +611,12 @@ impl ApplicationHandler for VoxApp {
         }
 
         let mut attrs = Window::default_attributes()
-            .with_title("Vox Engine v3 — Vulkan RTGI")
+            .with_title("Vox Engine v4 — Vulkan RTGI")
             .with_visible(true);
         if self.cli.capture_shots_dir.is_some() {
-            // Resolución física exacta 1440×860 para capturas PNG reproducibles independiente del DPI
+            // Resolución física exacta 1280×720 para la suite QA de 15 PNGs reproducibles
             attrs = attrs
-                .with_inner_size(PhysicalSize::new(1440u32, 860u32))
+                .with_inner_size(PhysicalSize::new(1280u32, 720u32))
                 .with_resizable(false);
         } else {
             attrs = attrs.with_inner_size(LogicalSize::new(1440.0, 860.0));
@@ -376,6 +641,19 @@ impl ApplicationHandler for VoxApp {
         let mut renderer =
             VoxRenderer::new(window.clone(), &render_cfg).expect("inicializar VoxRenderer");
 
+        // Cargar overrides externos seguros desde `assets/textures/` si el directorio existe
+        let textures_override_dir = Path::new("assets/textures");
+        if textures_override_dir.is_dir() {
+            let loaded_overrides = renderer.load_texture_overrides(textures_override_dir);
+            if loaded_overrides > 0 {
+                tracing::info!(
+                    "Texturas personalizadas cargadas desde {}: {} capas",
+                    textures_override_dir.display(),
+                    loaded_overrides
+                );
+            }
+        }
+
         let focus = self.player.eye_position();
         if self.first_boot_auto_preset {
             self.first_boot_auto_preset = false;
@@ -394,6 +672,8 @@ impl ApplicationHandler for VoxApp {
             self.camera.set_fov_deg(self.settings.graphics.fov_deg);
             self.world
                 .set_render_distance(self.settings.graphics.render_distance_chunks);
+            self.particles
+                .set_quality_scale(particle_quality_for_preset(self.settings.graphics.preset));
             let needs_brickmap =
                 self.settings.graphics.rt_sun_shadows || self.settings.graphics.probe_gi_enabled;
             if needs_brickmap {
@@ -413,7 +693,19 @@ impl ApplicationHandler for VoxApp {
         }
 
         renderer.apply_settings(&self.settings.graphics);
+        renderer.set_dimension(self.world.active_dimension);
+        renderer.set_weather(self.weather.state());
         self.world.upload_initial_to_renderer(&mut renderer, focus);
+        self.telemetry.gpu_name = renderer.adapter_info.name.clone();
+        self.telemetry.gpu_backend = renderer.adapter_info.backend.clone();
+
+        self.audio.set_settings(self.settings.audio.clone());
+        self.audio.set_environment(
+            self.world.active_dimension,
+            self.weather.state(),
+            self.last_acoustic_env,
+            self.settings.graphics.time_of_day,
+        );
 
         apply_vox_theme(&self.egui_ctx);
         self.hud.theme_applied = true;
@@ -430,22 +722,26 @@ impl ApplicationHandler for VoxApp {
 
         self.boot_ms = self.process_start.elapsed().as_secs_f64() * 1000.0;
         tracing::info!(
-            "Vox Engine v3 listo en {:.1} ms | Mundo: '{}' (seed {}) | GPU: {} ({}) | MSAA {}x | RT Shadows: {} | Probe RTGI: {} | Horizonte: {} chunks",
+            "Vox Engine v4 listo en {:.1} ms | Mundo: '{}' (seed {}) | Dimensión: {} | Clima: {} | Audio: {} | GPU: {} ({}) | MSAA {}x | RT Shadows: {} | Probe RTGI: {} | Timestamps: {} | Horizonte: {} chunks",
             self.boot_ms,
             self.world.world_name,
             self.world.seed,
+            self.world.active_dimension.display_name(),
+            self.weather.state().kind.display_name(),
+            if self.audio.is_active() { "WASAPI activo" } else { "silencioso" },
             renderer.adapter_info.name,
             renderer.adapter_info.backend,
             renderer.active_msaa_samples(),
             self.settings.graphics.rt_sun_shadows,
             self.settings.graphics.probe_gi_enabled,
+            renderer.gpu_timestamps_supported(),
             self.world.total_stream_radius()
         );
         tracing::info!(
-            "Controles: Click=Capturar/Minar | Click Der=Colocar | WASD+Space/Shift (+Ctrl sprint) | F=Gancho | V=Walk/Fly | I=Isométrico | E/Tab=Inventario | 1-9/Scroll=Hotbar | F2=Captura | F3=Debug | ESC=Pausa"
+            "Controles: Click=Capturar/Minar | Click Der=Colocar | WASD+Space/Shift (+Ctrl sprint) | F=Gancho | V=Walk/Fly | I=Isométrico | E/Tab=Inventario | 1-9/Scroll=Hotbar | F2=Captura | F3=Debug/Profiler | F5=Recargar Shaders | ESC=Pausa"
         );
 
-        // Modo automatizado --capture-shots <dir>: capturar las 10 escenas QA y salir limpiamente
+        // Modo automatizado --capture-shots <dir>: capturar las 15 escenas QA v4 (1280×720) y salir
         if let Some(shots_dir) = self.cli.capture_shots_dir.clone() {
             let preserve_low_preset = self.cli.profile_override == Some(GraphicsPreset::Low);
             let res = run_capture_shots_suite(
@@ -491,7 +787,8 @@ impl ApplicationHandler for VoxApp {
             let invert_y = self.settings.gameplay.invert_y;
             match self.camera.mode {
                 CameraMode::FirstPerson => {
-                    self.player.add_look_delta(dx as f32, dy as f32, sens, invert_y);
+                    self.player
+                        .add_look_delta(dx as f32, dy as f32, sens, invert_y);
                     self.camera.yaw = self.player.yaw;
                     self.camera.pitch = self.player.pitch;
                 }
@@ -518,8 +815,6 @@ impl ApplicationHandler for VoxApp {
                 | WindowEvent::CursorEntered { .. }
                 | WindowEvent::CursorLeft { .. }
         );
-        // Cuando el ratón está capturado en modo juego (sin modales abiertos), no enviar eventos
-        // de puntero a egui para evitar que la hotbar intercepte clicks de minar/colocar o scroll.
         if !(self.cursor_captured && !self.hud.is_modal_open() && pointer_event)
             && let (Some(win), Some(egui_state)) = (&self.window, &mut self.egui_state)
         {
@@ -543,16 +838,17 @@ impl ApplicationHandler for VoxApp {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Left && state == ElementState::Released {
+                    self.holding_left_mouse = false;
+                }
                 if state == ElementState::Pressed && !self.hud.is_modal_open() && !egui_consumed {
                     match button {
                         MouseButton::Left => {
                             if !self.cursor_captured {
                                 self.set_cursor_capture(true);
-                            } else if self.camera.mode == CameraMode::FirstPerson
-                                && let Some(hit) = self.current_hit
-                                && let Some(renderer) = &mut self.renderer
-                            {
-                                self.world.edit_voxel(hit.voxel_pos, VoxelId::AIR, renderer);
+                            } else if self.camera.mode == CameraMode::FirstPerson {
+                                self.holding_left_mouse = true;
+                                self.feel.trigger_swing();
                             }
                         }
                         MouseButton::Right => {
@@ -563,17 +859,27 @@ impl ApplicationHandler for VoxApp {
                                 let selected = self.hud.selected_voxel();
                                 if !selected.is_air()
                                     && (selected.is_water()
+                                        || selected.is_portal_core()
                                         || self.player.can_place_block(hit.adjacent_pos))
                                     && let Some(renderer) = &mut self.renderer
+                                    && self.world.edit_voxel(hit.adjacent_pos, selected, renderer)
                                 {
-                                    self.world.edit_voxel(hit.adjacent_pos, selected, renderer);
+                                    self.feel.trigger_swing();
+                                    let center = hit.adjacent_pos.as_vec3() + Vec3::splat(0.5);
+                                    self.particles.spawn_block_place_puff(
+                                        center,
+                                        selected.visual().albedo_rgb,
+                                    );
+                                    self.audio.play_block_place(selected.surface_sound());
                                 }
                             }
                         }
                         MouseButton::Middle
-                            if self.cursor_captured && self.camera.mode == CameraMode::FirstPerson =>
+                            if self.cursor_captured
+                                && self.camera.mode == CameraMode::FirstPerson =>
                         {
-                            self.player.toggle_grapple(&self.world);
+                            let latched = self.player.toggle_grapple(&self.world);
+                            self.audio.play_grapple(latched);
                         }
                         _ => {}
                     }
@@ -601,7 +907,7 @@ impl ApplicationHandler for VoxApp {
                     return;
                 };
 
-                // Teclas globales (ESC / F2 / F3 / Tab)
+                // Teclas globales (ESC / F2 / F3 / F5 / Tab)
                 match code {
                     KeyCode::Escape if pressed && !event.repeat => {
                         self.hud.toggle_pause();
@@ -623,7 +929,13 @@ impl ApplicationHandler for VoxApp {
                         self.save_settings_quietly();
                         return;
                     }
-                    KeyCode::Tab if pressed && !event.repeat && !self.egui_ctx.wants_keyboard_input() => {
+                    KeyCode::F5 if pressed && !event.repeat => {
+                        self.reload_shaders_hot();
+                        return;
+                    }
+                    KeyCode::Tab
+                        if pressed && !event.repeat && !self.egui_ctx.wants_keyboard_input() =>
+                    {
                         self.hud.toggle_inventory();
                         if self.hud.is_modal_open() {
                             self.set_cursor_capture(false);
@@ -636,7 +948,6 @@ impl ApplicationHandler for VoxApp {
                     _ => {}
                 }
 
-                // Tecla E abre/cierra Inventario en FPS (o cuando el inventario ya está abierto y no escribimos en búsqueda)
                 if code == KeyCode::KeyE && pressed && !event.repeat {
                     if self.hud.inventory_open && !self.egui_ctx.wants_keyboard_input() {
                         self.hud.inventory_open = false;
@@ -651,7 +962,6 @@ impl ApplicationHandler for VoxApp {
                     }
                 }
 
-                // Suprimir controles de juego mientras un modal esté abierto
                 if self.hud.is_modal_open() {
                     return;
                 }
@@ -696,7 +1006,8 @@ impl ApplicationHandler for VoxApp {
                     }
                     KeyCode::KeyF => {
                         if pressed && !event.repeat && self.camera.mode == CameraMode::FirstPerson {
-                            self.player.toggle_grapple(&self.world);
+                            let latched = self.player.toggle_grapple(&self.world);
+                            self.audio.play_grapple(latched);
                         }
                         self.player_input.grapple_reel = pressed && self.player.grapple.active;
                     }
@@ -726,6 +1037,7 @@ impl ApplicationHandler for VoxApp {
                             spawn.x.round() as i64,
                             spawn.z.round() as i64,
                         );
+                        self.feel.reset();
                         self.player.teleport(safe_spawn);
                         self.player.yaw = self.world.default_spawn_yaw;
                         self.player.pitch = self.world.default_spawn_pitch;
@@ -750,6 +1062,18 @@ impl ApplicationHandler for VoxApp {
                     .clamp(0.0001, 0.1);
                 self.last_frame = frame_begin;
 
+                // 0. Temporizadores HUD (banners dimensionales + toasts de recarga F5) y autoguardado `.voxr`
+                self.hud.tick_timers(dt);
+                if !self.cli.is_automated() && self.world.dirty_chunk_count() > 0 {
+                    self.autosave_timer += dt;
+                    if self.autosave_timer >= AUTOSAVE_INTERVAL_SECS {
+                        self.autosave_timer = 0.0;
+                        if let Err(err) = self.world.flush_dirty_chunks() {
+                            tracing::warn!("{err}");
+                        }
+                    }
+                }
+
                 // 1. Ciclo solar (manual T/G o ciclo automático suave)
                 if self.sun_forward {
                     self.settings.graphics.time_of_day =
@@ -766,7 +1090,9 @@ impl ApplicationHandler for VoxApp {
                             .rem_euclid(24.0);
                 }
 
-                // 2. Simulación física fija a 60 Hz o vuelo automatizado de benchmark
+                // 2. Simulación física fija a 60 Hz + Game Feel + Pasos + PortalTracker
+                let sim_start = Instant::now();
+                let mut pending_portal_dim: Option<DimensionId> = None;
                 if let Some(bench) = &mut self.benchmark {
                     bench.step_flight(dt, &mut self.camera, &self.world);
                     self.player.position = self.camera.position - Vec3::new(0.0, 1.6, 0.0);
@@ -776,6 +1102,8 @@ impl ApplicationHandler for VoxApp {
                 } else if !self.hud.is_modal_open() {
                     match self.camera.mode {
                         CameraMode::FirstPerson => {
+                            let mut max_landed_speed = 0.0_f32;
+                            let mut footstep_surface: Option<VoxelId> = None;
                             self.sim_accumulator = (self.sim_accumulator + dt).min(0.15);
                             while self.sim_accumulator >= FIXED_SIM_DT {
                                 self.player.update(
@@ -783,9 +1111,37 @@ impl ApplicationHandler for VoxApp {
                                     FIXED_SIM_DT,
                                     &self.world,
                                 );
+                                if self.player.just_landed_speed > max_landed_speed {
+                                    max_landed_speed = self.player.just_landed_speed;
+                                }
+                                if self.player.footstep_triggered {
+                                    footstep_surface = Some(self.player.ground_voxel);
+                                }
+                                if pending_portal_dim.is_none() {
+                                    pending_portal_dim = self.portal_tracker.update(
+                                        FIXED_SIM_DT,
+                                        self.player.position,
+                                        self.world.active_dimension,
+                                        &self.world,
+                                    );
+                                }
                                 self.player_input.jump_pressed = false;
                                 self.sim_accumulator -= FIXED_SIM_DT;
                             }
+                            if let Some(ground_voxel) = footstep_surface {
+                                self.audio.play_footstep(ground_voxel.surface_sound());
+                            }
+                            let horiz_speed = self.player.velocity.x.hypot(self.player.velocity.z);
+                            let walk_mode = matches!(self.player.mode, MovementMode::Walk);
+                            self.feel.update(
+                                dt,
+                                horiz_speed,
+                                self.player.on_ground,
+                                walk_mode,
+                                self.player_input.sprint,
+                                self.player.grapple.active,
+                                max_landed_speed,
+                            );
                             self.sync_camera_from_player();
                         }
                         CameraMode::Isometric => {
@@ -793,20 +1149,27 @@ impl ApplicationHandler for VoxApp {
                         }
                     }
                 }
+                self.cpu_sim_physics_us = sim_start.elapsed().as_micros() as u32;
+
+                if let Some(target_dim) = pending_portal_dim {
+                    self.switch_dimension(target_dim);
+                }
 
                 // 3. Streaming asíncrono infinito + LOD + GPU Brickmap
                 let focus_pos = self.camera.position;
                 let cam_fwd = self.camera.forward_fps();
                 if let Some(renderer) = &mut self.renderer {
-                    self.world.tick_streaming(
+                    let stream_timings = self.world.tick_streaming(
                         focus_pos,
                         cam_fwd,
                         renderer,
                         DEFAULT_UPLOAD_BUDGET_PER_FRAME,
                     );
+                    self.cpu_chunk_stream_us = stream_timings.chunk_stream_us;
+                    self.cpu_brickmap_us = stream_timings.brickmap_us;
                 }
 
-                // 4. Raycast de voxel apuntado + líneas wireframe 3D (contorno + cable gancho)
+                // 4. Raycast de voxel apuntado + Minado progresivo con grietas + Debris + Viewmodel
                 self.current_hit = if self.camera.mode == CameraMode::FirstPerson
                     && !self.hud.is_modal_open()
                     && self.benchmark.is_none()
@@ -821,29 +1184,61 @@ impl ApplicationHandler for VoxApp {
                     None
                 };
 
-                let lines = self.build_debug_lines();
+                let holding_mine = self.holding_left_mouse
+                    && self.cursor_captured
+                    && !self.hud.is_modal_open()
+                    && self.camera.mode == CameraMode::FirstPerson
+                    && self.benchmark.is_none();
+                let targeted = self.current_hit.map(|h| (h.voxel_pos, h.voxel_id));
+                if holding_mine && targeted.is_some() && !self.feel.is_swinging() {
+                    self.feel.trigger_swing();
+                }
+                if let Some((broken_pos, broken_voxel)) =
+                    self.block_breaker.update(dt, holding_mine, targeted, false)
+                    && let Some(renderer) = &mut self.renderer
+                    && self.world.edit_voxel(broken_pos, VoxelId::AIR, renderer)
+                {
+                    self.feel.trigger_swing();
+                    let center = broken_pos.as_vec3() + Vec3::splat(0.5);
+                    self.particles.spawn_block_break_burst(
+                        center,
+                        broken_voxel.visual().albedo_rgb,
+                        18,
+                    );
+                    self.audio.play_block_break(broken_voxel.surface_sound());
+                }
+
+                self.fill_debug_lines();
+                let break_state = self
+                    .block_breaker
+                    .active_progress()
+                    .map(|(wp, prog)| ([wp.x as i32, wp.y as i32, wp.z as i32], prog));
+                let viewmodel = if self.camera.mode == CameraMode::FirstPerson
+                    && !self.hud.is_modal_open()
+                    && self.benchmark.is_none()
+                {
+                    let held = self.hud.selected_voxel();
+                    Some(ViewmodelState {
+                        voxel: held,
+                        swing: self.feel.swing_progress,
+                        bob_offset: self.feel.viewmodel_bob,
+                        visible: !held.is_air(),
+                    })
+                } else {
+                    None
+                };
+
                 if let Some(renderer) = &mut self.renderer {
-                    if lines.is_empty() {
+                    if self.debug_lines_buf.is_empty() {
                         renderer.clear_debug_lines();
                     } else {
-                        renderer.set_debug_lines(&lines);
+                        renderer.set_debug_lines(&self.debug_lines_buf);
                     }
+                    renderer.set_break_progress(break_state);
+                    renderer.set_viewmodel(viewmodel);
                 }
 
-                // 5. Oclusión acústica de cuevas (~4 Hz)
-                self.acoustics_timer += dt;
-                if self.acoustics_timer >= 0.25 {
-                    self.acoustics_timer = 0.0;
-                    let acoustic = measure_cave_enclosure(self.player.eye_position(), &self.world);
-                    self.cave_enclosure = acoustic.cave_enclosure;
-                }
-
-                // 6. Construir overlay egui (HUD, Hotbar, Inventario, Menú ESC Settings)
-                let sun_dir = sun_direction_from_time_of_day(self.settings.graphics.time_of_day);
-                let time_sec = self.start_time.elapsed().as_secs_f32();
-                let fog_range = self.world.fog_range();
-
-                let mut ui_actions = Vec::new();
+                // 5. Bioma actual + Clima dinámico + Fauna articulada (MobWorld) + Partículas + Audio
                 let biome_cell = (
                     (focus_pos.x.floor() as i64) >> 2,
                     (focus_pos.z.floor() as i64) >> 2,
@@ -853,48 +1248,113 @@ impl ApplicationHandler for VoxApp {
                     self.cached_biome_cell = Some(biome_cell);
                 }
                 let current_biome = self.cached_biome;
-                let (adapter_name, adapter_backend, loaded_chunks, surf_w, surf_h) = self
+
+                let sim_dt = if self.hud.is_modal_open() { 0.0 } else { dt };
+                let (weather_auto, weather_override) = self.effective_weather_policy();
+                let weather_tick = self.weather.update(
+                    sim_dt,
+                    self.world.active_dimension,
+                    current_biome,
+                    weather_auto,
+                    weather_override,
+                );
+                if weather_tick.lightning_just_struck {
+                    self.audio.play_thunder(weather_tick.thunder_distance);
+                }
+                self.hud.active_weather = weather_tick.state;
+                self.hud.active_dimension = self.world.active_dimension;
+
+                let mobs_start = Instant::now();
+                if sim_dt > 0.0 {
+                    self.mobs.update(
+                        sim_dt,
+                        self.player.position,
+                        self.world.active_dimension,
+                        current_biome,
+                        &self.world,
+                    );
+                    self.particles.update_with_world(
+                        sim_dt,
+                        self.camera.position,
+                        weather_tick.state,
+                        self.world.active_dimension,
+                        Some(&self.world),
+                    );
+                }
+                self.mobs.collect_render_instances(&mut self.mob_instances_buf);
+                self.cpu_mobs_ai_us = mobs_start.elapsed().as_micros() as u32;
+                self.hud.active_mobs = self.mobs.active_count();
+
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_weather(weather_tick.state);
+                    renderer.set_mob_instances(&self.mob_instances_buf);
+                    renderer.set_particles(self.particles.instances());
+                }
+
+                // Oclusión acústica de cuevas + sincronización de entorno de audio (~4 Hz)
+                self.acoustics_timer += dt;
+                if self.acoustics_timer >= 0.25 {
+                    self.acoustics_timer = 0.0;
+                    let acoustic = measure_cave_enclosure(self.player.eye_position(), &self.world);
+                    self.cave_enclosure = acoustic.cave_enclosure;
+                    self.last_acoustic_env = acoustic;
+                    self.audio.set_environment(
+                        self.world.active_dimension,
+                        weather_tick.state,
+                        acoustic,
+                        self.settings.graphics.time_of_day,
+                    );
+                }
+
+                // 6. Construir overlay egui (HUD, Hotbar, Inventario, Menú ESC Settings, F3 Profiler)
+                let sun_dir = sun_direction_from_time_of_day(self.settings.graphics.time_of_day);
+                let time_sec = self.start_time.elapsed().as_secs_f32();
+                let fog_range = self.world.fog_range();
+
+                let mut stage_timings = self.last_render_stats.timings;
+                stage_timings.sim_physics_us = self.cpu_sim_physics_us;
+                stage_timings.mobs_ai_us = self.cpu_mobs_ai_us;
+                stage_timings.chunk_stream_us = self.cpu_chunk_stream_us;
+                stage_timings.brickmap_us = self.cpu_brickmap_us;
+                self.hud.stage_timings = stage_timings;
+
+                let mut ui_actions = Vec::new();
+                let (loaded_chunks, surf_w, surf_h) = self
                     .renderer
                     .as_ref()
                     .map(|r| {
                         let (w, h) = r.surface_size();
-                        (
-                            r.adapter_info.name.clone(),
-                            r.adapter_info.backend.clone(),
-                            r.stats_summary().0 as u32,
-                            w,
-                            h,
-                        )
+                        (r.stats_summary().0 as u32, w, h)
                     })
-                    .unwrap_or_else(|| ("GPU".to_string(), "Vulkan".to_string(), 0, 1440, 860));
+                    .unwrap_or((0, 1440, 860));
 
-                let telemetry = UiTelemetry {
-                    fps: self.current_fps,
-                    frame_time_ms: self.last_frame_ms,
-                    frame_history: self.frame_history.iter().copied().collect(),
-                    gpu_name: adapter_name,
-                    gpu_backend: adapter_backend,
-                    loaded_chunks: self.last_render_stats.loaded_chunks.max(loaded_chunks),
-                    visible_chunks: self.last_render_stats.visible_chunks,
-                    drawn_quads: self.last_render_stats.drawn_quads,
-                    probes_updated: self.last_render_stats.probes_updated_this_frame,
-                    player_pos: self.player.position.to_array(),
-                    speed_mps: self.camera.speed_mps,
-                    current_biome,
-                    target_voxel: self.current_hit.map(|h| h.voxel_id),
-                    walk_mode: matches!(self.player.mode, MovementMode::Walk),
-                    grapple_active: self.player.grapple.active,
-                    cave_enclosure: self.cave_enclosure,
-                    world_name: self.world.world_name.clone(),
-                    world_seed: self.world.seed,
-                };
+                self.telemetry.fps = self.current_fps;
+                self.telemetry.frame_time_ms = self.last_frame_ms;
+                if self.settings.gameplay.show_debug_hud {
+                    self.telemetry.frame_history.clear();
+                    self.telemetry
+                        .frame_history
+                        .extend(self.frame_history.iter().copied());
+                }
+                self.telemetry.loaded_chunks = self.last_render_stats.loaded_chunks.max(loaded_chunks);
+                self.telemetry.visible_chunks = self.last_render_stats.visible_chunks;
+                self.telemetry.drawn_quads = self.last_render_stats.drawn_quads;
+                self.telemetry.probes_updated = self.last_render_stats.probes_updated_this_frame;
+                self.telemetry.player_pos = self.player.position.to_array();
+                self.telemetry.speed_mps = self.camera.speed_mps;
+                self.telemetry.current_biome = current_biome;
+                self.telemetry.target_voxel = self.current_hit.map(|h| h.voxel_id);
+                self.telemetry.walk_mode = matches!(self.player.mode, MovementMode::Walk);
+                self.telemetry.grapple_active = self.player.grapple.active;
+                self.telemetry.cave_enclosure = self.cave_enclosure;
+                self.telemetry.world_seed = self.world.seed;
 
                 let egui_output = if let (Some(win), Some(egui_state)) =
                     (&self.window, &mut self.egui_state)
                 {
                     let raw_input = egui_state.take_egui_input(win);
                     let full = self.egui_ctx.run(raw_input, |ctx| {
-                        ui_actions = draw_game_ui(ctx, &mut self.hud, &mut self.settings, &telemetry);
+                        ui_actions = draw_game_ui(ctx, &mut self.hud, &mut self.settings, &self.telemetry);
                     });
                     egui_state.handle_platform_output(win, full.platform_output);
                     let paint_jobs = self
@@ -905,7 +1365,7 @@ impl ApplicationHandler for VoxApp {
                     None
                 };
 
-                // 7. Captura F2 / botón de captura (escena limpia sin bloqueo)
+                // 7. Captura F2 / botón de captura
                 if self.pending_screenshot {
                     self.pending_screenshot = false;
                     let shot_path = self.next_screenshot_path();
@@ -936,7 +1396,8 @@ impl ApplicationHandler for VoxApp {
                         },
                     });
 
-                    match renderer.render_frame(&self.camera, sun_dir, time_sec, fog_range, payload) {
+                    match renderer.render_frame(&self.camera, sun_dir, time_sec, fog_range, payload)
+                    {
                         Ok(stats) => {
                             render_stats_opt = Some(stats);
                             self.last_render_stats = stats;
@@ -961,16 +1422,21 @@ impl ApplicationHandler for VoxApp {
                                         (CameraMode::FirstPerson, MovementMode::Fly) => "FLY",
                                     };
                                     let p = self.camera.position;
+                                    let location_str = match self.world.active_dimension {
+                                        DimensionId::Overworld => current_biome.display_name(),
+                                        dim => dim.display_name(),
+                                    };
                                     win.set_title(&format!(
-                                        "Vox v3 | {:.0} FPS | {} ({}) | {} | {} | Chunks {}/{} | Quads {} | ({:.0}, {:.0}, {:.0})",
+                                        "Vox v4 | {:.0} FPS | {} ({}) | {} | {} | {} | Mobs {} | Chunks {}/{} | ({:.0}, {:.0}, {:.0})",
                                         self.current_fps,
                                         renderer.adapter_info.name,
                                         renderer.adapter_info.backend,
                                         mode_str,
-                                        current_biome.display_name(),
+                                        location_str,
+                                        weather_tick.state.kind.display_name(),
+                                        self.hud.active_mobs,
                                         stats.visible_chunks,
                                         stats.loaded_chunks,
-                                        stats.drawn_quads,
                                         p.x,
                                         p.y,
                                         p.z
@@ -1008,14 +1474,16 @@ impl ApplicationHandler for VoxApp {
                         let render_s = self.render_start.elapsed().as_secs_f32().max(0.0001);
                         if let Some(renderer) = &self.renderer {
                             tracing::info!(
-                                "[SMOKE TEST OK] {} frames renderizados en {} ({}) | Boot: {:.1} ms | Chunks: {}/{} | Quads: {} | Rendimiento real: {:.1} FPS ({:.2} ms/frame)",
+                                "[SMOKE TEST OK] {} frames renderizados en {} ({}) | Dim: {} | Boot: {:.1} ms | Chunks: {}/{} | Quads: {} | Mobs: {} | Rendimiento real: {:.1} FPS ({:.2} ms/frame)",
                                 self.total_frames,
                                 renderer.adapter_info.name,
                                 renderer.adapter_info.backend,
+                                self.world.active_dimension.display_name(),
                                 self.boot_ms,
                                 stats.visible_chunks,
                                 stats.loaded_chunks,
                                 stats.drawn_quads,
+                                self.hud.active_mobs,
                                 self.total_frames as f32 / render_s,
                                 (render_s * 1000.0) / self.total_frames as f32
                             );
@@ -1041,7 +1509,8 @@ impl ApplicationHandler for VoxApp {
                     && !self.settings.graphics.vsync
                     && self.settings.graphics.fps_limit > 0
                 {
-                    let target = Duration::from_secs_f64(1.0 / self.settings.graphics.fps_limit as f64);
+                    let target =
+                        Duration::from_secs_f64(1.0 / self.settings.graphics.fps_limit as f64);
                     let elapsed = frame_begin.elapsed();
                     if let Some(rem) = target.checked_sub(elapsed)
                         && rem > Duration::from_micros(500)
@@ -1058,6 +1527,15 @@ impl ApplicationHandler for VoxApp {
         if let Some(win) = &self.window {
             win.request_redraw();
         }
+    }
+}
+
+#[inline]
+const fn particle_quality_for_preset(preset: GraphicsPreset) -> f32 {
+    match preset {
+        GraphicsPreset::Low => 0.35,
+        GraphicsPreset::Medium => 0.70,
+        GraphicsPreset::High | GraphicsPreset::Ultra | GraphicsPreset::Extreme => 1.0,
     }
 }
 
@@ -1085,15 +1563,18 @@ fn main() {
     let first_boot_auto_preset = !settings_existed && cli.profile_override.is_none();
     let mut settings = GameSettings::load_or_default(&settings_path);
 
-    // Aplicar perfil CLI (si lo envió vox-launcher o línea de comandos)
     if let Some(preset) = cli.profile_override {
         let prev_time = settings.graphics.time_of_day;
         let prev_auto = settings.graphics.auto_day_cycle;
         let prev_fov = settings.graphics.fov_deg;
+        let prev_weather_auto = settings.graphics.weather_auto;
+        let prev_weather_override = settings.graphics.weather_override;
         settings.graphics = GraphicsSettings::from_preset(preset);
         settings.graphics.time_of_day = prev_time;
         settings.graphics.auto_day_cycle = prev_auto;
         settings.graphics.fov_deg = prev_fov;
+        settings.graphics.weather_auto = prev_weather_auto;
+        settings.graphics.weather_override = prev_weather_override;
     }
     if let Some(radius) = cli.radius_override {
         settings.graphics.render_distance_chunks = radius.clamp(4, 14);
@@ -1103,19 +1584,35 @@ fn main() {
     let engine_cfg = EngineConfig::default();
     let audio_cfg = AudioConfig::default();
 
-    // Abrir metadatos previos del mundo si existen
+    // Arrancar motor de audio procedural (silencioso en modos QA/benchmark automatizados)
+    let audio = AudioEngine::start(cli.is_automated());
+    audio.set_settings(settings.audio.clone());
+
     let pre_storage = vox_storage::WorldStorage::open(&paths.saves, &cli.world_name).ok();
-    let saved_meta = pre_storage.as_ref().and_then(|s| s.load_metadata().ok());
+    let saved_meta = pre_storage
+        .as_ref()
+        .and_then(|s| s.load_metadata().ok())
+        .map(vox_storage::WorldMetadata::sanitized);
 
     let seed = cli
         .seed_override
         .or_else(|| saved_meta.as_ref().map(|m| m.seed))
         .unwrap_or(2026);
+    let seed_matches_saved = saved_meta
+        .as_ref()
+        .is_none_or(|m| cli.seed_override.is_none() || cli.seed_override == Some(m.seed));
 
-    // Handshake local cliente-servidor integrado
+    let saved_dim = if !cli.is_automated() && seed_matches_saved {
+        saved_meta.as_ref().map(|m| m.active_dimension)
+    } else {
+        None
+    };
+    let start_dimension = cli.resolved_dimension(saved_dim);
+
+    // Handshake local cliente-servidor integrado v4
     let (client, server) = create_local_transport();
     let _ = client.tx.send(ClientMessage::Handshake {
-        protocol_version: 2,
+        protocol_version: 4,
         player_name: "Explorer".to_string(),
     });
     if let Ok(ClientMessage::Handshake { player_name, .. }) = server.rx.recv() {
@@ -1124,59 +1621,61 @@ fn main() {
             world_seed: seed,
         });
         tracing::info!(
-            "Vox Client v3 | Jugador: '{}' | Mundo: '{}' | Seed: {} | Tick: {} Hz | Eco cuevas: {}",
+            "Vox Client v4 | Jugador: '{}' | Mundo: '{}' | Seed: {} | Dimensión: {} | Tick: {} Hz | Eco cuevas: {}",
             player_name,
             cli.world_name,
             seed,
+            start_dimension.display_name(),
             engine_cfg.tick_rate_hz,
             audio_cfg.enable_voxel_reverb
         );
     }
 
-    if let Ok(raw_pack) = std::fs::read_to_string("assets/materials/core.ron")
-        && let Ok(pack) = vox_scripting::load_pack_from_str(&raw_pack)
+    if let Ok(pack) =
+        vox_scripting::load_pack_from_file_safe(Path::new("assets"), Path::new("materials/core.ron"))
     {
         tracing::info!(
-            "Pack '{}' v{} cargado ({} definiciones)",
+            "Pack '{}' v{} cargado de forma segura ({} definiciones)",
             pack.id,
             pack.version,
             pack.materials.len()
         );
     }
 
-    // Determinar punto inicial de enfoque antes de generar el núcleo síncrono (<150 ms)
+    let resuming_same_saved_dim = !cli.is_automated()
+        && cli.start_biome.is_none()
+        && seed_matches_saved
+        && saved_meta
+            .as_ref()
+            .is_some_and(|m| m.active_dimension == start_dimension);
+
     let (initial_focus_xz, initial_focus_y) = if let Some(biome) = cli.start_biome {
         let [bx, bz] = locate_biome(seed, [0, 0], biome);
         ([bx as f32 + 0.5, bz as f32 + 0.5], None)
-    } else if let Some(meta) = &saved_meta {
-        if cli.seed_override.is_none() || cli.seed_override == Some(meta.seed) {
-            (
-                [meta.player_pos[0], meta.player_pos[2]],
-                Some(meta.player_pos[1]),
-            )
-        } else {
-            (DEFAULT_SPAWN_XZ, None)
-        }
+    } else if resuming_same_saved_dim && let Some(meta) = &saved_meta {
+        (
+            [meta.player_pos[0], meta.player_pos[2]],
+            Some(meta.player_pos[1]),
+        )
+    } else if start_dimension != DimensionId::Overworld {
+        let dim_spawn = find_dimension_spawn(seed, start_dimension);
+        ([dim_spawn.x, dim_spawn.z], Some(dim_spawn.y + 1.6))
     } else {
         (DEFAULT_SPAWN_XZ, None)
     };
 
-    let seed_matches_saved = saved_meta
-        .as_ref()
-        .is_none_or(|m| cli.seed_override.is_none() || cli.seed_override == Some(m.seed));
     let use_saved_deltas = !cli.is_automated() && seed_matches_saved;
-
     let initial_brickmap_enabled = if first_boot_auto_preset {
-        // Se decide tras detectar el adaptador GPU en `resumed()` para ahorrar CPU/VRAM en portátiles iGPU.
         false
     } else {
         settings.graphics.rt_sun_shadows || settings.graphics.probe_gi_enabled
     };
 
-    let world = WorldSession::open_and_boot_at(
+    let world = WorldSession::open_and_boot_in_dimension(
         &paths.saves,
         &cli.world_name,
         seed,
+        start_dimension,
         settings.graphics.render_distance_chunks,
         initial_focus_xz,
         initial_focus_y,
@@ -1185,7 +1684,21 @@ fn main() {
     )
     .expect("inicializar WorldSession");
 
-    // Construir PlayerController desde spawn seguro, bioma solicitado o guardado previo
+    let mut weather = WeatherController::with_seed(seed ^ 0x5745_4154);
+    match cli.weather_override {
+        Some(CliWeatherOverride::Forced(kind)) => weather.set_immediate(kind, start_dimension),
+        Some(CliWeatherOverride::Auto) => {}
+        None => {
+            if !settings.graphics.weather_auto
+                && let Some(kind) = settings.graphics.weather_override
+            {
+                weather.set_immediate(kind, start_dimension);
+            } else if resuming_same_saved_dim && let Some(meta) = &saved_meta {
+                weather.set_immediate(meta.weather_kind, start_dimension);
+            }
+        }
+    }
+
     let default_mode = if settings.gameplay.start_in_walk_mode {
         MovementMode::Walk
     } else {
@@ -1207,10 +1720,13 @@ fn main() {
         PlayerController::new(feet)
             .with_mode(default_mode)
             .with_look(-0.65, -0.14)
-    } else if let Some(meta) = saved_meta
-        && (cli.seed_override.is_none() || cli.seed_override == Some(meta.seed))
-    {
-        settings.graphics.time_of_day = meta.time_of_day.rem_euclid(24.0);
+    } else if resuming_same_saved_dim && let Some(meta) = saved_meta {
+        let meta = meta.sanitized();
+        settings.graphics.time_of_day = if meta.time_of_day.is_finite() {
+            meta.time_of_day.rem_euclid(24.0)
+        } else {
+            7.5
+        };
         let saved_mode = if meta.walk_mode {
             MovementMode::Walk
         } else {
@@ -1219,6 +1735,10 @@ fn main() {
         PlayerController::new(Vec3::from_array(meta.player_pos))
             .with_mode(saved_mode)
             .with_look(meta.player_yaw, meta.player_pitch)
+    } else if start_dimension != DimensionId::Overworld {
+        PlayerController::new(world.default_spawn_feet)
+            .with_mode(default_mode)
+            .with_look(world.default_spawn_yaw, world.default_spawn_pitch)
     } else {
         let feet = world.find_safe_standing_pos(
             world.default_spawn_feet.x.round() as i64,
@@ -1239,6 +1759,8 @@ fn main() {
         first_boot_auto_preset,
         world,
         player,
+        weather,
+        audio,
         process_start,
     );
     event_loop.run_app(&mut app).expect("ejecutar loop Vox");

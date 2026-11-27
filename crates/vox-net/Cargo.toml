@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 crossbeam-channel.workspace = true
+ron.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 vox-core.workspace = true
 vox-voxel.workspace = true

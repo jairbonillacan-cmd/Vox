@@ -3,21 +3,29 @@
 //! and momentum-preserving grappling hook swing physics.
 
 pub mod controller;
+pub mod feel;
 pub mod raycast;
+pub mod weather;
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use vox_core::WorldPos;
 
 pub use controller::{
-    COYOTE_TIME_SECS, GRAPPLE_MAX_RANGE, GRAVITY, GrappleState, JUMP_BUFFER_SECS, JUMP_VELOCITY,
-    MAX_FALL_SPEED, MAX_STEP_HEIGHT, MovementMode, PLAYER_EYE_HEIGHT, PLAYER_HALF_WIDTH,
-    PLAYER_HEIGHT, PLAYER_WIDTH, PlayerController, PlayerInput, SUBSTEP_SPEED_THRESHOLD,
-    can_place_block, player_aabb,
+    COYOTE_TIME_SECS, FOOTSTEP_STRIDE_METERS, GRAPPLE_MAX_RANGE, GRAVITY, GrappleState,
+    JUMP_BUFFER_SECS, JUMP_VELOCITY, MAX_FALL_SPEED, MAX_GRAVITY_SCALE, MAX_STEP_HEIGHT,
+    MIN_GRAVITY_SCALE, MovementMode, PLAYER_EYE_HEIGHT, PLAYER_HALF_WIDTH, PLAYER_HEIGHT,
+    PLAYER_WIDTH, PlayerController, PlayerInput, SUBSTEP_SPEED_THRESHOLD, can_place_block,
+    player_aabb,
+};
+pub use feel::{
+    BlockBreaker, CameraFeel, GRAPPLE_FOV_OFFSET_DEG, HAND_SWING_SECS, PORTAL_COOLDOWN_SECS,
+    PORTAL_DWELL_SECS, PortalTracker, SPRINT_FOV_OFFSET_DEG, material_break_duration,
 };
 pub use raycast::{
     FnVoxelQuery, VoxelHit, VoxelQuery, is_solid_voxel, raycast_voxels, raycast_voxels_with,
 };
+pub use weather::{WeatherController, WeatherTickResult, resolve_weather_for_environment};
 
 /// Axis-aligned bounding box in world coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -447,5 +455,420 @@ mod tests {
         assert!(player.position.x > 10.0);
         assert!(player.speed_mps > 20.0);
         assert_eq!(player.toggle_mode(), MovementMode::Walk);
+    }
+
+    #[test]
+    fn aetherium_gravity_scale_gives_buoyant_jump_and_clamps_safely() {
+        let world = flat_floor_world(0, 8);
+        let jump_in = PlayerInput {
+            jump: true,
+            jump_pressed: true,
+            ..Default::default()
+        };
+
+        let mut earth = PlayerController::new(Vec3::new(0.5, 1.0, 0.5));
+        earth.set_dimension_gravity(vox_core::DimensionId::Overworld);
+        assert!((earth.gravity_scale - 1.0).abs() < 1e-6);
+
+        let mut aether = PlayerController::new(Vec3::new(0.5, 1.0, 0.5));
+        aether.set_dimension_gravity(vox_core::DimensionId::Aetherium);
+        assert!((aether.gravity_scale - 0.65).abs() < 1e-6);
+
+        // Settle both on ground, then trigger identical jump.
+        earth.step(&PlayerInput::default(), 1.0 / 60.0, &world);
+        aether.step(&PlayerInput::default(), 1.0 / 60.0, &world);
+        earth.step(&jump_in, 1.0 / 60.0, &world);
+        aether.step(&jump_in, 1.0 / 60.0, &world);
+
+        let mut earth_peak = 1.0f32;
+        let mut aether_peak = 1.0f32;
+        for _ in 0..90 {
+            earth.step(&PlayerInput::default(), 1.0 / 60.0, &world);
+            aether.step(&PlayerInput::default(), 1.0 / 60.0, &world);
+            earth_peak = earth_peak.max(earth.position.y);
+            aether_peak = aether_peak.max(aether.position.y);
+        }
+
+        // At 0.65× gravity, apex rise should be ~1.54× higher than Overworld!
+        assert!(
+            aether_peak > earth_peak + 0.6,
+            "aether jump should soar noticeably higher: earth={earth_peak}, aether={aether_peak}"
+        );
+
+        // Verify clamping and NaN resilience.
+        aether.set_gravity_scale(0.01);
+        assert!((aether.gravity_scale - MIN_GRAVITY_SCALE).abs() < 1e-6);
+        aether.set_gravity_scale(9.0);
+        assert!((aether.gravity_scale - MAX_GRAVITY_SCALE).abs() < 1e-6);
+        aether.set_gravity_scale(f32::NAN);
+        assert!((aether.gravity_scale - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn landing_impact_and_material_matched_footsteps_trigger() {
+        let mut world = HashMap::new();
+        for x in -4..=16 {
+            for z in -4..=4 {
+                set_world_voxel(&mut world, x, 0, z, VoxelId::GRASS);
+            }
+        }
+
+        // Drop player onto grass floor to verify just_landed_speed & ground_voxel.
+        let mut player = PlayerController::new(Vec3::new(0.5, 6.0, 0.5));
+        let mut peak_landed_speed = 0.0f32;
+        for _ in 0..90 {
+            player.step(&PlayerInput::default(), 1.0 / 60.0, &world);
+            peak_landed_speed = peak_landed_speed.max(player.just_landed_speed);
+            if player.on_ground {
+                break;
+            }
+        }
+        assert!(player.on_ground);
+        assert!(
+            peak_landed_speed > 8.0,
+            "expected substantial landing impact speed, got {peak_landed_speed}"
+        );
+        assert_eq!(player.ground_voxel, VoxelId::GRASS);
+        assert_eq!(
+            player.ground_voxel.surface_sound(),
+            vox_voxel::SurfaceSoundKind::Grass
+        );
+
+        // Next idle frame clears just_landed_speed.
+        player.step(&PlayerInput::default(), 1.0 / 60.0, &world);
+        assert_eq!(player.just_landed_speed, 0.0);
+
+        // Walk forward and count rhythmic footsteps.
+        let walk = PlayerInput {
+            forward: true,
+            ..Default::default()
+        };
+        let mut footsteps = 0u32;
+        for _ in 0..120 {
+            player.step(&walk, 1.0 / 60.0, &world);
+            if player.footstep_triggered {
+                footsteps += 1;
+            }
+        }
+        assert!(
+            footsteps >= 4,
+            "expected multiple footsteps over ~2s walk, got {footsteps}"
+        );
+    }
+
+    #[test]
+    fn camera_feel_drives_bob_landing_dip_fov_and_swing() {
+        let mut feel = CameraFeel::new();
+
+        // Trigger sprint walking & verify view-bob + FOV surge.
+        for _ in 0..40 {
+            feel.update(1.0 / 60.0, 9.5, true, true, true, false, 0.0);
+        }
+        assert!(feel.bob_offset.length() > 1e-3);
+        assert!(
+            feel.fov_offset_deg > 4.5 && feel.fov_offset_deg <= SPRINT_FOV_OFFSET_DEG + 0.05,
+            "sprint fov={}",
+            feel.fov_offset_deg
+        );
+
+        // Grapple surges FOV even higher toward +9.0°.
+        for _ in 0..45 {
+            feel.update(1.0 / 60.0, 14.0, false, true, false, true, 0.0);
+        }
+        assert!(
+            feel.fov_offset_deg > 8.0 && feel.fov_offset_deg <= GRAPPLE_FOV_OFFSET_DEG + 0.05,
+            "grapple fov={}",
+            feel.fov_offset_deg
+        );
+
+        // Landing triggers downward dip then smoothly rebounds back near 0.
+        feel.update(1.0 / 60.0, 0.0, true, true, false, false, 14.0);
+        let mut min_dip = feel.landing_dip;
+        for _ in 0..6 {
+            feel.update(1.0 / 60.0, 0.0, true, true, false, false, 0.0);
+            min_dip = min_dip.min(feel.landing_dip);
+        }
+        assert!(min_dip < -0.02, "expected downward landing dip, got {min_dip}");
+
+        for _ in 0..90 {
+            feel.update(1.0 / 60.0, 0.0, true, true, false, false, 0.0);
+        }
+        assert!(
+            feel.landing_dip.abs() < 0.005,
+            "landing dip should settle smoothly: {}",
+            feel.landing_dip
+        );
+        assert!(
+            feel.fov_offset_deg.abs() < 0.05,
+            "fov should settle smoothly: {}",
+            feel.fov_offset_deg
+        );
+
+        // Hand swing advances smoothly and finishes back at 0.
+        feel.trigger_swing();
+        assert!(feel.is_swinging());
+        feel.update(0.11, 0.0, true, true, false, false, 0.0);
+        assert!(feel.swing_progress > 0.35 && feel.swing_progress < 0.75);
+        for _ in 0..20 {
+            feel.update(1.0 / 60.0, 0.0, true, true, false, false, 0.0);
+        }
+        assert!(!feel.is_swinging());
+        assert_eq!(feel.swing_progress, 0.0);
+    }
+
+    #[test]
+    fn block_breaker_respects_material_hardness_and_instant_mode() {
+        assert!((material_break_duration(VoxelId::LEAVES) - 0.12).abs() < 1e-6);
+        assert!((material_break_duration(VoxelId::GLASS) - 0.12).abs() < 1e-6);
+        assert!((material_break_duration(VoxelId::DIRT) - 0.22).abs() < 1e-6);
+        assert!((material_break_duration(VoxelId::STONE) - 0.38).abs() < 1e-6);
+        assert!((material_break_duration(VoxelId::OBSIDIAN) - 0.65).abs() < 1e-6);
+
+        let mut breaker = BlockBreaker::new();
+        let target = WorldPos::new(2, 4, -1);
+
+        // Progressive mining of stone (0.38s).
+        assert!(breaker.update(0.19, true, Some((target, VoxelId::STONE)), false).is_none());
+        let (p, frac) = breaker.active_progress().expect("should report crack progress");
+        assert_eq!(p, target);
+        assert!((frac - 0.5).abs() < 0.05, "frac={frac}");
+
+        // Switching target resets progress cleanly.
+        let other = WorldPos::new(3, 4, -1);
+        assert!(breaker.update(0.05, true, Some((other, VoxelId::OBSIDIAN)), false).is_none());
+        let (p2, frac2) = breaker.active_progress().expect("new target progress");
+        assert_eq!(p2, other);
+        assert!(frac2 < 0.15);
+
+        // Finish breaking obsidian over remaining duration.
+        let mut broke = None;
+        for _ in 0..20 {
+            if let Some(hit) = breaker.update(0.05, true, Some((other, VoxelId::OBSIDIAN)), false) {
+                broke = Some(hit);
+                break;
+            }
+        }
+        assert_eq!(broke, Some((other, VoxelId::OBSIDIAN)));
+        assert!(breaker.active_progress().is_none());
+
+        // Instant break completes on the very first tick.
+        assert_eq!(
+            breaker.update(0.016, true, Some((target, VoxelId::OBSIDIAN)), true),
+            Some((target, VoxelId::OBSIDIAN))
+        );
+    }
+
+    #[test]
+    fn portal_tracker_enforces_dwell_return_mapping_and_cooldown() {
+        let mut world = HashMap::new();
+        set_world_voxel(&mut world, 5, 1, 5, VoxelId::PORTAL_AETHER_CORE);
+        set_world_voxel(&mut world, 5, 2, 5, VoxelId::PORTAL_AETHER_CORE);
+        set_world_voxel(&mut world, -5, 1, 5, VoxelId::PORTAL_UMBRA_CORE);
+        set_world_voxel(&mut world, -5, 2, 5, VoxelId::PORTAL_UMBRA_CORE);
+
+        let mut tracker = PortalTracker::new();
+        let aether_feet = Vec3::new(5.5, 1.0, 5.5);
+
+        // Dwelling < 0.65s builds progress without teleporting yet.
+        assert_eq!(
+            tracker.update(0.20, aether_feet, vox_core::DimensionId::Overworld, &world),
+            None
+        );
+        assert_eq!(
+            tracker.update(0.20, aether_feet, vox_core::DimensionId::Overworld, &world),
+            None
+        );
+        assert!(tracker.dwell_progress() > 0.55);
+
+        // Crossing 0.65s triggers transition to Aetherium and engages 4.0s cooldown.
+        assert_eq!(
+            tracker.update(0.25, aether_feet, vox_core::DimensionId::Overworld, &world),
+            Some(vox_core::DimensionId::Aetherium)
+        );
+        assert!((tracker.cooldown_secs - PORTAL_COOLDOWN_SECS).abs() < 1e-4);
+
+        // Staying inside the destination portal during the 4.0s cooldown MUST NOT ping-pong!
+        for _ in 0..20 {
+            assert_eq!(
+                tracker.update(0.20, aether_feet, vox_core::DimensionId::Aetherium, &world),
+                None
+            );
+        }
+
+        // After cooldown expires, dwelling in Aether portal while in Aetherium returns to Overworld!
+        assert_eq!(
+            tracker.update(0.20, aether_feet, vox_core::DimensionId::Aetherium, &world),
+            None
+        );
+        let mut returned = None;
+        for _ in 0..10 {
+            if let Some(dim) =
+                tracker.update(0.10, aether_feet, vox_core::DimensionId::Aetherium, &world)
+            {
+                returned = Some(dim);
+                break;
+            }
+        }
+        assert_eq!(returned, Some(vox_core::DimensionId::Overworld));
+
+        // Verify Umbra portal targeting after cooldown reset (center of voxel -5 is -4.5).
+        tracker.cooldown_secs = 0.0;
+        let umbra_feet = Vec3::new(-4.5, 1.0, 5.5);
+        let mut entered_umbra = None;
+        for _ in 0..10 {
+            if let Some(dim) =
+                tracker.update(0.10, umbra_feet, vox_core::DimensionId::Overworld, &world)
+            {
+                entered_umbra = Some(dim);
+                break;
+            }
+        }
+        assert_eq!(entered_umbra, Some(vox_core::DimensionId::Umbra));
+    }
+
+    #[test]
+    fn weather_controller_transitions_wetness_lightning_and_biome_rules() {
+        use vox_core::{BiomeId, DimensionId, WeatherKind};
+
+        // Biome & dimension rules.
+        assert_eq!(
+            resolve_weather_for_environment(
+                WeatherKind::Rain,
+                DimensionId::Overworld,
+                BiomeId::AlpineSnowPeaks
+            ),
+            WeatherKind::Snow
+        );
+        assert_eq!(
+            resolve_weather_for_environment(
+                WeatherKind::Thunderstorm,
+                DimensionId::Overworld,
+                BiomeId::GoldenSandDunes
+            ),
+            WeatherKind::Sandstorm
+        );
+        assert_eq!(
+            resolve_weather_for_environment(
+                WeatherKind::Rain,
+                DimensionId::Umbra,
+                BiomeId::VolcanicBasaltCaldera
+            ),
+            WeatherKind::Overcast
+        );
+        assert_eq!(
+            resolve_weather_for_environment(
+                WeatherKind::Clear,
+                DimensionId::Aetherium,
+                BiomeId::BirchWhisperForest
+            ),
+            WeatherKind::Clear
+        );
+
+        let mut ctrl = WeatherController::with_seed(42);
+
+        // Rain ramps wetness up over ~12s.
+        let mut last = ctrl.update(
+            0.25,
+            DimensionId::Overworld,
+            BiomeId::BirchWhisperForest,
+            false,
+            Some(WeatherKind::Rain),
+        );
+        for _ in 0..48 {
+            last = ctrl.update(
+                0.25,
+                DimensionId::Overworld,
+                BiomeId::BirchWhisperForest,
+                false,
+                Some(WeatherKind::Rain),
+            );
+        }
+        assert_eq!(last.state.kind, WeatherKind::Rain);
+        assert!(
+            last.state.wetness > 0.80,
+            "expected soaked wetness after ~12s rain, got {}",
+            last.state.wetness
+        );
+
+        // Clear sun dries wetness gradually over ~25s.
+        let soaked = last.state.wetness;
+        for _ in 0..40 {
+            last = ctrl.update(
+                0.25,
+                DimensionId::Overworld,
+                BiomeId::BirchWhisperForest,
+                false,
+                Some(WeatherKind::Clear),
+            );
+        }
+        assert!(
+            last.state.wetness < soaked - 0.30 && last.state.wetness > 0.10,
+            "expected partial drying after 10s sun, got {}",
+            last.state.wetness
+        );
+        for _ in 0..80 {
+            last = ctrl.update(
+                0.25,
+                DimensionId::Overworld,
+                BiomeId::BirchWhisperForest,
+                false,
+                Some(WeatherKind::Clear),
+            );
+        }
+        assert!(last.state.wetness < 0.02);
+
+        // Thunderstorm triggers procedural lightning + thunder distance and flashes decay smoothly.
+        let mut struck = false;
+        let mut max_flash = 0.0f32;
+        for _ in 0..160 {
+            let res = ctrl.update(
+                0.25,
+                DimensionId::Overworld,
+                BiomeId::BirchWhisperForest,
+                false,
+                Some(WeatherKind::Thunderstorm),
+            );
+            max_flash = max_flash.max(res.state.lightning_flash);
+            if res.lightning_just_struck {
+                struck = true;
+                assert!(
+                    (0.15..=0.95).contains(&res.thunder_distance),
+                    "thunder distance out of bounds: {}",
+                    res.thunder_distance
+                );
+            }
+        }
+        assert!(struck, "thunderstorm should trigger lightning within 40s");
+        assert!(max_flash >= 0.55, "lightning flash should spike on strike");
+    }
+
+    #[test]
+    fn player_controller_guards_against_nan_and_infinite_position_or_velocity() {
+        let world = flat_floor_world(0, 8);
+        let mut player = PlayerController::new(Vec3::new(0.5, 2.0, 0.5));
+
+        // Infinite & NaN velocity must never hang swept voxel loops and must recover cleanly.
+        player.velocity = Vec3::new(f32::INFINITY, f32::NEG_INFINITY, f32::NAN);
+        player.yaw = f32::NAN;
+        player.pitch = f32::INFINITY;
+        player.step(&PlayerInput::default(), 1.0 / 60.0, &world);
+        assert!(player.position.is_finite());
+        assert!(player.velocity.is_finite());
+        assert!(player.yaw.is_finite() && player.pitch.is_finite());
+        assert!(player.speed_mps.is_finite());
+
+        // Extreme finite velocity is clamped safely without runaway sweep iteration.
+        player.velocity = Vec3::new(1e9, -1e9, 1e9);
+        player.step(&PlayerInput::default(), 1.0 / 60.0, &world);
+        assert!(player.position.is_finite());
+        assert!(player.velocity.is_finite());
+
+        // Non-finite position is sanitized without panicking or hanging.
+        player.position = Vec3::new(f32::NAN, f32::INFINITY, -f32::INFINITY);
+        player.velocity = Vec3::new(10.0, 0.0, 0.0);
+        player.step(&PlayerInput::default(), 1.0 / 60.0, &world);
+        assert!(player.position.is_finite());
+        assert_eq!(player.velocity, Vec3::ZERO);
+        assert_eq!(player.speed_mps, 0.0);
     }
 }

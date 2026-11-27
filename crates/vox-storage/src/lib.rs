@@ -1,20 +1,58 @@
-//! Delta world persistence and LZ4-compressed binary `Chunk64` storage (100% Pure Rust).
+//! Delta world persistence, packed `16×16` multi-dimension `.voxr` region containers
+//! (`VOXREG02`), and LZ4-compressed binary `Chunk64` storage (100% Pure Rust).
 //!
 //! Layout on disk under `<saves_dir>/<world>/`:
-//! - `world.toml`: [`WorldMetadata`] (seed, player transform, time of day, walk mode, modified count)
-//! - `chunks/c_<x>_<y>_<z>.voxc`: compact binary brick encoding wrapped in `VOXR` magic + version +
-//!   chunk coordinates + `lz4_flex` compression.
+//! - `world.toml`: [`WorldMetadata`] (seed, player transform, time of day, walk mode,
+//!   active dimension, weather kind, modified count)
+//! - `dimensions/<dim.slug()>/regions/r_<rx>_<rz>.voxr`: packed `16×16` chunk-column binary
+//!   region container with `VOXREG02` header, per-chunk CRC32 integrity checksums, bounded
+//!   in-memory index caching, seek-based chunk reads, and bounded LZ4.
+//! - `chunks/c_<x>_<y>_<z>.voxc`: legacy per-chunk delta files (transparently read as fallback
+//!   for [`DimensionId::Overworld`] and migratable via [`WorldStorage::migrate_legacy_chunks_to_regions`]).
 
-use std::fs;
+pub mod region;
+
+use std::collections::{BTreeMap, HashSet};
+use std::f32::consts::TAU;
+use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use vox_core::ChunkPos;
+use vox_core::{ChunkPos, DimensionId, WeatherKind};
 use vox_voxel::{BRICK_SIZE, BRICKS_PER_AXIS, Brick, Chunk64, VOXELS_PER_BRICK, VoxelId};
+
+pub use region::{
+    MAX_CACHED_REGION_INDICES, PACKED_REGION_ENTRY_BYTES, PACKED_REGION_HEADER_BYTES,
+    PACKED_REGION_MAGIC, PACKED_REGION_VERSION, RegionEntry, parse_region_index,
+    read_chunk_from_region_bytes, region_coords,
+};
+
+use region::{
+    RegionIndexCache, atomic_write_bytes, count_region_entries_in_file,
+    parse_region_index_from_file, read_chunk_entry_from_file, read_file_bounded,
+    upsert_chunks_in_region_file,
+};
 
 pub const REGION_MAGIC: [u8; 4] = *b"VOXR";
 pub const REGION_FORMAT_VERSION: u16 = 1;
+
+/// Maximum uncompressed chunk brick payload allowed during decompression (1 MiB, blocks zip-bombs).
+pub const MAX_CHUNK_UNCOMPRESSED_BYTES: usize = 1_048_576;
+/// Maximum allowed `.voxr` packed region container size on disk (64 MiB).
+pub const MAX_REGION_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum indexed chunks allowed in a single `16×16` `.voxr` region file.
+pub const MAX_REGION_ENTRIES: usize = 4096;
+/// Horizontal chunk span per `.voxr` region file (`16×16` chunk columns).
+pub const REGION_SIZE_CHUNKS: i32 = 16;
+/// Maximum allowed `world.toml` file size on disk (64 KiB).
+pub const MAX_METADATA_FILE_BYTES: usize = 64 * 1024;
+
+const MAX_WORLD_NAME_BYTES: usize = 64;
+const MAX_LEGACY_CHUNK_FILE_BYTES: usize = MAX_CHUNK_UNCOMPRESSED_BYTES + 65_536;
+const MAX_DIRECTORY_WALK_NODES: usize = 65_536;
 
 const CHUNK_HEADER_LEN: usize = 4 + 2 + 12; // magic (4) + version (2) + ChunkPos (3 * i32)
 const BRICK_TAG_EMPTY: u8 = 0;
@@ -35,6 +73,36 @@ pub enum StorageError {
     InvalidFormat(String),
     #[error("invalid world name: {0}")]
     InvalidWorldName(String),
+    #[error("storage size limit exceeded: {0}")]
+    LimitExceeded(String),
+    #[error("CRC32 checksum mismatch: expected {expected:#010x}, actual {actual:#010x}")]
+    ChecksumMismatch { expected: u32, actual: u32 },
+}
+
+/// Returns `true` if `meta` describes a symbolic link or (on Windows) an NTFS reparse point
+/// such as a directory junction or mount point.
+pub(crate) fn metadata_is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `path` exists as a symbolic link or (on Windows) an NTFS reparse point
+/// (directory junction / symlink / mount point).
+pub fn is_symlink_or_reparse_point(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    metadata_is_symlink_or_reparse(&meta)
 }
 
 /// Computes a hardware-accelerated CRC32 (IEEE) checksum for packed `.voxr` region integrity.
@@ -48,9 +116,42 @@ pub fn compress_block(raw: &[u8]) -> Vec<u8> {
     lz4_flex::compress_prepend_size(raw)
 }
 
-/// Decompresses a slice produced by [`compress_block`].
+/// Decompresses a slice produced by [`compress_block`], inspecting the 4-byte LE prepended
+/// uncompressed length in O(1) BEFORE invoking `lz4_flex` so zip-bombs claiming huge output
+/// sizes are rejected with zero allocation.
+pub fn decompress_block_bounded(compressed: &[u8], max_len: usize) -> Result<Vec<u8>, StorageError> {
+    if compressed.len() < 4 {
+        return Err(StorageError::InvalidFormat(format!(
+            "compressed block too short for 4-byte length prefix ({} bytes)",
+            compressed.len()
+        )));
+    }
+    let declared_len = u32::from_le_bytes([
+        compressed[0],
+        compressed[1],
+        compressed[2],
+        compressed[3],
+    ]) as usize;
+
+    if declared_len > max_len {
+        return Err(StorageError::LimitExceeded(format!(
+            "declared uncompressed size ({declared_len} B) exceeds maximum allowed ({max_len} B)"
+        )));
+    }
+
+    let decoded = lz4_flex::block::decompress(&compressed[4..], declared_len)?;
+    if decoded.len() != declared_len {
+        return Err(StorageError::InvalidFormat(format!(
+            "decompressed length mismatch: expected {declared_len}, got {}",
+            decoded.len()
+        )));
+    }
+    Ok(decoded)
+}
+
+/// Decompresses a slice produced by [`compress_block`] bounded by [`MAX_CHUNK_UNCOMPRESSED_BYTES`].
 pub fn decompress_block(compressed: &[u8]) -> Result<Vec<u8>, StorageError> {
-    Ok(lz4_flex::decompress_size_prepended(compressed)?)
+    decompress_block_bounded(compressed, MAX_CHUNK_UNCOMPRESSED_BYTES)
 }
 
 /// Persistent world metadata serialized to `.vox-data/saves/<world>/world.toml`.
@@ -65,6 +166,10 @@ pub struct WorldMetadata {
     pub time_of_day: f32,
     pub walk_mode: bool,
     pub modified_chunks: usize,
+    #[serde(default)]
+    pub active_dimension: DimensionId,
+    #[serde(default)]
+    pub weather_kind: WeatherKind,
 }
 
 impl Default for WorldMetadata {
@@ -78,7 +183,45 @@ impl Default for WorldMetadata {
             time_of_day: 7.5,
             walk_mode: true,
             modified_chunks: 0,
+            active_dimension: DimensionId::Overworld,
+            weather_kind: WeatherKind::Clear,
         }
+    }
+}
+
+impl WorldMetadata {
+    /// Clamps and sanitizes all floating-point fields against `NaN`, `±Inf`, and out-of-range
+    /// values so corrupted or hand-edited `world.toml` files can never break physics or rendering.
+    pub fn sanitized(mut self) -> Self {
+        let def = Self::default();
+        self.player_pos[0] = sanitize_f32(self.player_pos[0], def.player_pos[0], -10_000_000.0, 10_000_000.0);
+        self.player_pos[1] = sanitize_f32(self.player_pos[1], def.player_pos[1], -4096.0, 4096.0);
+        self.player_pos[2] = sanitize_f32(self.player_pos[2], def.player_pos[2], -10_000_000.0, 10_000_000.0);
+        self.player_yaw = if self.player_yaw.is_finite() {
+            if self.player_yaw.abs() > TAU {
+                self.player_yaw.rem_euclid(TAU)
+            } else {
+                self.player_yaw
+            }
+        } else {
+            def.player_yaw
+        };
+        self.player_pitch = sanitize_f32(self.player_pitch, def.player_pitch, -1.56, 1.56);
+        self.time_of_day = if self.time_of_day.is_finite() {
+            self.time_of_day.rem_euclid(24.0)
+        } else {
+            def.time_of_day
+        };
+        self
+    }
+}
+
+#[inline]
+fn sanitize_f32(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
     }
 }
 
@@ -89,28 +232,72 @@ pub struct WorldSummary {
     pub path: PathBuf,
     pub metadata: WorldMetadata,
     pub disk_size_bytes: u64,
+    /// Total saved chunks across legacy `.voxc` files and packed `.voxr` region containers.
     pub chunk_file_count: usize,
+    /// Total packed `.voxr` region files across all dimensions.
+    #[serde(default)]
+    pub region_file_count: usize,
 }
 
-/// Validates a world folder name against path traversal and illegal filesystem characters.
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or("").trim();
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Validates a world folder name against path traversal, CLI flag injection (leading `-`),
+/// control characters, length limits, trailing dots/spaces, illegal filesystem characters,
+/// and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0..9`, `LPT0..9`).
 pub fn validate_world_name(world_name: &str) -> Result<&str, StorageError> {
-    let trimmed = world_name.trim();
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0'])
-        || trimmed.contains("..")
+    if world_name.is_empty()
+        || world_name.len() > MAX_WORLD_NAME_BYTES
+        || world_name.starts_with(char::is_whitespace)
+        || world_name.starts_with('-')
+        || world_name.ends_with(['.', ' '])
+        || world_name.chars().any(char::is_control)
+        || world_name == "."
+        || world_name == ".."
+        || world_name.contains("..")
+        || world_name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0'])
+        || is_windows_reserved_device_name(world_name)
     {
         return Err(StorageError::InvalidWorldName(world_name.to_string()));
     }
-    Ok(trimmed)
+    Ok(world_name)
 }
 
-/// Converts arbitrary user input into a filesystem-safe world directory name.
+/// Converts arbitrary user input into a filesystem-safe world directory name that is guaranteed
+/// to pass [`validate_world_name`].
 pub fn sanitize_world_name(name: &str) -> String {
     let cleaned: String = name
-        .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ') {
                 c
@@ -119,17 +306,38 @@ pub fn sanitize_world_name(name: &str) -> String {
             }
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() {
-        "vox-world".to_string()
+
+    let mut trimmed: String = cleaned
+        .trim()
+        .trim_start_matches(['-', '.', ' '])
+        .trim_end_matches(['.', ' '])
+        .chars()
+        .take(MAX_WORLD_NAME_BYTES)
+        .collect();
+    trimmed = trimmed.trim_end_matches(['.', ' ']).to_string();
+
+    while trimmed.contains("..") {
+        trimmed = trimmed.replace("..", "_");
+    }
+
+    if trimmed.is_empty() || trimmed == "." {
+        return "vox-world".to_string();
+    }
+
+    if is_windows_reserved_device_name(&trimmed) {
+        let prefixed = format!("world_{trimmed}");
+        trimmed = prefixed.chars().take(MAX_WORLD_NAME_BYTES).collect();
+        trimmed = trimmed.trim_end_matches(['.', ' ']).to_string();
+    }
+
+    if validate_world_name(&trimmed).is_ok() {
+        trimmed
     } else {
-        trimmed.to_string()
+        "vox-world".to_string()
     }
 }
 
-/// Encodes a [`Chunk64`] into compact binary brick format with `VOXR` magic, format version,
-/// chunk coordinates, and LZ4 compression.
-pub fn encode_chunk(pos: ChunkPos, chunk: &Chunk64) -> Vec<u8> {
+pub(crate) fn encode_brick_payload(chunk: &Chunk64) -> Vec<u8> {
     let mut payload = Vec::with_capacity(2048);
 
     for by in 0..BRICKS_PER_AXIS {
@@ -197,44 +405,11 @@ pub fn encode_chunk(pos: ChunkPos, chunk: &Chunk64) -> Vec<u8> {
         }
     }
 
-    let compressed = compress_block(&payload);
-    let mut out = Vec::with_capacity(CHUNK_HEADER_LEN + compressed.len());
-    out.extend_from_slice(&REGION_MAGIC);
-    out.extend_from_slice(&REGION_FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&pos.0.x.to_le_bytes());
-    out.extend_from_slice(&pos.0.y.to_le_bytes());
-    out.extend_from_slice(&pos.0.z.to_le_bytes());
-    out.extend_from_slice(&compressed);
-    out
+    payload
 }
 
-/// Decodes a [`Chunk64`] previously produced by [`encode_chunk`].
-pub fn decode_chunk(bytes: &[u8]) -> Result<Chunk64, StorageError> {
-    if bytes.len() < CHUNK_HEADER_LEN {
-        return Err(StorageError::InvalidFormat(format!(
-            "chunk buffer too short ({} bytes)",
-            bytes.len()
-        )));
-    }
-    if bytes[0..4] != REGION_MAGIC {
-        return Err(StorageError::InvalidFormat(
-            "invalid VOXR magic header".to_string(),
-        ));
-    }
-    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != REGION_FORMAT_VERSION {
-        return Err(StorageError::InvalidFormat(format!(
-            "unsupported chunk format version {version}"
-        )));
-    }
-
-    let cx = i32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
-    let cy = i32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
-    let cz = i32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
-    let pos = ChunkPos::new(cx, cy, cz);
-
-    let payload = decompress_block(&bytes[CHUNK_HEADER_LEN..])?;
-    let mut reader = ByteReader::new(&payload);
+pub(crate) fn decode_brick_payload(pos: ChunkPos, payload: &[u8]) -> Result<Chunk64, StorageError> {
+    let mut reader = ByteReader::new(payload);
     let mut chunk = Chunk64::new_empty(pos);
 
     for by in 0..BRICKS_PER_AXIS {
@@ -305,23 +480,120 @@ pub fn decode_chunk(bytes: &[u8]) -> Result<Chunk64, StorageError> {
     Ok(chunk)
 }
 
-/// Manages delta persistence for a single saved world directory under `.vox-data/saves/<world>/`.
+/// Encodes a [`Chunk64`] into compact binary brick format with `VOXR` magic, format version,
+/// chunk coordinates, and LZ4 compression.
+pub fn encode_chunk(pos: ChunkPos, chunk: &Chunk64) -> Vec<u8> {
+    let payload = encode_brick_payload(chunk);
+    let compressed = compress_block(&payload);
+    let mut out = Vec::with_capacity(CHUNK_HEADER_LEN + compressed.len());
+    out.extend_from_slice(&REGION_MAGIC);
+    out.extend_from_slice(&REGION_FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&pos.0.x.to_le_bytes());
+    out.extend_from_slice(&pos.0.y.to_le_bytes());
+    out.extend_from_slice(&pos.0.z.to_le_bytes());
+    out.extend_from_slice(&compressed);
+    out
+}
+
+/// Decodes a [`Chunk64`] previously produced by [`encode_chunk`], enforcing bounded LZ4
+/// decompression and rejecting corrupted or truncated buffers without panicking.
+pub fn decode_chunk(bytes: &[u8]) -> Result<Chunk64, StorageError> {
+    if bytes.len() < CHUNK_HEADER_LEN {
+        return Err(StorageError::InvalidFormat(format!(
+            "chunk buffer too short ({} bytes)",
+            bytes.len()
+        )));
+    }
+    if bytes[0..4] != REGION_MAGIC {
+        return Err(StorageError::InvalidFormat(
+            "invalid VOXR magic header".to_string(),
+        ));
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != REGION_FORMAT_VERSION {
+        return Err(StorageError::InvalidFormat(format!(
+            "unsupported chunk format version {version}"
+        )));
+    }
+
+    let cx = i32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
+    let cy = i32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
+    let cz = i32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    let pos = ChunkPos::new(cx, cy, cz);
+
+    let payload = decompress_block(&bytes[CHUNK_HEADER_LEN..])?;
+    decode_brick_payload(pos, &payload)
+}
+
+/// Manages delta persistence and multi-dimension packed `16×16` `.voxr` regions for a single
+/// saved world directory under `.vox-data/saves/<world>/`.
 #[derive(Debug, Clone)]
 pub struct WorldStorage {
     world_dir: PathBuf,
     chunks_dir: PathBuf,
+    region_index_cache: Arc<Mutex<RegionIndexCache>>,
 }
 
+/// Alias matching Vox Engine v4 naming conventions (`WorldStore` == [`WorldStorage`]).
+pub type WorldStore = WorldStorage;
+
 impl WorldStorage {
-    /// Opens (or initializes) a world directory under `saves_dir/<world_name>`.
+    /// Opens (or initializes) a world directory under `saves_dir/<world_name>`, enforcing
+    /// symlink/reparse-point rejection and canonical containment BEFORE creating directories.
     pub fn open(saves_dir: impl AsRef<Path>, world_name: &str) -> Result<Self, StorageError> {
         let valid_name = validate_world_name(world_name)?;
-        let world_dir = saves_dir.as_ref().join(valid_name);
+        let saves_dir = saves_dir.as_ref();
+
+        if is_symlink_or_reparse_point(saves_dir) {
+            return Err(StorageError::InvalidWorldName(format!(
+                "saves directory '{}' is a symlink/reparse point",
+                saves_dir.display()
+            )));
+        }
+        fs::create_dir_all(saves_dir)?;
+        let canon_saves = fs::canonicalize(saves_dir)?;
+
+        let world_dir = saves_dir.join(valid_name);
+        match fs::symlink_metadata(&world_dir) {
+            Ok(meta) => {
+                if metadata_is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(StorageError::InvalidWorldName(format!(
+                        "refusing to open symlink/reparse point or non-directory '{valid_name}'"
+                    )));
+                }
+                let canon_world = fs::canonicalize(&world_dir)?;
+                if canon_world != canon_saves.join(valid_name) {
+                    return Err(StorageError::InvalidWorldName(format!(
+                        "world path '{valid_name}' escapes saves directory"
+                    )));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+
         let chunks_dir = world_dir.join("chunks");
+        if is_symlink_or_reparse_point(&chunks_dir) {
+            return Err(StorageError::InvalidWorldName(format!(
+                "refusing to open symlink/reparse chunks directory for '{valid_name}'"
+            )));
+        }
+
         fs::create_dir_all(&chunks_dir)?;
+
+        // Re-verify canonical containment after creation.
+        if is_symlink_or_reparse_point(&world_dir)
+            || fs::canonicalize(&world_dir)? != canon_saves.join(valid_name)
+        {
+            return Err(StorageError::InvalidWorldName(format!(
+                "world path '{valid_name}' failed post-open canonical containment check"
+            )));
+        }
+
         Ok(Self {
             world_dir,
             chunks_dir,
+            region_index_cache: Arc::new(Mutex::new(RegionIndexCache::default())),
         })
     }
 
@@ -332,6 +604,7 @@ impl WorldStorage {
         Self {
             world_dir,
             chunks_dir,
+            region_index_cache: Arc::new(Mutex::new(RegionIndexCache::default())),
         }
     }
 
@@ -357,18 +630,39 @@ impl WorldStorage {
             .join(format!("c_{}_{}_{}.voxc", pos.0.x, pos.0.y, pos.0.z))
     }
 
-    /// Saves `world.toml` for this world.
+    /// Returns `.vox-data/saves/<world>/dimensions/<dim.slug()>/regions`.
+    #[inline]
+    pub fn dimension_regions_dir(&self, dim: DimensionId) -> PathBuf {
+        self.world_dir
+            .join("dimensions")
+            .join(dim.slug())
+            .join("regions")
+    }
+
+    /// Returns `.vox-data/saves/<world>/dimensions/<dim.slug()>/regions/r_<rx>_<rz>.voxr`.
+    #[inline]
+    pub fn region_path(&self, dim: DimensionId, rx: i32, rz: i32) -> PathBuf {
+        self.dimension_regions_dir(dim)
+            .join(format!("r_{rx}_{rz}.voxr"))
+    }
+
+    /// Saves `world.toml` atomically for this world.
     pub fn save_metadata(&self, metadata: &WorldMetadata) -> Result<(), StorageError> {
         fs::create_dir_all(&self.world_dir)?;
         let serialized = toml::to_string_pretty(metadata)?;
-        fs::write(self.metadata_path(), serialized)?;
+        atomic_write_bytes(&self.metadata_path(), serialized.as_bytes())?;
         Ok(())
     }
 
-    /// Loads `world.toml` for this world.
+    /// Loads `world.toml` for this world with a strict `64 KiB` file size cap and
+    /// sanitizes all float fields against `NaN`/`±Inf`/out-of-range values.
     pub fn load_metadata(&self) -> Result<WorldMetadata, StorageError> {
-        let raw = fs::read_to_string(self.metadata_path())?;
-        Ok(toml::from_str(&raw)?)
+        let bytes = read_file_bounded(&self.metadata_path(), MAX_METADATA_FILE_BYTES)?;
+        let raw = String::from_utf8(bytes).map_err(|e| {
+            StorageError::InvalidFormat(format!("world.toml is not valid UTF-8: {e}"))
+        })?;
+        let parsed: WorldMetadata = toml::from_str(&raw)?;
+        Ok(parsed.sanitized())
     }
 
     /// Loads `world.toml` if present and valid, otherwise returns default metadata with the
@@ -381,22 +675,21 @@ impl WorldStorage {
         })
     }
 
-    /// Persists a player-modified `Chunk64` delta to `chunks/c_<x>_<y>_<z>.voxc`.
+    /// Persists a player-modified `Chunk64` delta to legacy `chunks/c_<x>_<y>_<z>.voxc` atomically.
     pub fn save_chunk_delta(&self, pos: ChunkPos, chunk: &Chunk64) -> Result<(), StorageError> {
         fs::create_dir_all(&self.chunks_dir)?;
         let encoded = encode_chunk(pos, chunk);
-        fs::write(self.chunk_path(pos), encoded)?;
+        atomic_write_bytes(&self.chunk_path(pos), &encoded)?;
         Ok(())
     }
 
-    /// Loads a player-modified `Chunk64` delta if present on disk; returns `Ok(None)` if this
-    /// chunk has never been modified.
+    /// Loads a legacy `Chunk64` delta if present on disk; returns `Ok(None)` if absent.
     pub fn load_chunk_delta(&self, pos: ChunkPos) -> Result<Option<Chunk64>, StorageError> {
         let path = self.chunk_path(pos);
         if !path.exists() {
             return Ok(None);
         }
-        let bytes = fs::read(path)?;
+        let bytes = read_file_bounded(&path, MAX_LEGACY_CHUNK_FILE_BYTES)?;
         let chunk = decode_chunk(&bytes)?;
         if chunk.pos != pos {
             return Err(StorageError::InvalidFormat(format!(
@@ -407,19 +700,238 @@ impl WorldStorage {
         Ok(Some(chunk))
     }
 
-    /// Returns `true` if a saved delta file exists for `pos`.
+    /// Saves a single modified `Chunk64` into its dimension's packed `16×16` `.voxr` region container.
+    pub fn save_chunk_in_dimension(
+        &self,
+        dim: DimensionId,
+        pos: ChunkPos,
+        chunk: &Chunk64,
+    ) -> Result<(), StorageError> {
+        self.save_chunks_batch_in_dimension(dim, &[(pos, chunk)])
+    }
+
+    /// Saves a batch of modified `Chunk64` chunks into their dimension's packed `16×16` `.voxr`
+    /// region containers, coalescing updates per region file with atomic writes and invalidating
+    /// the bounded in-memory region index cache.
+    pub fn save_chunks_batch_in_dimension(
+        &self,
+        dim: DimensionId,
+        chunks: &[(ChunkPos, &Chunk64)],
+    ) -> Result<(), StorageError> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+
+        let regions_dir = self.dimension_regions_dir(dim);
+        fs::create_dir_all(&regions_dir)?;
+
+        let mut grouped: BTreeMap<(i32, i32), Vec<(ChunkPos, &Chunk64)>> = BTreeMap::new();
+        for &(pos, chunk) in chunks {
+            let (rx, rz) = region_coords(pos);
+            grouped.entry((rx, rz)).or_default().push((pos, chunk));
+        }
+
+        for ((rx, rz), region_updates) in grouped {
+            let path = self.region_path(dim, rx, rz);
+            upsert_chunks_in_region_file(&path, rx, rz, &region_updates)?;
+            let mut cache = self
+                .region_index_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.invalidate((dim, rx, rz));
+        }
+
+        Ok(())
+    }
+
+    /// Loads a `Chunk64` for `dim` from its packed `.voxr` region container using the bounded
+    /// in-memory region index cache and a seek-read of ONLY the requested chunk's compressed slice.
+    ///
+    /// For [`DimensionId::Overworld`], transparently falls back to legacy `chunks/c_*.voxc`
+    /// if the chunk is not yet stored in a `.voxr` region file.
+    pub fn load_chunk_in_dimension(
+        &self,
+        dim: DimensionId,
+        pos: ChunkPos,
+    ) -> Result<Option<Chunk64>, StorageError> {
+        let (rx, rz) = region_coords(pos);
+        let path = self.region_path(dim, rx, rz);
+
+        match fs::symlink_metadata(&path) {
+            Ok(sym_meta) => {
+                if metadata_is_symlink_or_reparse(&sym_meta) {
+                    return Err(StorageError::InvalidFormat(format!(
+                        "refusing to read symlink/reparse region file '{}'",
+                        path.display()
+                    )));
+                }
+                if sym_meta.is_file() {
+                    let mut file = File::open(&path)?;
+                    let meta = file.metadata()?;
+                    let file_len = meta.len();
+                    if file_len > MAX_REGION_FILE_BYTES as u64 {
+                        return Err(StorageError::LimitExceeded(format!(
+                            "region file '{}' size ({file_len} B) exceeds MAX_REGION_FILE_BYTES ({MAX_REGION_FILE_BYTES} B)",
+                            path.display()
+                        )));
+                    }
+                    let modified = meta.modified().ok();
+                    let cache_key = (dim, rx, rz);
+
+                    let entry_opt = {
+                        let mut cache = self
+                            .region_index_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        cache.get_entry(cache_key, file_len, modified, pos)
+                    };
+
+                    let maybe_entry = match entry_opt {
+                        Some(found) => found,
+                        None => {
+                            let entries = parse_region_index_from_file(&mut file, file_len)?;
+                            let found = entries
+                                .iter()
+                                .copied()
+                                .find(|e| e.cx == pos.0.x && e.cy == pos.0.y && e.cz == pos.0.z);
+                            let mut cache = self
+                                .region_index_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            cache.insert(cache_key, file_len, modified, &entries);
+                            found
+                        }
+                    };
+
+                    if let Some(entry) = maybe_entry {
+                        let chunk = read_chunk_entry_from_file(&mut file, file_len, entry)?;
+                        return Ok(Some(chunk));
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        if dim == DimensionId::Overworld {
+            return self.load_chunk_delta(pos);
+        }
+
+        Ok(None)
+    }
+
+    /// Lists all `ChunkPos` coordinates stored across all `.voxr` packed region files for `dim`
+    /// by reading ONLY each region's 14-byte header + entry table (never reading chunk payloads).
+    pub fn list_region_chunk_positions(&self, dim: DimensionId) -> Result<Vec<ChunkPos>, StorageError> {
+        let regions_dir = self.dimension_regions_dir(dim);
+        match fs::symlink_metadata(&regions_dir) {
+            Ok(meta) => {
+                if metadata_is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(StorageError::InvalidFormat(format!(
+                        "regions directory '{}' is a symlink/reparse point or not a directory",
+                        regions_dir.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        }
+
+        let mut positions = Vec::new();
+        for entry in fs::read_dir(&regions_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("voxr") {
+                continue;
+            }
+            let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata_is_symlink_or_reparse(&sym_meta) || !sym_meta.is_file() {
+                continue;
+            }
+            let mut file = File::open(&path)?;
+            let file_len = file.metadata()?.len();
+            if file_len > MAX_REGION_FILE_BYTES as u64 {
+                return Err(StorageError::LimitExceeded(format!(
+                    "region file '{}' size ({file_len} B) exceeds MAX_REGION_FILE_BYTES ({MAX_REGION_FILE_BYTES} B)",
+                    path.display()
+                )));
+            }
+            let index = parse_region_index_from_file(&mut file, file_len)?;
+            positions.extend(index.into_iter().map(RegionEntry::chunk_pos));
+        }
+
+        positions.sort_by_key(|p| (p.0.x, p.0.y, p.0.z));
+        positions.dedup();
+        Ok(positions)
+    }
+
+    /// Migrates all legacy `chunks/c_*.voxc` files into packed `Overworld` `.voxr` regions,
+    /// preserving any newer chunk already present in `.voxr` and removing migrated `.voxc` files
+    /// only after the atomic region writes succeed. Returns the number of migrated legacy files.
+    pub fn migrate_legacy_chunks_to_regions(&self) -> Result<usize, StorageError> {
+        let positions = self.list_saved_chunk_positions()?;
+        if positions.is_empty() {
+            return Ok(0);
+        }
+
+        // Check which coordinates are already packed into Overworld `.voxr` regions (header-only!)
+        // so we never overwrite newer packed region data with stale legacy `.voxc` files.
+        let already_packed: HashSet<ChunkPos> = self
+            .list_region_chunk_positions(DimensionId::Overworld)?
+            .into_iter()
+            .collect();
+
+        let mut to_pack: Vec<(ChunkPos, Chunk64)> = Vec::new();
+        for &pos in &positions {
+            if already_packed.contains(&pos) {
+                continue;
+            }
+            if let Some(chunk) = self.load_chunk_delta(pos)? {
+                to_pack.push((pos, chunk));
+            }
+        }
+
+        if !to_pack.is_empty() {
+            let batch_refs: Vec<(ChunkPos, &Chunk64)> =
+                to_pack.iter().map(|(p, c)| (*p, c)).collect();
+            self.save_chunks_batch_in_dimension(DimensionId::Overworld, &batch_refs)?;
+        }
+
+        // Remove legacy `.voxc` files only after all atomic `.voxr` writes have succeeded.
+        for &pos in &positions {
+            let legacy_path = self.chunk_path(pos);
+            if legacy_path.is_file() && !is_symlink_or_reparse_point(&legacy_path) {
+                fs::remove_file(legacy_path)?;
+            }
+        }
+
+        Ok(positions.len())
+    }
+
+    /// Returns `true` if a legacy `.voxc` delta file exists for `pos`.
     pub fn has_chunk_delta(&self, pos: ChunkPos) -> bool {
-        self.chunk_path(pos).is_file()
+        let path = self.chunk_path(pos);
+        !is_symlink_or_reparse_point(&path) && path.is_file()
     }
 
-    /// Counts `.voxc` delta files stored in this world's `chunks/` directory.
+    /// Counts all saved chunks across legacy `.voxc` files and packed `.voxr` regions.
     pub fn count_saved_chunks(&self) -> usize {
-        count_chunk_files(&self.chunks_dir)
+        let legacy = count_chunk_files(&self.chunks_dir);
+        let (packed_chunks, _region_files) = count_packed_regions(&self.world_dir);
+        legacy.saturating_add(packed_chunks)
     }
 
-    /// Lists all `ChunkPos` coordinates saved as `.voxc` files in this world.
+    /// Counts packed `.voxr` region files across all dimensions of this world.
+    pub fn count_region_files(&self) -> usize {
+        let (_packed_chunks, region_files) = count_packed_regions(&self.world_dir);
+        region_files
+    }
+
+    /// Lists all `ChunkPos` coordinates saved as legacy `.voxc` files in this world.
     pub fn list_saved_chunk_positions(&self) -> Result<Vec<ChunkPos>, StorageError> {
-        if !self.chunks_dir.exists() {
+        if !self.chunks_dir.exists() || is_symlink_or_reparse_point(&self.chunks_dir) {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
@@ -427,6 +939,9 @@ impl WorldStorage {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("voxc") {
+                continue;
+            }
+            if is_symlink_or_reparse_point(&path) {
                 continue;
             }
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
@@ -453,9 +968,17 @@ impl WorldStorage {
     }
 }
 
-/// Lists all saved worlds in `saves_dir`, reading `world.toml` and computing exact disk size in bytes.
+/// Lists all saved worlds in `saves_dir`, skipping symlinks/reparse points and invalid folder names,
+/// reading sanitized `world.toml`, counting both `.voxr` regions and `.voxc`/packed chunks, and
+/// computing exact disk size iteratively without following symlinks.
 pub fn list_worlds(saves_dir: impl AsRef<Path>) -> Vec<WorldSummary> {
     let saves_dir = saves_dir.as_ref();
+    if is_symlink_or_reparse_point(saves_dir) {
+        return Vec::new();
+    }
+    let Ok(canon_saves) = fs::canonicalize(saves_dir) else {
+        return Vec::new();
+    };
     let Ok(entries) = fs::read_dir(saves_dir) else {
         return Vec::new();
     };
@@ -463,15 +986,28 @@ pub fn list_worlds(saves_dir: impl AsRef<Path>) -> Vec<WorldSummary> {
     let mut summaries = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata_is_symlink_or_reparse(&sym_meta) || !sym_meta.is_dir() {
             continue;
         }
         let Some(folder_name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
             continue;
         };
+        if validate_world_name(&folder_name).is_err() {
+            continue;
+        }
+        let Ok(canon_entry) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if canon_entry != canon_saves.join(&folder_name) {
+            continue;
+        }
 
         let storage = WorldStorage::from_world_dir(&path);
         let chunk_file_count = storage.count_saved_chunks();
+        let region_file_count = storage.count_region_files();
         let mut metadata = storage.load_metadata().unwrap_or_else(|_| WorldMetadata {
             name: folder_name.clone(),
             modified_chunks: chunk_file_count,
@@ -488,6 +1024,7 @@ pub fn list_worlds(saves_dir: impl AsRef<Path>) -> Vec<WorldSummary> {
             metadata,
             disk_size_bytes,
             chunk_file_count,
+            region_file_count,
         });
     }
 
@@ -495,13 +1032,47 @@ pub fn list_worlds(saves_dir: impl AsRef<Path>) -> Vec<WorldSummary> {
     summaries
 }
 
-/// Permanently deletes `saves_dir/<world_name>` after validating the world name.
+/// Permanently deletes `saves_dir/<world_name>` after validating the world name, rejecting
+/// symlinks/NTFS reparse points, and verifying strict canonical containment inside `saves_dir`.
 pub fn delete_world(saves_dir: impl AsRef<Path>, world_name: &str) -> Result<(), StorageError> {
     let valid_name = validate_world_name(world_name)?;
-    let target = saves_dir.as_ref().join(valid_name);
-    if target.exists() {
-        fs::remove_dir_all(target)?;
+    let saves_dir = saves_dir.as_ref();
+    if is_symlink_or_reparse_point(saves_dir) {
+        return Err(StorageError::InvalidWorldName(format!(
+            "refusing to delete inside symlink/reparse saves dir '{}'",
+            saves_dir.display()
+        )));
     }
+    if !saves_dir.exists() {
+        return Ok(());
+    }
+    let canon_saves = fs::canonicalize(saves_dir)?;
+    let target = saves_dir.join(valid_name);
+
+    let sym_meta = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if metadata_is_symlink_or_reparse(&sym_meta) {
+        return Err(StorageError::InvalidWorldName(format!(
+            "refusing to delete symlink/reparse point '{valid_name}'"
+        )));
+    }
+    if !sym_meta.is_dir() {
+        return Err(StorageError::InvalidWorldName(format!(
+            "target '{valid_name}' is not a world directory"
+        )));
+    }
+
+    let canon_target = fs::canonicalize(&target)?;
+    if canon_target != canon_saves.join(valid_name) {
+        return Err(StorageError::InvalidWorldName(format!(
+            "world path '{valid_name}' escapes saves directory"
+        )));
+    }
+
+    fs::remove_dir_all(&canon_target)?;
     Ok(())
 }
 
@@ -518,6 +1089,9 @@ fn parse_chunk_filename_stem(stem: &str) -> Option<ChunkPos> {
 }
 
 fn count_chunk_files(chunks_dir: &Path) -> usize {
+    if is_symlink_or_reparse_point(chunks_dir) {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(chunks_dir) else {
         return 0;
     };
@@ -525,23 +1099,91 @@ fn count_chunk_files(chunks_dir: &Path) -> usize {
         .flatten()
         .filter(|e| {
             let p = e.path();
-            p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("voxc")
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                return false;
+            };
+            !metadata_is_symlink_or_reparse(&meta)
+                && meta.is_file()
+                && p.extension().and_then(|s| s.to_str()) == Some("voxc")
         })
         .count()
 }
 
+/// Counts `(total_indexed_chunks, total_voxr_region_files)` across `<world>/dimensions/*/regions/*.voxr`,
+/// skipping any symlinks or NTFS reparse points.
+fn count_packed_regions(world_dir: &Path) -> (usize, usize) {
+    let dims_dir = world_dir.join("dimensions");
+    if is_symlink_or_reparse_point(&dims_dir) {
+        return (0, 0);
+    }
+    let Ok(dim_entries) = fs::read_dir(dims_dir) else {
+        return (0, 0);
+    };
+    let mut total_chunks = 0usize;
+    let mut total_regions = 0usize;
+    for dim_entry in dim_entries.flatten() {
+        let dim_path = dim_entry.path();
+        if is_symlink_or_reparse_point(&dim_path) {
+            continue;
+        }
+        let regions_dir = dim_path.join("regions");
+        if is_symlink_or_reparse_point(&regions_dir) {
+            continue;
+        }
+        let Ok(reg_entries) = fs::read_dir(regions_dir) else {
+            continue;
+        };
+        for reg_entry in reg_entries.flatten() {
+            let p = reg_entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !metadata_is_symlink_or_reparse(&meta)
+                && meta.is_file()
+                && p.extension().and_then(|s| s.to_str()) == Some("voxr")
+            {
+                total_regions = total_regions.saturating_add(1);
+                total_chunks = total_chunks.saturating_add(count_region_entries_in_file(&p));
+            }
+        }
+    }
+    (total_chunks, total_regions)
+}
+
+/// Iteratively computes the disk size of `root` in bytes without recursion (preventing stack
+/// overflow on deeply nested trees) and without descending into symlinks or NTFS reparse points.
 fn directory_size_bytes(root: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(root) else {
+    let Ok(root_meta) = fs::symlink_metadata(root) else {
         return 0;
     };
+    if metadata_is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
+        return 0;
+    }
+
     let mut total = 0u64;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Ok(meta) = entry.metadata() {
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+
+    while let Some(dir) = stack.pop() {
+        visited += 1;
+        if visited > MAX_DIRECTORY_WALK_NODES {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata_is_symlink_or_reparse(&meta) {
+                continue;
+            }
             if meta.is_file() {
                 total = total.saturating_add(meta.len());
             } else if meta.is_dir() {
-                total = total.saturating_add(directory_size_bytes(&path));
+                stack.push(path);
             }
         }
     }
@@ -604,6 +1246,14 @@ mod tests {
         dir
     }
 
+    fn sample_chunk(pos: ChunkPos, mat: VoxelId) -> Chunk64 {
+        let mut c = Chunk64::new_empty(pos);
+        c.fill_brick(0, 0, 0, mat);
+        c.set(17, 23, 41, VoxelId::AMETHYST_CRYSTAL);
+        c.set(63, 63, 63, VoxelId::GOLD_TEMPLE_BRICK);
+        c
+    }
+
     #[test]
     fn lz4_roundtrip_compresses_repetitive_voxel_data() {
         let raw = vec![1u8; 64 * 64];
@@ -611,6 +1261,10 @@ mod tests {
         assert!(compressed.len() < raw.len() / 10);
         let decoded = decompress_block(&compressed).unwrap();
         assert_eq!(decoded, raw);
+
+        // Empty slice roundtrip also works cleanly.
+        let empty_comp = compress_block(&[]);
+        assert_eq!(decompress_block(&empty_comp).unwrap(), Vec::<u8>::new());
     }
 
     #[test]
@@ -627,6 +1281,8 @@ mod tests {
             time_of_day: 16.5,
             walk_mode: true,
             modified_chunks: 3,
+            active_dimension: DimensionId::Aetherium,
+            weather_kind: WeatherKind::Rain,
         };
         storage.save_metadata(&meta).expect("save world.toml");
         let loaded = storage.load_metadata().expect("load world.toml");
@@ -661,13 +1317,78 @@ mod tests {
     }
 
     #[test]
+    fn legacy_world_toml_without_v4_fields_deserializes_with_defaults() {
+        let legacy_toml = r#"
+name = "Old Realm"
+seed = 1337
+player_pos = [1.0, 2.0, 3.0]
+player_yaw = 0.0
+player_pitch = 0.0
+time_of_day = 9.0
+walk_mode = true
+modified_chunks = 2
+"#;
+        let parsed: WorldMetadata = toml::from_str(legacy_toml).expect("parse legacy world.toml");
+        assert_eq!(parsed.active_dimension, DimensionId::Overworld);
+        assert_eq!(parsed.weather_kind, WeatherKind::Clear);
+    }
+
+    #[test]
+    fn world_metadata_sanitizes_non_finite_floats_and_caps_oversized_toml() {
+        let dirty = WorldMetadata {
+            player_pos: [f32::NAN, f32::INFINITY, -99_000_000.0],
+            player_yaw: f32::NEG_INFINITY,
+            player_pitch: 9.0,
+            time_of_day: 29.5,
+            ..WorldMetadata::default()
+        }
+        .sanitized();
+
+        let def = WorldMetadata::default();
+        assert_eq!(dirty.player_pos[0], def.player_pos[0]);
+        assert_eq!(dirty.player_pos[1], def.player_pos[1]);
+        assert_eq!(dirty.player_pos[2], -10_000_000.0);
+        assert_eq!(dirty.player_yaw, def.player_yaw);
+        assert_eq!(dirty.player_pitch, 1.56);
+        assert!((dirty.time_of_day - 5.5).abs() < 1e-5);
+
+        let saves = temp_saves_dir("meta_cap");
+        let storage = WorldStorage::open(&saves, "safe_meta").expect("open world");
+
+        // NaN/Inf in world.toml gets sanitized automatically by load_metadata().
+        let nan_toml = r#"
+name = "Corrupted Floats"
+seed = 77
+player_pos = [nan, inf, -inf]
+player_yaw = nan
+player_pitch = inf
+time_of_day = nan
+"#;
+        fs::write(storage.metadata_path(), nan_toml).expect("write nan toml");
+        let loaded = storage.load_metadata().expect("load sanitized");
+        assert!(loaded.player_pos.iter().all(|v| v.is_finite()));
+        assert!(loaded.player_yaw.is_finite());
+        assert!(loaded.player_pitch.is_finite());
+        assert!(loaded.time_of_day.is_finite());
+
+        // Oversized world.toml (> 64 KiB) is rejected cleanly before parsing.
+        let huge = format!("name = \"{}\"\n", "a".repeat(MAX_METADATA_FILE_BYTES + 128));
+        fs::write(storage.metadata_path(), huge).expect("write huge toml");
+        assert!(matches!(
+            storage.load_metadata(),
+            Err(StorageError::LimitExceeded(_))
+        ));
+
+        let _ = fs::remove_dir_all(&saves);
+    }
+
+    #[test]
     fn chunk64_delta_save_and_load_preserves_every_voxel_bit_for_bit() {
         let saves = temp_saves_dir("chunk_parity");
         let storage = WorldStorage::open(&saves, "parity_world").expect("open world");
         let pos = ChunkPos::new(-3, 1, 7);
 
         let mut original = Chunk64::new_empty(pos);
-        // 1. Uniform solid bricks in lower half.
         for by in 0..3 {
             for bz in 0..8 {
                 for bx in 0..8 {
@@ -675,7 +1396,6 @@ mod tests {
                 }
             }
         }
-        // 2. Detailed mixed bricks with many materials across the 70-material catalog.
         let materials = VoxelId::ALL_PLACEABLE;
         for y in 24..40 {
             for z in 0..24 {
@@ -687,10 +1407,8 @@ mod tests {
                 }
             }
         }
-        // 3. Carve an air pocket inside a previously uniform brick.
         original.set(2, 2, 2, VoxelId::AIR);
         original.set(3, 2, 2, VoxelId::GLOW_MUSHROOM_CYAN);
-        // 4. Stress the >256-entry wide-index palette path inside a single brick (brick 7,7,7).
         for idx in 0..300usize {
             let lx = idx & 7;
             let lz = (idx >> 3) & 7;
@@ -698,7 +1416,6 @@ mod tests {
             original.set(56 + lx, 56 + ly, 56 + lz, VoxelId((idx + 1) as u16));
         }
 
-        // Missing chunk returns Ok(None).
         assert!(
             storage
                 .load_chunk_delta(ChunkPos::new(99, 0, 0))
@@ -716,7 +1433,6 @@ mod tests {
             vec![pos]
         );
 
-        // Verify exact on-disk naming convention and magic header.
         let expected_path = storage.chunks_dir().join("c_-3_1_7.voxc");
         assert!(expected_path.is_file());
         let raw_bytes = fs::read(&expected_path).expect("read .voxc");
@@ -758,5 +1474,394 @@ mod tests {
         assert_eq!(checksum_crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(checksum_crc32(b"VOXR"), checksum_crc32(b"VOXR"));
         assert_ne!(checksum_crc32(b"VOXR"), checksum_crc32(b"VOXC"));
+    }
+
+    #[test]
+    fn security_rejects_lz4_zip_bomb_in_o1_without_allocation() {
+        let mut zip_bomb = Vec::new();
+        zip_bomb.extend_from_slice(&(2u32 * 1024 * 1024 * 1024).to_le_bytes());
+        zip_bomb.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]);
+
+        assert!(matches!(
+            decompress_block(&zip_bomb),
+            Err(StorageError::LimitExceeded(_))
+        ));
+        assert!(matches!(
+            decompress_block_bounded(&zip_bomb, MAX_CHUNK_UNCOMPRESSED_BYTES),
+            Err(StorageError::LimitExceeded(_))
+        ));
+
+        let mut chunk_bomb = Vec::new();
+        chunk_bomb.extend_from_slice(&REGION_MAGIC);
+        chunk_bomb.extend_from_slice(&REGION_FORMAT_VERSION.to_le_bytes());
+        chunk_bomb.extend_from_slice(&0i32.to_le_bytes());
+        chunk_bomb.extend_from_slice(&0i32.to_le_bytes());
+        chunk_bomb.extend_from_slice(&0i32.to_le_bytes());
+        chunk_bomb.extend_from_slice(&((MAX_CHUNK_UNCOMPRESSED_BYTES + 1) as u32).to_le_bytes());
+        chunk_bomb.extend_from_slice(&[0u8; 8]);
+        assert!(matches!(
+            decode_chunk(&chunk_bomb),
+            Err(StorageError::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn security_rejects_windows_reserved_names_leading_dash_traversal_control_chars_and_overlong() {
+        let bad_names = [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "foo/bar",
+            "foo\\bar",
+            "-world",
+            "--seed",
+            "trailing_dot.",
+            "trailing_space ",
+            " leading_space",
+            "ctrl\x07bell",
+            "line\nbreak",
+            "null\0byte",
+            "CON",
+            "con",
+            "PrN",
+            "aux.txt",
+            "nul.txt",
+            "NUL.tar.gz",
+            "CON .txt",
+            "com0",
+            "COM0.vox",
+            "com1",
+            "COM9.vox",
+            "lpt0",
+            "LPT0.save",
+            "lpt1",
+            "LPT9.save",
+            &"x".repeat(65),
+        ];
+
+        for name in bad_names {
+            assert!(
+                validate_world_name(name).is_err(),
+                "expected validate_world_name to reject {name:?}"
+            );
+            let sanitized = sanitize_world_name(name);
+            assert!(
+                validate_world_name(&sanitized).is_ok(),
+                "sanitize_world_name({name:?}) -> {sanitized:?} failed validation"
+            );
+        }
+
+        assert_eq!(validate_world_name("amber_valley").unwrap(), "amber_valley");
+        assert_eq!(validate_world_name("ConsoleWorld").unwrap(), "ConsoleWorld");
+        assert_eq!(validate_world_name("My World 2026").unwrap(), "My World 2026");
+    }
+
+    #[test]
+    fn multi_dimension_packed_regions_roundtrip_legacy_fallback_and_migration() {
+        let saves = temp_saves_dir("regions");
+        let store = WorldStore::open(&saves, "multidim_world").expect("open store");
+
+        let ow_pos = ChunkPos::new(-1, 0, -17); // region (-1, -2)
+        let ow_pos2 = ChunkPos::new(-15, 1, -18); // same region (-1, -2)
+        let ae_pos = ChunkPos::new(16, 2, 0); // region (1, 0)
+        let um_pos = ChunkPos::new(0, -1, 31); // region (0, 1)
+
+        let ow_chunk = sample_chunk(ow_pos, VoxelId::GRASS);
+        let ow_chunk2 = sample_chunk(ow_pos2, VoxelId::STONE_BRICKS);
+        let ae_chunk = sample_chunk(ae_pos, VoxelId::AETHER_STONE);
+        let um_chunk = sample_chunk(um_pos, VoxelId::UMBRA_BASALT);
+
+        store
+            .save_chunks_batch_in_dimension(
+                DimensionId::Overworld,
+                &[(ow_pos, &ow_chunk), (ow_pos2, &ow_chunk2)],
+            )
+            .expect("save overworld batch");
+        store
+            .save_chunk_in_dimension(DimensionId::Aetherium, ae_pos, &ae_chunk)
+            .expect("save aetherium chunk");
+        store
+            .save_chunk_in_dimension(DimensionId::Umbra, um_pos, &um_chunk)
+            .expect("save umbra chunk");
+
+        let ow_region_file = store.region_path(DimensionId::Overworld, -1, -2);
+        let ae_region_file = store.region_path(DimensionId::Aetherium, 1, 0);
+        let um_region_file = store.region_path(DimensionId::Umbra, 0, 1);
+        assert!(ow_region_file.is_file());
+        assert!(ae_region_file.is_file());
+        assert!(um_region_file.is_file());
+
+        // Header-only region position lister returns exact per-dimension coordinates.
+        assert_eq!(
+            store
+                .list_region_chunk_positions(DimensionId::Overworld)
+                .expect("list ow"),
+            vec![ow_pos2, ow_pos]
+        );
+        assert_eq!(
+            store
+                .list_region_chunk_positions(DimensionId::Aetherium)
+                .expect("list ae"),
+            vec![ae_pos]
+        );
+        assert_eq!(
+            store
+                .list_region_chunk_positions(DimensionId::Umbra)
+                .expect("list um"),
+            vec![um_pos]
+        );
+
+        assert!(
+            store
+                .load_chunk_in_dimension(DimensionId::Aetherium, ow_pos)
+                .expect("cross-dim query")
+                .is_none()
+        );
+        assert!(
+            store
+                .load_chunk_in_dimension(DimensionId::Umbra, ae_pos)
+                .expect("cross-dim query")
+                .is_none()
+        );
+
+        let loaded_ow = store
+            .load_chunk_in_dimension(DimensionId::Overworld, ow_pos)
+            .expect("load ow")
+            .expect("present");
+        assert_eq!(loaded_ow.get(0, 0, 0), VoxelId::GRASS);
+        assert_eq!(loaded_ow.get(17, 23, 41), VoxelId::AMETHYST_CRYSTAL);
+
+        // Second read hits bounded region index cache and still returns exact data.
+        let loaded_ow2 = store
+            .load_chunk_in_dimension(DimensionId::Overworld, ow_pos2)
+            .expect("load ow2")
+            .expect("present");
+        assert_eq!(loaded_ow2.get(0, 0, 0), VoxelId::STONE_BRICKS);
+
+        // Updating an already-cached chunk invalidates the index cache cleanly.
+        let ow_chunk_updated = sample_chunk(ow_pos, VoxelId::OBSIDIAN);
+        store
+            .save_chunk_in_dimension(DimensionId::Overworld, ow_pos, &ow_chunk_updated)
+            .expect("overwrite cached chunk");
+        let reloaded_ow = store
+            .load_chunk_in_dimension(DimensionId::Overworld, ow_pos)
+            .expect("reload updated ow")
+            .expect("present");
+        assert_eq!(reloaded_ow.get(0, 0, 0), VoxelId::OBSIDIAN);
+
+        let loaded_ae = store
+            .load_chunk_in_dimension(DimensionId::Aetherium, ae_pos)
+            .expect("load ae")
+            .expect("present");
+        assert_eq!(loaded_ae.get(0, 0, 0), VoxelId::AETHER_STONE);
+
+        let loaded_um = store
+            .load_chunk_in_dimension(DimensionId::Umbra, um_pos)
+            .expect("load um")
+            .expect("present");
+        assert_eq!(loaded_um.get(0, 0, 0), VoxelId::UMBRA_BASALT);
+
+        // Legacy `.voxc` fallback for Overworld only.
+        let legacy_pos = ChunkPos::new(5, 0, 5);
+        let legacy_chunk = sample_chunk(legacy_pos, VoxelId::COPPER_BLOCK);
+        store
+            .save_chunk_delta(legacy_pos, &legacy_chunk)
+            .expect("save legacy .voxc");
+
+        let fallback = store
+            .load_chunk_in_dimension(DimensionId::Overworld, legacy_pos)
+            .expect("fallback load")
+            .expect("legacy chunk returned via Overworld fallback");
+        assert_eq!(fallback.get(0, 0, 0), VoxelId::COPPER_BLOCK);
+        assert!(
+            store
+                .load_chunk_in_dimension(DimensionId::Umbra, legacy_pos)
+                .expect("non-overworld does not read legacy")
+                .is_none()
+        );
+
+        let summaries = list_worlds(&saves);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].region_file_count, 3);
+        assert_eq!(summaries[0].chunk_file_count, 5);
+
+        let migrated = store
+            .migrate_legacy_chunks_to_regions()
+            .expect("migrate legacy chunks");
+        assert_eq!(migrated, 1);
+        assert!(!store.has_chunk_delta(legacy_pos));
+        assert_eq!(store.migrate_legacy_chunks_to_regions().unwrap(), 0);
+
+        let after_mig = store
+            .load_chunk_in_dimension(DimensionId::Overworld, legacy_pos)
+            .expect("load migrated")
+            .expect("still present in .voxr");
+        assert_eq!(after_mig.get(0, 0, 0), VoxelId::COPPER_BLOCK);
+
+        let summaries_after = list_worlds(&saves);
+        assert_eq!(summaries_after[0].region_file_count, 4);
+        assert_eq!(summaries_after[0].chunk_file_count, 5);
+
+        let _ = fs::remove_dir_all(&saves);
+    }
+
+    #[test]
+    fn region_index_cache_enforces_bounded_lru_cap() {
+        let saves = temp_saves_dir("region_cache_cap");
+        let store = WorldStore::open(&saves, "cache_world").expect("open store");
+
+        // Create 72 distinct regions (> MAX_CACHED_REGION_INDICES = 64) and load each once.
+        let total = MAX_CACHED_REGION_INDICES + 8;
+        for i in 0..total {
+            let pos = ChunkPos::new((i as i32) * REGION_SIZE_CHUNKS, 0, 0);
+            let chunk = sample_chunk(pos, VoxelId::MARBLE);
+            store
+                .save_chunk_in_dimension(DimensionId::Overworld, pos, &chunk)
+                .expect("save region");
+        }
+        for i in 0..total {
+            let pos = ChunkPos::new((i as i32) * REGION_SIZE_CHUNKS, 0, 0);
+            let loaded = store
+                .load_chunk_in_dimension(DimensionId::Overworld, pos)
+                .expect("load region")
+                .expect("chunk present");
+            assert_eq!(loaded.get(0, 0, 0), VoxelId::MARBLE);
+        }
+
+        let cache_len = store
+            .region_index_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert_eq!(cache_len, MAX_CACHED_REGION_INDICES);
+
+        let listed = store
+            .list_region_chunk_positions(DimensionId::Overworld)
+            .expect("list all 72 positions");
+        assert_eq!(listed.len(), total);
+
+        let _ = fs::remove_dir_all(&saves);
+    }
+
+    #[test]
+    fn security_rejects_ntfs_junction_or_symlink_escape_in_open_list_and_delete() {
+        let root = temp_saves_dir("junction_sec");
+        let saves = root.join("saves");
+        let victim = root.join("victim_dir");
+        fs::create_dir_all(&saves).expect("mkdir saves");
+        fs::create_dir_all(&victim).expect("mkdir victim");
+        let victim_file = victim.join("precious.txt");
+        fs::write(&victim_file, b"do-not-delete").expect("write victim");
+
+        // Also place an invalid-named folder inside saves/ to verify list_worlds skips it.
+        fs::create_dir_all(saves.join("-invalid_flag_dir")).expect("mkdir invalid");
+
+        let link_path = saves.join("linked_world");
+        let link_created = {
+            #[cfg(windows)]
+            {
+                // Directory junction (`mklink /J`) works without Administrator / Developer Mode on Windows.
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&link_path)
+                    .arg(&victim)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&victim, &link_path).is_ok()
+            }
+        };
+
+        if link_created {
+            assert!(is_symlink_or_reparse_point(&link_path));
+            assert!(WorldStorage::open(&saves, "linked_world").is_err());
+            assert!(delete_world(&saves, "linked_world").is_err());
+            // Victim contents MUST remain completely intact!
+            assert!(victim_file.is_file());
+            // list_worlds MUST skip both the junction and the leading-dash directory.
+            assert!(list_worlds(&saves).is_empty());
+            // Clean up junction safely before remove_dir_all.
+            let _ = fs::remove_dir(&link_path);
+        } else {
+            // Even if link creation wasn't supported, invalid folder names are skipped.
+            assert!(list_worlds(&saves).is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn security_rejects_crc32_corruption_truncated_header_and_oob_offsets() {
+        let saves = temp_saves_dir("region_security");
+        let store = WorldStore::open(&saves, "sec_world").expect("open store");
+        let pos = ChunkPos::new(2, 0, 3);
+        let chunk = sample_chunk(pos, VoxelId::MARBLE);
+        store
+            .save_chunk_in_dimension(DimensionId::Overworld, pos, &chunk)
+            .expect("save valid region");
+
+        let reg_path = store.region_path(DimensionId::Overworld, 0, 0);
+        let valid_bytes = fs::read(&reg_path).expect("read region");
+
+        // 1. Bit-flip inside compressed payload -> CRC32 mismatch error!
+        let mut corrupted = valid_bytes.clone();
+        let last_idx = corrupted.len() - 1;
+        corrupted[last_idx] ^= 0x5A;
+        assert!(matches!(
+            read_chunk_from_region_bytes(&corrupted, pos),
+            Err(StorageError::ChecksumMismatch { .. })
+        ));
+
+        // 2. Truncated header -> InvalidFormat error (no panic)
+        assert!(matches!(
+            parse_region_index(&valid_bytes[..8]),
+            Err(StorageError::InvalidFormat(_))
+        ));
+
+        // 3. Truncated entry table -> InvalidFormat error
+        assert!(matches!(
+            parse_region_index(&valid_bytes[..PACKED_REGION_HEADER_BYTES + 10]),
+            Err(StorageError::InvalidFormat(_))
+        ));
+
+        // 4. Out-of-bounds offset in entry table -> InvalidFormat error
+        let mut oob = valid_bytes.clone();
+        oob[26..30].copy_from_slice(&999_999u32.to_le_bytes());
+        assert!(matches!(
+            parse_region_index(&oob),
+            Err(StorageError::InvalidFormat(_))
+        ));
+
+        // 5. Offset overlapping header/table -> InvalidFormat error
+        let mut overlap = valid_bytes.clone();
+        overlap[26..30].copy_from_slice(&4u32.to_le_bytes());
+        assert!(matches!(
+            parse_region_index(&overlap),
+            Err(StorageError::InvalidFormat(_))
+        ));
+
+        // 6. Entry count > MAX_REGION_ENTRIES -> LimitExceeded error
+        let mut huge_count = Vec::new();
+        huge_count.extend_from_slice(&PACKED_REGION_MAGIC);
+        huge_count.extend_from_slice(&PACKED_REGION_VERSION.to_le_bytes());
+        huge_count.extend_from_slice(&((MAX_REGION_ENTRIES + 1) as u32).to_le_bytes());
+        assert!(matches!(
+            parse_region_index(&huge_count),
+            Err(StorageError::LimitExceeded(_))
+        ));
+
+        // 7. Declared uncompressed_len > MAX_CHUNK_UNCOMPRESSED_BYTES -> LimitExceeded error
+        let mut huge_uncomp = valid_bytes.clone();
+        huge_uncomp[34..38].copy_from_slice(&((MAX_CHUNK_UNCOMPRESSED_BYTES + 1) as u32).to_le_bytes());
+        assert!(matches!(
+            parse_region_index(&huge_uncomp),
+            Err(StorageError::LimitExceeded(_))
+        ));
+
+        let _ = fs::remove_dir_all(&saves);
     }
 }

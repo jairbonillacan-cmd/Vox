@@ -20,8 +20,10 @@ use std::path::Path;
 
 pub use egui;
 pub use egui_wgpu;
+pub use renderer::{VoxRenderer, VoxRenderer as Renderer};
 use serde::{Deserialize, Serialize};
-use vox_core::GraphicsPreset;
+use vox_core::{FrameStageTimings, GraphicsPreset};
+use vox_voxel::VoxelId;
 
 /// Recomienda un `GraphicsPreset` inicial según la GPU detectada (`wgpu::AdapterInfo`):
 /// - GPUs integradas / software / virtuales -> `Low` (máxima fluidez universal en portátiles)
@@ -103,6 +105,26 @@ impl Default for RenderConfig {
     }
 }
 
+/// Estado del bloque sostenido en primera persona (viewmodel en esquina inferior derecha).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewmodelState {
+    pub voxel: VoxelId,
+    pub swing: f32,
+    pub bob_offset: [f32; 2],
+    pub visible: bool,
+}
+
+impl Default for ViewmodelState {
+    fn default() -> Self {
+        Self {
+            voxel: VoxelId::STONE,
+            swing: 0.0,
+            bob_offset: [0.0, 0.0],
+            visible: false,
+        }
+    }
+}
+
 /// Métricas de rendimiento por frame para el overlay de diagnóstico.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RenderStats {
@@ -112,6 +134,7 @@ pub struct RenderStats {
     pub drawn_quads: u64,
     pub probes_updated_this_frame: u32,
     pub loaded_chunks: u32,
+    pub timings: FrameStageTimings,
 }
 
 /// Escribe un buffer RGBA8 (`width × height × 4` bytes) a un archivo PNG.

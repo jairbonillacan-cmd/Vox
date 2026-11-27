@@ -2,8 +2,17 @@
 
 use std::path::PathBuf;
 
-use vox_core::{BiomeId, GraphicsPreset};
+use vox_core::{BiomeId, DimensionId, GraphicsPreset, WeatherKind};
 use vox_ui::parse_seed_or_hash;
+
+/// Override efímero de clima pasado por `--weather` (nunca sobrescribe `settings.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliWeatherOverride {
+    /// Fuerza ciclo meteorológico automático durante la sesión sin tocar `settings.toml`.
+    Auto,
+    /// Fuerza un clima concreto durante la sesión sin tocar `settings.toml`.
+    Forced(WeatherKind),
+}
 
 /// Modos y parámetros parseados desde CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +20,12 @@ pub struct CliArgs {
     pub world_name: String,
     pub seed_override: Option<u64>,
     pub start_biome: Option<BiomeId>,
+    /// Dimensión inicial solicitada por CLI (`--dimension <overworld|aetherium|umbra>`).
+    /// `None` significa usar la dimensión guardada en `world.toml` (o `DimensionId::Overworld` por defecto).
+    pub start_dimension: Option<DimensionId>,
+    /// Override climático efímero (`--weather <auto|clear|overcast|rain|thunderstorm|snow|sandstorm>`).
+    /// Nunca sobrescribe `settings.toml`.
+    pub weather_override: Option<CliWeatherOverride>,
     pub profile_override: Option<GraphicsPreset>,
     /// `true` cuando el usuario pasó `--preset <x>` como override temporal de sesión (no sobrescribe `settings.toml`).
     pub ephemeral_preset: bool,
@@ -26,6 +41,8 @@ impl Default for CliArgs {
             world_name: "vox-world".to_string(),
             seed_override: None,
             start_biome: None,
+            start_dimension: None,
+            weather_override: None,
             profile_override: None,
             ephemeral_preset: false,
             radius_override: None,
@@ -71,6 +88,16 @@ impl CliArgs {
                 "--biome" => {
                     if let Some(val) = args.next() {
                         out.start_biome = BiomeId::from_slug(val.as_ref());
+                    }
+                }
+                "--dimension" => {
+                    if let Some(val) = args.next() {
+                        out.start_dimension = DimensionId::from_slug(val.as_ref());
+                    }
+                }
+                "--weather" => {
+                    if let Some(val) = args.next() {
+                        out.weather_override = parse_weather_flag(val.as_ref());
                     }
                 }
                 "--profile" => {
@@ -129,6 +156,19 @@ impl CliArgs {
         out
     }
 
+    /// Devuelve la dimensión inicial resuelta priorizando `--dimension`, luego `--biome` (Overworld),
+    /// luego `saved_dimension` y finalmente `DimensionId::Overworld`.
+    #[inline]
+    pub fn resolved_dimension(&self, saved_dimension: Option<DimensionId>) -> DimensionId {
+        if let Some(dim) = self.start_dimension {
+            dim
+        } else if self.start_biome.is_some() {
+            DimensionId::Overworld
+        } else {
+            saved_dimension.unwrap_or(DimensionId::Overworld)
+        }
+    }
+
     /// Devuelve `true` si el cliente corre en un modo automatizado sin interacción de ratón.
     #[inline]
     pub fn is_automated(&self) -> bool {
@@ -138,21 +178,42 @@ impl CliArgs {
     }
 }
 
+/// Parsea el valor del flag `--weather <auto|clear|overcast|rain|thunderstorm|snow|sandstorm>`.
+pub fn parse_weather_flag(raw: &str) -> Option<CliWeatherOverride> {
+    let norm = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    if norm.is_empty() {
+        return None;
+    }
+    if norm == "auto" {
+        return Some(CliWeatherOverride::Auto);
+    }
+    WeatherKind::from_slug(&norm).map(CliWeatherOverride::Forced)
+}
+
 /// Mapea nombres de perfil del Launcher o presets CLI a `GraphicsPreset`.
 pub fn parse_profile_preset(raw: &str) -> Option<GraphicsPreset> {
-    let norm = raw.trim().to_ascii_lowercase();
+    let norm = raw.trim().to_lowercase();
     if norm.is_empty() {
         return None;
     }
     if norm.contains("extreme") || norm.contains("9060") {
         Some(GraphicsPreset::Extreme)
-    } else if norm.contains("ultra") {
+    } else if norm.contains("ultra") || norm.contains("epico") || norm.contains("épico") {
         Some(GraphicsPreset::Ultra)
-    } else if norm.contains("high") || norm.contains("alto") || norm.contains("balance") {
+    } else if norm.contains("high")
+        || norm.contains("alto")
+        || norm.contains("balance")
+        || norm.contains("equilibrado")
+    {
         Some(GraphicsPreset::High)
     } else if norm.contains("med") {
         Some(GraphicsPreset::Medium)
-    } else if norm.contains("low") || norm.contains("bajo") || norm.contains("perf") || norm.contains("rendimiento") {
+    } else if norm.contains("low")
+        || norm.contains("bajo")
+        || norm.contains("perf")
+        || norm.contains("rendimiento")
+        || norm.contains("fluido")
+    {
         Some(GraphicsPreset::Low)
     } else {
         None
@@ -171,14 +232,68 @@ mod tests {
             world_name: "emerald_valley".to_string(),
             seed: 98765,
             start_biome: Some(BiomeId::CherryBlossomSanctuary),
-            ..WorldLaunchArgs::default()
+            start_dimension: DimensionId::Overworld,
         };
         let parsed = CliArgs::parse_from(launch.to_cli_args());
         assert_eq!(parsed.profile_override, Some(GraphicsPreset::Ultra));
         assert_eq!(parsed.world_name, "emerald_valley");
         assert_eq!(parsed.seed_override, Some(98765));
         assert_eq!(parsed.start_biome, Some(BiomeId::CherryBlossomSanctuary));
+        assert_eq!(parsed.start_dimension, None);
+        assert_eq!(parsed.resolved_dimension(None), DimensionId::Overworld);
         assert!(!parsed.is_automated());
+
+        let aether_launch = WorldLaunchArgs {
+            start_dimension: DimensionId::Aetherium,
+            start_biome: None,
+            ..launch
+        };
+        let parsed_aether = CliArgs::parse_from(aether_launch.to_cli_args());
+        assert_eq!(parsed_aether.start_dimension, Some(DimensionId::Aetherium));
+        assert_eq!(
+            parsed_aether.resolved_dimension(Some(DimensionId::Overworld)),
+            DimensionId::Aetherium
+        );
+
+        let umbra_launch = WorldLaunchArgs {
+            start_dimension: DimensionId::Umbra,
+            ..aether_launch
+        };
+        let parsed_umbra = CliArgs::parse_from(umbra_launch.to_cli_args());
+        assert_eq!(parsed_umbra.start_dimension, Some(DimensionId::Umbra));
+    }
+
+    #[test]
+    fn cli_parses_dimension_and_ephemeral_weather_flags() {
+        assert_eq!(
+            CliArgs::parse_from(["--dimension", "overworld"]).start_dimension,
+            Some(DimensionId::Overworld)
+        );
+        assert_eq!(
+            CliArgs::parse_from(["--dimension", "AETHERIUM"]).start_dimension,
+            Some(DimensionId::Aetherium)
+        );
+        assert_eq!(
+            CliArgs::parse_from(["--dimension", "umbra"]).start_dimension,
+            Some(DimensionId::Umbra)
+        );
+        assert_eq!(
+            CliArgs::parse_from(["--dimension", "invalid"]).start_dimension,
+            None
+        );
+
+        assert_eq!(
+            CliArgs::parse_from(["--weather", "auto"]).weather_override,
+            Some(CliWeatherOverride::Auto)
+        );
+        for kind in WeatherKind::ALL {
+            let parsed = CliArgs::parse_from(["--weather", kind.slug()]);
+            assert_eq!(parsed.weather_override, Some(CliWeatherOverride::Forced(kind)));
+        }
+        assert_eq!(
+            CliArgs::parse_from(["--weather", "unknown"]).weather_override,
+            None
+        );
     }
 
     #[test]
@@ -233,6 +348,18 @@ mod tests {
         assert_eq!(
             CliArgs::parse_from(["--preset", "extreme"]).profile_override,
             Some(GraphicsPreset::Extreme)
+        );
+        assert_eq!(
+            CliArgs::parse_from(["--profile", "Fluido"]).profile_override,
+            Some(GraphicsPreset::Low)
+        );
+        assert_eq!(
+            CliArgs::parse_from(["--profile", "Equilibrado"]).profile_override,
+            Some(GraphicsPreset::High)
+        );
+        assert_eq!(
+            CliArgs::parse_from(["--profile", "Épico"]).profile_override,
+            Some(GraphicsPreset::Ultra)
         );
         // Launcher `--profile` keeps normal persistence behavior
         let launcher = CliArgs::parse_from(["--profile", "High"]);

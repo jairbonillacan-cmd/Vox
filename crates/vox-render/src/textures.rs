@@ -14,10 +14,31 @@
 //!   - `B`: emissive_mask (`0..255`)
 //!   - `A`: height / micro-bump (`0..255`)
 
+use std::fs::File;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+
 use vox_voxel::tile;
 
 pub const TILE_SIZE: u32 = 16;
 pub const MIP_LEVELS: u32 = 5; // 16, 8, 4, 2, 1
+/// Maximum permitted external override PNG file size (256 KB) to prevent DoS / memory abuse.
+pub const MAX_OVERRIDE_FILE_BYTES: u64 = 256 * 1024;
+/// Maximum permitted external override PNG width/height (256×256) to prevent decompression bombs.
+pub const MAX_OVERRIDE_DIM: u32 = 256;
+
+/// CPU-side full 122-layer PBR atlas (`16×16` + 5 mip levels) for generation, testing, and safe overrides.
+#[derive(Debug, Clone)]
+pub struct TextureAtlasData {
+    pub albedo_mips: Vec<Vec<Vec<u8>>>,
+    pub pbr_mips: Vec<Vec<Vec<u8>>>,
+}
+
+impl TextureAtlasData {
+    pub fn layer_count(&self) -> usize {
+        self.albedo_mips.len()
+    }
+}
 
 /// Conjunto completo de texturas `Texture2DArray` PBR + sampler anisotrópico 8×.
 pub struct VoxelTextureBundle {
@@ -794,6 +815,150 @@ fn make_strata(
     let v = (strata * 0.54 + fine * 0.46).clamp(0.0, 1.0);
     let rgb = ramp3(shadow, mid, light, v);
     Texel::new(rgb, roughness, 0.78 + v * 0.20, 0.0, 0.28 + v * 0.60)
+}
+
+/// Genera tablones horizontales de madera artesanal con vetas, biseles y juntas escalonadas.
+fn make_planks(
+    x: u32,
+    y: u32,
+    salt: u32,
+    shadow: [u8; 3],
+    mid: [u8; 3],
+    light: [u8; 3],
+    roughness: f32,
+) -> Texel {
+    let plank_row = y / 4;
+    let ly = y % 4;
+    let joint_x = (plank_row * 7 + 3) % 16;
+    let is_seam = ly == 0 || x == joint_x;
+    let grain = tile_noise(x / 2, y, 8, salt ^ 0xA140);
+    let streak = ((x as f32 * 0.45 + grain * 2.2).sin() * 0.5 + 0.5) * 0.28;
+    let plank_tint = hash_f(plank_row, if x < joint_x { 0 } else { 1 }, salt ^ 0xB271);
+    if is_seam {
+        let seam_col = lerp_rgb(
+            [
+                (shadow[0] as f32 * 0.62) as u8,
+                (shadow[1] as f32 * 0.60) as u8,
+                (shadow[2] as f32 * 0.58) as u8,
+            ],
+            shadow,
+            0.35,
+        );
+        return Texel::new(seam_col, (roughness + 0.12).min(0.96), 0.58, 0.0, 0.16);
+    }
+    let bevel = if ly == 1 {
+        0.14
+    } else if ly == 3 {
+        -0.10
+    } else {
+        0.0
+    };
+    let v = (0.28 + plank_tint * 0.26 + grain * 0.30 + streak + bevel).clamp(0.0, 1.0);
+    let rgb = ramp3(shadow, mid, light, v);
+    Texel::new(
+        rgb,
+        (roughness - bevel * 0.15).clamp(0.45, 0.96),
+        0.78 + v * 0.20,
+        0.0,
+        0.46 + v * 0.42,
+    )
+}
+
+/// Genera cristal emplomado translúcido (claro o vitral tintado) con marco nítido y brillo diagonal.
+#[allow(clippy::too_many_arguments)]
+fn make_glass(
+    x: u32,
+    y: u32,
+    salt: u32,
+    frame_dark: [u8; 3],
+    frame_light: [u8; 3],
+    pane_mid: [u8; 3],
+    pane_glint: [u8; 3],
+    pane_alpha: f32,
+    stained: bool,
+) -> Texel {
+    let fbm = tile_fbm(x, y, salt);
+    let is_outer = x == 0 || y == 0 || x == 15 || y == 15;
+    let is_inner_rim = x == 1 || y == 1 || x == 14 || y == 14;
+    if is_outer {
+        return Texel::new(lerp_rgb(frame_dark, frame_light, fbm * 0.45), 0.36, 0.84, 0.0, 0.88)
+            .with_alpha(0.95);
+    }
+    if is_inner_rim && (!(x + y).is_multiple_of(3) || stained) {
+        return Texel::new(lerp_rgb(frame_dark, frame_light, 0.55 + fbm * 0.35), 0.22, 0.92, 0.0, 0.78)
+            .with_alpha(if stained { 0.84 } else { 0.62 });
+    }
+    // Delicate leaded diamond mullion on stained glass
+    let cx = (x as i32 - 8).abs();
+    let cy = (y as i32 - 8).abs();
+    if stained && (cx + cy == 5 || (cx == 0 && cy == 0)) {
+        return Texel::new(lerp_rgb(frame_dark, frame_light, 0.35), 0.28, 0.86, 0.0, 0.72)
+            .with_alpha(0.86);
+    }
+    // Crisp pixel-art diagonal specular glint lines
+    let diag_glint = ((x + y) == 6 && (2..=5).contains(&x))
+        || ((x + y) == 7 && (3..=4).contains(&x))
+        || ((x + y) == 22 && (10..=12).contains(&x));
+    if diag_glint {
+        return Texel::new(pane_glint, 0.06, 1.0, 0.0, 0.64)
+            .with_alpha((pane_alpha + 0.36).min(0.86));
+    }
+    let tint = lerp_rgb(pane_mid, pane_glint, fbm * 0.32);
+    Texel::new(tint, 0.08, 0.94, 0.0, 0.42).with_alpha(pane_alpha)
+}
+
+/// Genera runas arcanas grabadas en piedra oscura con canales emisivos geométricos.
+fn make_glow_rune(
+    x: u32,
+    y: u32,
+    salt: u32,
+    rune_core: [u8; 3],
+    rune_glow: [u8; 3],
+) -> Texel {
+    let fbm = tile_fbm(x, y, salt);
+    let border = x == 0 || y == 0 || x == 15 || y == 15;
+    let dx = (x as i32 - 8).abs();
+    let dy = (y as i32 - 8).abs();
+    let outer_ring = (dx == 5 && dy <= 5) || (dy == 5 && dx <= 5);
+    let inner_diamond = (dx + dy == 3) || (dx == 0 && dy == 0);
+    let cardinal_ticks = (dx == 0 && (3..=6).contains(&dy)) || (dy == 0 && (3..=6).contains(&dx));
+    let is_rune = outer_ring || inner_diamond || cardinal_ticks;
+    if is_rune {
+        let hot = inner_diamond || (dx == 0 && dy == 0);
+        let rgb = if hot { rune_core } else { rune_glow };
+        return Texel::new(rgb, 0.24, 1.0, if hot { 0.98 } else { 0.84 }, 0.30);
+    }
+    let halo = (dx == 6 && dy <= 6) || (dy == 6 && dx <= 6) || (dx + dy == 4);
+    if border {
+        return Texel::new(ramp3([36, 40, 48], [52, 56, 66], [68, 72, 82], fbm), 0.74, 0.72, 0.0, 0.82);
+    }
+    let stone_rgb = ramp3([42, 46, 56], [58, 62, 74], [78, 82, 94], fbm);
+    let rgb = if halo {
+        lerp_rgb(stone_rgb, rune_glow, 0.22)
+    } else {
+        stone_rgb
+    };
+    Texel::new(rgb, 0.76, 0.78 + fbm * 0.18, if halo { 0.16 } else { 0.0 }, 0.62 + fbm * 0.24)
+}
+
+/// Genera núcleo de portal arremolinado con energía translúcida HDR.
+fn make_portal_core(
+    x: u32,
+    y: u32,
+    salt: u32,
+    deep: [u8; 3],
+    mid: [u8; 3],
+    bright: [u8; 3],
+) -> Texel {
+    let fx = (x as f32 - 7.5) / 7.5;
+    let fy = (y as f32 - 7.5) / 7.5;
+    let r = (fx * fx + fy * fy).sqrt();
+    let ang = fy.atan2(fx);
+    let fbm = tile_fbm(x, y, salt);
+    let swirl = ((ang * 3.0 + r * 6.5).sin() * 0.5 + 0.5) * 0.65 + fbm * 0.35;
+    let v = (swirl * 0.75 + (1.0 - r.min(1.0)) * 0.25).clamp(0.0, 1.0);
+    let rgb = ramp3(deep, mid, bright, v);
+    Texel::new(rgb, 0.12, 0.96, 0.72 + v * 0.28, 0.45 + v * 0.45).with_alpha(0.64 + v * 0.22)
 }
 
 /// Genera mampostería de sillares antiguos con mortero hundido y biselado arquitectónico.
@@ -1608,6 +1773,367 @@ fn eval_texel(layer: u32, x: u32, y: u32) -> Texel {
                 Texel::new(rgb, 0.58, 0.86 + fbm * 0.12, 0.0, 0.62 + fbm * 0.24)
             }
         }
+        // --- 83..=95: Tablones, decoración interior, mampostería y metales ---
+        tile::OAK_PLANKS => {
+            make_planks(x, y, salt, [116, 80, 46], [156, 114, 68], [192, 148, 94], 0.78)
+        }
+        tile::BIRCH_PLANKS => {
+            make_planks(x, y, salt, [168, 148, 104], [204, 186, 138], [232, 216, 172], 0.76)
+        }
+        tile::REDWOOD_PLANKS => {
+            make_planks(x, y, salt, [88, 38, 26], [130, 62, 42], [166, 88, 60], 0.78)
+        }
+        tile::CHERRY_PLANKS => {
+            make_planks(x, y, salt, [152, 92, 98], [198, 134, 142], [232, 176, 182], 0.74)
+        }
+        tile::BOOKSHELF_SIDE => {
+            // Wooden bookcase frame with two shelves of hand-bound leather books
+            let is_frame = y == 0 || y == 7 || y == 8 || y == 15 || x == 0 || x == 15;
+            if is_frame {
+                make_planks(x, y, salt, [102, 70, 40], [142, 102, 60], [176, 134, 84], 0.80)
+            } else {
+                let shelf = if y < 7 { 0u32 } else { 1u32 };
+                let local_y = if y < 7 { y - 1 } else { y - 9 }; // 0..6
+                let book_slot = (x + shelf * 3) / 2;
+                let h_top = hash_u32(book_slot, shelf, salt ^ 0xB00C) % 2;
+                if local_y < h_top {
+                    // Dark shadowed gap above shorter books
+                    Texel::new([34, 24, 18], 0.92, 0.54, 0.0, 0.14)
+                } else {
+                    let palette: [[u8; 3]; 6] = [
+                        [152, 44, 42],  // Crimson leather
+                        [46, 84, 146],  // Cobalt blue
+                        [48, 114, 68],  // Forest emerald
+                        [178, 130, 48], // Ochre parchment
+                        [112, 62, 136], // Royal plum
+                        [134, 84, 52],  // Chestnut hide
+                    ];
+                    let base = palette[(hash_u32(book_slot, shelf + 7, salt) as usize) % palette.len()];
+                    let is_spine_edge = (x + shelf * 3).is_multiple_of(2);
+                    let is_gold_band = local_y == 2 || local_y == 4;
+                    let rgb = if is_gold_band && !is_spine_edge {
+                        [216, 182, 98]
+                    } else if is_spine_edge {
+                        [
+                            (base[0] as f32 * 0.72) as u8,
+                            (base[1] as f32 * 0.72) as u8,
+                            (base[2] as f32 * 0.72) as u8,
+                        ]
+                    } else {
+                        lerp_rgb(base, [235, 225, 205], fbm * 0.14)
+                    };
+                    Texel::new(
+                        rgb,
+                        if is_gold_band { 0.42 } else { 0.82 },
+                        if is_spine_edge { 0.68 } else { 0.88 },
+                        0.0,
+                        if is_spine_edge { 0.42 } else { 0.74 },
+                    )
+                }
+            }
+        }
+        tile::WOOD_CRATE => {
+            let border = x <= 1 || x >= 14 || y <= 1 || y >= 14;
+            let rivet = (x == 1 || x == 14) && (y == 1 || y == 14);
+            let diag = (x as i32 - y as i32).abs() <= 1 && (2..=13).contains(&x);
+            if rivet {
+                Texel::new([88, 92, 98], 0.34, 0.82, 0.0, 0.92)
+            } else if border || diag {
+                let rgb = ramp3([94, 64, 36], [134, 96, 56], [166, 124, 76], fbm);
+                Texel::new(rgb, 0.82, 0.84, 0.0, 0.84)
+            } else {
+                let slat_seam = y.is_multiple_of(3);
+                if slat_seam {
+                    Texel::new([64, 44, 26], 0.92, 0.60, 0.0, 0.22)
+                } else {
+                    let rgb = ramp3([110, 76, 44], [148, 108, 64], [180, 138, 88], fbm);
+                    Texel::new(rgb, 0.84, 0.78 + fbm * 0.16, 0.0, 0.50 + fbm * 0.25)
+                }
+            }
+        }
+        tile::COBBLESTONE => {
+            // Irregular hand-fitted rounded cobbles with deep dark mortar crevices
+            let row = y / 4;
+            let shift = (row * 5) % 8;
+            let gx = (x + shift) % 5;
+            let gy = y % 4;
+            let mortar = gx == 0 || gy == 0 || (gx == 4 && gy == 3 && ((x + y) & 1) == 0);
+            if mortar {
+                Texel::new(lerp_rgb([46, 50, 56], [64, 68, 76], fbm), 0.94, 0.56, 0.0, 0.14)
+            } else {
+                let stone_id = hash_f((x + shift) / 5, row, salt ^ 0xC0BB);
+                let edge_hi = if gy == 1 || gx == 1 { 0.14 } else { -0.06 };
+                let v = (0.28 + stone_id * 0.36 + fbm * 0.34 + edge_hi).clamp(0.0, 1.0);
+                let rgb = ramp3([78, 82, 90], [114, 118, 126], [156, 160, 166], v);
+                Texel::new(rgb, 0.88 - edge_hi * 0.2, 0.76 + v * 0.22, 0.0, 0.45 + v * 0.48)
+            }
+        }
+        tile::STONE_BRICKS => make_bricks(
+            x,
+            y,
+            salt,
+            [68, 72, 78],
+            [106, 110, 118],
+            [138, 142, 148],
+            [168, 172, 178],
+        ),
+        tile::CHISELED_STONE => {
+            let dx = (x as i32 - 8).abs();
+            let dy = (y as i32 - 8).abs();
+            let ring_outer = x == 0 || y == 0 || x == 15 || y == 15;
+            let ring_mid = (dx == 5 && dy <= 5) || (dy == 5 && dx <= 5);
+            let ring_inner = (dx == 2 && dy <= 2) || (dy == 2 && dx <= 2);
+            let groove = ring_outer || ring_mid || ring_inner;
+            if groove {
+                let rgb = ramp3([72, 76, 82], [92, 96, 102], [112, 116, 120], fbm);
+                Texel::new(rgb, 0.88, 0.62, 0.0, 0.20)
+            } else {
+                let raised = dx <= 1 && dy <= 1;
+                let v = (fbm * 0.55 + if raised { 0.40 } else { 0.25 }).clamp(0.0, 1.0);
+                let rgb = ramp3([116, 120, 126], [148, 152, 156], [182, 186, 188], v);
+                Texel::new(rgb, 0.76, 0.82 + v * 0.16, 0.0, 0.60 + v * 0.35)
+            }
+        }
+        tile::CRACKED_BRICKS => {
+            let crack_a = ((x as i32 - y as i32).abs() <= 1
+                && (3..=11).contains(&x)
+                && hash_f(x, y, salt ^ 0xC4AC) > 0.28)
+                || (x == 10 && (9..=14).contains(&y))
+                || (y == 6 && (1..=5).contains(&x));
+            if crack_a {
+                Texel::new([40, 42, 46], 0.96, 0.50, 0.0, 0.08)
+            } else {
+                make_bricks(
+                    x,
+                    y,
+                    salt ^ 0x331,
+                    [58, 62, 68],
+                    [92, 96, 102],
+                    [120, 124, 130],
+                    [146, 150, 154],
+                )
+            }
+        }
+        tile::MARBLE => {
+            let warp = tile_noise(x, y, 4, salt ^ 0x4A4B) * 2.2;
+            let vein_t = ((x as f32 * 0.55 + y as f32 * 0.35 + warp).sin().abs()).powf(0.35);
+            let is_vein = vein_t < 0.42;
+            if is_vein {
+                let t = (vein_t / 0.42).clamp(0.0, 1.0);
+                let rgb = lerp_rgb([162, 160, 154], [218, 214, 206], t);
+                Texel::new(rgb, 0.42, 0.86 + t * 0.10, 0.0, 0.44 + t * 0.25)
+            } else {
+                let rgb = ramp3([216, 214, 206], [234, 232, 224], [248, 246, 240], fbm);
+                Texel::new(rgb, 0.32 + fbm * 0.08, 0.92 + fbm * 0.08, 0.0, 0.62 + fbm * 0.26)
+            }
+        }
+        tile::COPPER_BLOCK => {
+            let border = x == 0 || y == 0 || x == 15 || y == 15;
+            let rivet = (x == 2 || x == 13) && (y == 2 || y == 13);
+            let patina = tile_noise(x, y, 4, salt ^ 0xC099) > 0.76 && (x <= 3 || y <= 3);
+            let brush = tile_noise(x, y / 2, 8, salt ^ 0x5512);
+            if patina {
+                let rgb = ramp3([74, 136, 120], [102, 168, 148], [134, 192, 174], fbm);
+                Texel::new(rgb, 0.66, 0.84, 0.0, 0.52)
+            } else if border {
+                Texel::new(lerp_rgb([116, 62, 40], [154, 86, 56], fbm), 0.38, 0.72, 0.0, 0.34)
+            } else if rivet {
+                Texel::new([228, 148, 108], 0.24, 0.96, 0.0, 0.94)
+            } else {
+                let v = (brush * 0.62 + fbm * 0.38).clamp(0.0, 1.0);
+                let rgb = ramp3([152, 82, 54], [194, 114, 76], [232, 152, 106], v);
+                Texel::new(rgb, 0.28 + (1.0 - v) * 0.10, 0.86 + v * 0.14, 0.0, 0.56 + v * 0.34)
+            }
+        }
+        tile::GOLD_BLOCK => {
+            let border = x == 0 || y == 0 || x == 15 || y == 15;
+            let bevel_hi = (x == 1 && (1..=14).contains(&y)) || (y == 1 && (1..=14).contains(&x));
+            let bevel_lo = (x == 14 && (1..=14).contains(&y)) || (y == 14 && (1..=14).contains(&x));
+            let sheen = ((x as f32 + y as f32) * 0.38 + tile_noise(x, y, 4, salt) * 1.4).sin() * 0.5 + 0.5;
+            if border {
+                Texel::new([164, 114, 24], 0.32, 0.74, 0.0, 0.36)
+            } else if bevel_hi {
+                Texel::new([255, 238, 142], 0.16, 1.0, 0.0, 0.94)
+            } else if bevel_lo {
+                Texel::new([192, 138, 32], 0.28, 0.80, 0.0, 0.48)
+            } else {
+                let v = (sheen * 0.60 + fbm * 0.40).clamp(0.0, 1.0);
+                let rgb = ramp3([202, 148, 34], [242, 194, 62], [255, 232, 118], v);
+                Texel::new(rgb, 0.20 + (1.0 - v) * 0.10, 0.90 + v * 0.10, 0.0, 0.62 + v * 0.30)
+            }
+        }
+
+        // --- 96..=106: Vidrios translúcidos, iluminación cálida y runas ---
+        tile::GLASS => make_glass(
+            x,
+            y,
+            salt,
+            [148, 178, 192],
+            [218, 238, 246],
+            [184, 220, 234],
+            [244, 252, 255],
+            0.26,
+            false,
+        ),
+        tile::STAINED_GLASS_CYAN => make_glass(
+            x,
+            y,
+            salt,
+            [32, 58, 72],
+            [74, 142, 162],
+            [62, 196, 218],
+            [176, 244, 252],
+            0.44,
+            true,
+        ),
+        tile::STAINED_GLASS_AMBER => make_glass(
+            x,
+            y,
+            salt,
+            [78, 52, 24],
+            [168, 114, 42],
+            [236, 168, 52],
+            [255, 230, 146],
+            0.44,
+            true,
+        ),
+        tile::STAINED_GLASS_VIOLET => make_glass(
+            x,
+            y,
+            salt,
+            [52, 32, 74],
+            [116, 68, 164],
+            [164, 92, 224],
+            [226, 178, 255],
+            0.44,
+            true,
+        ),
+        tile::TORCH_EMISSIVE => {
+            // Carved stone/wood torch sconce with radiant incandescent amber-white flame top
+            let dx = (x as i32 - 8).abs();
+            let in_flame = y <= 7 && dx <= (3 - (y as i32 - 4).abs().min(2));
+            let in_collar = y == 8 && dx <= 3;
+            let in_shaft = y >= 9 && dx <= 2;
+            if in_flame {
+                let hot = (3..=6).contains(&y) && dx <= 1;
+                let rgb = if hot {
+                    [255, 246, 192]
+                } else {
+                    ramp3([236, 114, 24], [255, 178, 48], [255, 228, 120], fbm)
+                };
+                Texel::new(rgb, 0.24, 1.0, if hot { 0.98 } else { 0.86 }, 0.92)
+            } else if in_collar {
+                Texel::new([56, 58, 64], 0.42, 0.78, 0.0, 0.84)
+            } else if in_shaft {
+                let rgb = ramp3([84, 54, 34], [116, 78, 48], [142, 98, 62], fbm);
+                Texel::new(rgb, 0.82, 0.80, 0.0, 0.70)
+            } else {
+                // Dark soot-warmed hearth backdrop so full-cube torches still look sculptural
+                let glow_falloff = (1.0 - ((dx as f32) / 9.0 + (y as f32) / 18.0)).clamp(0.0, 1.0);
+                let rgb = lerp_rgb([46, 36, 30], [122, 68, 30], glow_falloff * 0.65);
+                Texel::new(rgb, 0.80, 0.72, glow_falloff * 0.32, 0.32)
+            }
+        }
+        tile::BRAZIER_TOP => {
+            let rim = x <= 1 || x >= 14 || y <= 1 || y >= 14;
+            if rim {
+                Texel::new(lerp_rgb([36, 38, 44], [64, 68, 76], fbm), 0.40, 0.76, 0.0, 0.88)
+            } else {
+                let dx = (x as f32 - 7.5) / 6.0;
+                let dy = (y as f32 - 7.5) / 6.0;
+                let r = (dx * dx + dy * dy).sqrt();
+                let heat = (1.0 - r * 0.55 + (fbm - 0.5) * 0.45).clamp(0.0, 1.0);
+                let rgb = ramp3([178, 36, 12], [248, 114, 20], [255, 224, 102], heat);
+                Texel::new(rgb, 0.36, 0.98, 0.65 + heat * 0.35, 0.38 + heat * 0.44)
+            }
+        }
+        tile::BRAZIER_SIDE => {
+            let rim_top = y <= 2 || y >= 14;
+            let bar = x <= 1 || x >= 14 || x == 5 || x == 10;
+            if rim_top || bar {
+                let rgb = ramp3([34, 36, 42], [54, 58, 66], [76, 80, 90], fbm);
+                Texel::new(rgb, 0.42, 0.76, 0.0, 0.86)
+            } else {
+                // Glowing coals visible through iron lattice vents
+                let heat = (1.0 - (y as f32 / 15.0) * 0.45 + (fbm - 0.5) * 0.35).clamp(0.0, 1.0);
+                let rgb = ramp3([186, 44, 14], [248, 120, 24], [255, 212, 86], heat);
+                Texel::new(rgb, 0.42, 0.96, 0.58 + heat * 0.36, 0.30)
+            }
+        }
+        tile::CAMPFIRE_TOP => {
+            let dx = (x as f32 - 7.5) / 7.5;
+            let dy = (y as f32 - 7.5) / 7.5;
+            let r = (dx * dx + dy * dy).sqrt();
+            let on_log = (x as i32 - y as i32).abs() <= 1 || (x as i32 + y as i32 - 15).abs() <= 1;
+            if r < 0.46 {
+                let heat = (1.0 - r * 1.4 + fbm * 0.35).clamp(0.0, 1.0);
+                let rgb = ramp3([214, 62, 16], [252, 142, 28], [255, 232, 118], heat);
+                Texel::new(rgb, 0.40, 0.98, 0.76 + heat * 0.24, 0.60)
+            } else if on_log {
+                let rgb = ramp3([44, 30, 22], [72, 48, 34], [98, 66, 44], fbm);
+                Texel::new(rgb, 0.86, 0.72, 0.0, 0.80)
+            } else {
+                let ember = fbm > 0.56;
+                if ember {
+                    Texel::new([236, 92, 20], 0.62, 0.92, 0.74, 0.32)
+                } else {
+                    Texel::new(ramp3([36, 30, 28], [56, 46, 42], [78, 62, 54], fbm), 0.92, 0.66, 0.0, 0.24)
+                }
+            }
+        }
+        tile::CAMPFIRE_SIDE => {
+            let log_band = !y.is_multiple_of(5);
+            let end_grain = (x <= 2 || x >= 13) && (y / 5).is_multiple_of(2);
+            if !log_band && (3..=12).contains(&x) {
+                // Glowing red-orange hearth embers peeking between stacked logs
+                let rgb = lerp_rgb([214, 64, 16], [255, 168, 42], fbm);
+                Texel::new(rgb, 0.54, 0.96, 0.72 + fbm * 0.22, 0.22)
+            } else if end_grain {
+                Texel::new(ramp3([110, 78, 48], [148, 108, 68], [176, 134, 88], fbm), 0.82, 0.84, 0.0, 0.78)
+            } else {
+                make_bark_vertical(y, x, salt, [50, 34, 24], [80, 54, 38], [108, 76, 52], 0.86)
+            }
+        }
+        tile::GLOW_RUNE_GOLD => {
+            make_glow_rune(x, y, salt, [255, 244, 174], [244, 188, 56])
+        }
+        tile::GLOW_RUNE_CYAN => {
+            make_glow_rune(x, y, salt, [196, 252, 255], [56, 220, 242])
+        }
+
+        // --- 107..=121: Set dimensional Aetherium, Umbra y Portales ---
+        tile::AETHER_STONE => {
+            let strata = ((y as f32 * 0.75 + tile_noise(x, y, 4, salt) * 1.5).sin() * 0.5 + 0.5) * 0.35;
+            let v = (0.34 + fbm * 0.42 + strata).clamp(0.0, 1.0);
+            let rgb = ramp3([158, 176, 198], [196, 210, 228], [228, 236, 246], v);
+            Texel::new(rgb, 0.70, 0.84 + v * 0.16, 0.0, 0.36 + v * 0.54)
+        }
+        tile::AETHER_GRASS_TOP => {
+            let dew = hash_u32(x, y, salt ^ 0xAE74).is_multiple_of(19);
+            if dew {
+                Texel::new([192, 248, 242], 0.48, 0.98, 0.0, 0.90)
+            } else {
+                make_grass_top(x, y, salt, [56, 152, 148], [94, 196, 188], [148, 232, 222])
+            }
+        }
+        tile::AETHER_GRASS_SIDE => make_grass_side(
+            x,
+            y,
+            salt,
+            [56, 152, 148],
+            [94, 196, 188],
+            [144, 228, 218],
+            [154, 172, 196],
+            [192, 206, 224],
+            [222, 232, 244],
+            0.74,
+        ),
+        tile::AETHER_LOG_SIDE => {
+            make_bark_vertical(x, y, salt, [168, 158, 138], [212, 202, 182], [242, 234, 216], 0.72)
+        }
+        tile::AETHER_LOG_TOP => {
+            make_wood_top(x, y, salt, [196, 188, 170], [186, 168, 128], [234, 220, 184])
+        }
         tile::AETHER_LEAVES => make_leaves(
             x,
             y,
@@ -1618,6 +2144,96 @@ fn eval_texel(layer: u32, x: u32, y: u32) -> Texel {
             0.70,
             LeafStyle::Blossom,
         ),
+        tile::CLOUD_SOLID => {
+            let puff = tile_noise(x, y, 4, salt ^ 0xC10D);
+            let v = (puff * 0.65 + fbm * 0.35).clamp(0.0, 1.0);
+            let rgb = ramp3([206, 220, 238], [236, 242, 250], [252, 254, 255], v);
+            Texel::new(rgb, 0.92, 0.88 + v * 0.12, 0.0, 0.44 + v * 0.46)
+        }
+        tile::GOLD_TEMPLE_BRICK => {
+            let row = y / 4;
+            let offset = (row & 1) * 4;
+            let lx = (x + offset) % 8;
+            let ly = y % 4;
+            if ly == 0 || lx == 0 {
+                Texel::new([148, 114, 46], 0.46, 0.68, 0.0, 0.20)
+            } else {
+                let trim = ly == 1 || lx == 1;
+                let v = (0.35 + fbm * 0.45 + if trim { 0.20 } else { 0.0 }).clamp(0.0, 1.0);
+                let rgb = ramp3([188, 148, 66], [224, 188, 102], [250, 226, 154], v);
+                Texel::new(rgb, 0.32, 0.86 + v * 0.14, 0.0, 0.58 + v * 0.36)
+            }
+        }
+        tile::UMBRA_BASALT => {
+            let ridge = tile_noise(x, y / 2, 8, salt ^ 0x04B4);
+            let glint = hash_u32(x, y, salt ^ 0x99A1).is_multiple_of(19);
+            if glint {
+                Texel::new([82, 54, 112], 0.36, 0.88, 0.0, 0.80)
+            } else {
+                let v = (ridge * 0.52 + fbm * 0.48).clamp(0.0, 1.0);
+                let rgb = ramp3([22, 18, 30], [38, 32, 50], [58, 48, 74], v);
+                Texel::new(rgb, 0.78, 0.72 + v * 0.24, 0.0, 0.24 + v * 0.64)
+            }
+        }
+        tile::UMBRA_MOSS => {
+            let vein = tile_noise(x, y, 4, salt ^ 0x0405);
+            let fine = tile_noise(x, y, 8, salt ^ 0x17B2);
+            let moss_mask = vein * 0.68 + fine * 0.32;
+            if moss_mask > 0.52 {
+                let t = ((moss_mask - 0.52) / 0.48).clamp(0.0, 1.0);
+                let rgb = ramp3([20, 88, 84], [40, 148, 136], [96, 224, 198], t);
+                Texel::new(rgb, 0.72, 0.86 + t * 0.14, 0.24 + t * 0.36, 0.60 + t * 0.32)
+            } else {
+                let rgb = ramp3([24, 20, 34], [38, 34, 52], [54, 48, 70], fbm);
+                Texel::new(rgb, 0.84, 0.70 + fbm * 0.20, 0.0, 0.28 + fbm * 0.36)
+            }
+        }
+        tile::UMBRA_CRYSTAL => {
+            let facet = tile_noise(x, y, 4, salt ^ 0x0C45);
+            let edge = ((x as i32 - y as i32).rem_euclid(6) == 0)
+                || ((x as i32 + y as i32).rem_euclid(8) == 0);
+            if edge {
+                Texel::new([244, 152, 255], 0.12, 1.0, 0.96, 0.96)
+            } else {
+                let v = (facet * 0.65 + fbm * 0.35).clamp(0.0, 1.0);
+                let rgb = ramp3([94, 24, 144], [164, 52, 218], [220, 108, 250], v);
+                Texel::new(rgb, 0.16, 0.86 + v * 0.14, 0.56 + v * 0.38, 0.50 + v * 0.44)
+            }
+        }
+        tile::PORTAL_AETHER_FRAME => {
+            let outer = x == 0 || y == 0 || x == 15 || y == 15;
+            let keystone = (x as i32 - 8).abs() <= 2 && (y as i32 - 8).abs() <= 2;
+            if keystone {
+                let core = (x == 7 || x == 8) && (y == 7 || y == 8);
+                let rgb = if core { [196, 250, 255] } else { [82, 204, 224] };
+                Texel::new(rgb, 0.22, 1.0, if core { 0.82 } else { 0.44 }, 0.86)
+            } else if outer {
+                Texel::new([176, 144, 68], 0.36, 0.78, 0.0, 0.40)
+            } else {
+                let v = fbm;
+                let rgb = ramp3([186, 174, 134], [224, 208, 158], [248, 236, 192], v);
+                Texel::new(rgb, 0.36, 0.86 + v * 0.14, 0.0, 0.56 + v * 0.34)
+            }
+        }
+        tile::PORTAL_AETHER_CORE => {
+            make_portal_core(x, y, salt, [46, 148, 214], [116, 222, 246], [224, 250, 255])
+        }
+        tile::PORTAL_UMBRA_FRAME => {
+            let outer = x == 0 || y == 0 || x == 15 || y == 15;
+            let rune = ((x == 3 || x == 12) && (3..=12).contains(&y))
+                || ((y == 3 || y == 12) && (3..=12).contains(&x));
+            if rune {
+                Texel::new(lerp_rgb([168, 48, 224], [234, 114, 255], fbm), 0.24, 1.0, 0.68, 0.40)
+            } else if outer {
+                Texel::new([20, 14, 30], 0.42, 0.68, 0.0, 0.36)
+            } else {
+                let rgb = ramp3([28, 18, 44], [46, 30, 68], [70, 48, 98], fbm);
+                Texel::new(rgb, 0.32, 0.80 + fbm * 0.16, 0.0, 0.56 + fbm * 0.36)
+            }
+        }
+        tile::PORTAL_UMBRA_CORE => {
+            make_portal_core(x, y, salt, [74, 18, 126], [154, 46, 224], [238, 128, 255])
+        }
         _ => Texel::new(
             ramp3([118, 120, 122], [154, 156, 158], [184, 186, 186], fbm),
             0.85,
@@ -1723,6 +2339,22 @@ pub fn downsample_pbr_mip(src: &[u8], src_size: u32) -> Vec<u8> {
     dst
 }
 
+/// Genera la cadena completa de 5 niveles de mipmaps (`16 → 8 → 4 → 2 → 1`) para un buffer RGBA8
+/// base `16×16` en espacio de luz lineal (respetando cobertura alpha-cutout si aplica).
+pub fn build_albedo_mip_chain(albedo_0: Vec<u8>, preserve_cutout: bool) -> Vec<Vec<u8>> {
+    debug_assert_eq!(albedo_0.len(), (TILE_SIZE * TILE_SIZE * 4) as usize);
+    let mut albedo_mips = Vec::with_capacity(MIP_LEVELS as usize);
+    albedo_mips.push(albedo_0);
+    let mut size = TILE_SIZE;
+    for _ in 1..MIP_LEVELS {
+        let next_a =
+            downsample_srgb_mip_inner(albedo_mips.last().unwrap(), size, preserve_cutout);
+        albedo_mips.push(next_a);
+        size = (size / 2).max(1);
+    }
+    albedo_mips
+}
+
 /// Genera la cadena completa de 5 niveles de mipmaps (`16 → 8 → 4 → 2 → 1`) para una capa
 /// devolviendo `(albedo_mips, pbr_mips)`.
 pub fn generate_layer_mips(layer: u32) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
@@ -1738,23 +2370,324 @@ pub fn generate_layer_mips(layer: u32) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         }
     }
 
-    let mut albedo_mips = Vec::with_capacity(MIP_LEVELS as usize);
+    let albedo_mips = build_albedo_mip_chain(albedo_0, is_alpha_cutout_layer(layer));
     let mut pbr_mips = Vec::with_capacity(MIP_LEVELS as usize);
-    albedo_mips.push(albedo_0);
     pbr_mips.push(pbr_0);
-
-    let preserve_cutout = is_alpha_cutout_layer(layer);
     let mut size = TILE_SIZE;
     for _ in 1..MIP_LEVELS {
-        let next_a =
-            downsample_srgb_mip_inner(albedo_mips.last().unwrap(), size, preserve_cutout);
         let next_p = downsample_pbr_mip(pbr_mips.last().unwrap(), size);
-        albedo_mips.push(next_a);
         pbr_mips.push(next_p);
         size = (size / 2).max(1);
     }
 
     (albedo_mips, pbr_mips)
+}
+
+/// Genera el atlas completo CPU de 122 capas `16×16` con 5 niveles de mipmap cada una.
+pub fn generate_full_atlas() -> TextureAtlasData {
+    let layers = tile::LAYER_COUNT as usize;
+    let mut albedo_mips = Vec::with_capacity(layers);
+    let mut pbr_mips = Vec::with_capacity(layers);
+    for layer in 0..tile::LAYER_COUNT {
+        let (a, p) = generate_layer_mips(layer);
+        albedo_mips.push(a);
+        pbr_mips.push(p);
+    }
+    TextureAtlasData {
+        albedo_mips,
+        pbr_mips,
+    }
+}
+
+/// Validates that `relative_file` resolves to a regular file strictly contained within the
+/// canonicalized `override_dir` (blocks `..`, absolute paths, Windows prefixes, and escaping symlinks).
+pub fn validate_override_path(override_dir: &Path, relative_file: &Path) -> Option<PathBuf> {
+    if !override_dir.is_dir() {
+        return None;
+    }
+    if relative_file.is_absolute() {
+        return None;
+    }
+    for comp in relative_file.components() {
+        match comp {
+            std::path::Component::Normal(_) => {}
+            _ => return None,
+        }
+    }
+    let canon_root = std::fs::canonicalize(override_dir).ok()?;
+    let candidate = override_dir.join(relative_file);
+    let canon_file = std::fs::canonicalize(&candidate).ok()?;
+    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+        return None;
+    }
+    Some(canon_file)
+}
+
+fn is_safe_tile_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Decodes a bounded external PNG file (<= 256 KB, <= 256×256) and resamples it cleanly in linear
+/// light to `16×16` RGBA8.
+fn decode_and_scale_override_png(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_OVERRIDE_FILE_BYTES {
+        return None;
+    }
+
+    let file = File::open(path).ok()?;
+    let mut raw = Vec::with_capacity(meta.len().min(MAX_OVERRIDE_FILE_BYTES) as usize);
+    let mut limited = file.take(MAX_OVERRIDE_FILE_BYTES + 1);
+    limited.read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > MAX_OVERRIDE_FILE_BYTES {
+        return None;
+    }
+
+    let limits = png::Limits {
+        bytes: 2 * 1024 * 1024,
+    };
+    let mut decoder = png::Decoder::new_with_limits(Cursor::new(&raw), limits);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if info.width == 0
+        || info.height == 0
+        || info.width > MAX_OVERRIDE_DIM
+        || info.height > MAX_OVERRIDE_DIM
+    {
+        return None;
+    }
+    let src_w = info.width;
+    let src_h = info.height;
+    let buf_len = reader.output_buffer_size();
+    let max_decoded_bytes = (MAX_OVERRIDE_DIM as usize) * (MAX_OVERRIDE_DIM as usize) * 4;
+    if buf_len == 0 || buf_len > max_decoded_bytes {
+        return None;
+    }
+
+    let mut decoded = vec![0u8; buf_len];
+    let frame_info = reader.next_frame(&mut decoded).ok()?;
+    let slice = &decoded[..frame_info.buffer_size()];
+    let rgba_src = convert_png_bytes_to_rgba8(slice, frame_info.color_type, src_w, src_h)?;
+
+    if src_w == TILE_SIZE && src_h == TILE_SIZE {
+        return Some(rgba_src);
+    }
+    Some(scale_rgba8_to_16x16(&rgba_src, src_w, src_h))
+}
+
+fn convert_png_bytes_to_rgba8(
+    bytes: &[u8],
+    color_type: png::ColorType,
+    w: u32,
+    h: u32,
+) -> Option<Vec<u8>> {
+    let px_count = (w as usize).checked_mul(h as usize)?;
+    match color_type {
+        png::ColorType::Rgba => {
+            if bytes.len() != px_count * 4 {
+                return None;
+            }
+            Some(bytes.to_vec())
+        }
+        png::ColorType::Rgb => {
+            if bytes.len() != px_count * 3 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(px_count * 4);
+            for chunk in bytes.as_chunks::<3>().0 {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            Some(out)
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if bytes.len() != px_count * 2 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(px_count * 4);
+            for chunk in bytes.as_chunks::<2>().0 {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            Some(out)
+        }
+        png::ColorType::Grayscale => {
+            if bytes.len() != px_count {
+                return None;
+            }
+            let mut out = Vec::with_capacity(px_count * 4);
+            for &g in bytes {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            Some(out)
+        }
+        png::ColorType::Indexed => None,
+    }
+}
+
+fn scale_rgba8_to_16x16(src: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
+    for dy in 0..TILE_SIZE {
+        let y0 = ((dy as f32 / TILE_SIZE as f32) * src_h as f32).floor() as u32;
+        let y1 = ((((dy + 1) as f32) / TILE_SIZE as f32) * src_h as f32)
+            .ceil()
+            .max(y0 as f32 + 1.0) as u32;
+        let y1 = y1.min(src_h);
+        for dx in 0..TILE_SIZE {
+            let x0 = ((dx as f32 / TILE_SIZE as f32) * src_w as f32).floor() as u32;
+            let x1 = ((((dx + 1) as f32) / TILE_SIZE as f32) * src_w as f32)
+                .ceil()
+                .max(x0 as f32 + 1.0) as u32;
+            let x1 = x1.min(src_w);
+
+            let mut lr_w = 0.0_f32;
+            let mut lg_w = 0.0_f32;
+            let mut lb_w = 0.0_f32;
+            let mut lr_raw = 0.0_f32;
+            let mut lg_raw = 0.0_f32;
+            let mut lb_raw = 0.0_f32;
+            let mut a_sum = 0.0_f32;
+            let mut count = 0.0_f32;
+
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let idx = ((sy * src_w + sx) * 4) as usize;
+                    let r = srgb_to_linear(src[idx] as f32 / 255.0);
+                    let g = srgb_to_linear(src[idx + 1] as f32 / 255.0);
+                    let b = srgb_to_linear(src[idx + 2] as f32 / 255.0);
+                    let a = src[idx + 3] as f32 / 255.0;
+                    lr_raw += r;
+                    lg_raw += g;
+                    lb_raw += b;
+                    lr_w += r * a;
+                    lg_w += g * a;
+                    lb_w += b * a;
+                    a_sum += a;
+                    count += 1.0;
+                }
+            }
+
+            let count = count.max(1.0);
+            let (lr, lg, lb) = if a_sum > 0.001 {
+                (lr_w / a_sum, lg_w / a_sum, lb_w / a_sum)
+            } else {
+                (lr_raw / count, lg_raw / count, lb_raw / count)
+            };
+            let out_a = (a_sum / count).clamp(0.0, 1.0);
+            let out = ((dy * TILE_SIZE + dx) * 4) as usize;
+            dst[out] = (linear_to_srgb(lr) * 255.0).round() as u8;
+            dst[out + 1] = (linear_to_srgb(lg) * 255.0).round() as u8;
+            dst[out + 2] = (linear_to_srgb(lb) * 255.0).round() as u8;
+            dst[out + 3] = (out_a * 255.0).round() as u8;
+        }
+    }
+    dst
+}
+
+/// Scans `<override_dir>/<tile_slug>.png`, validates strict canonical path containment inside
+/// `override_dir` (zero path traversal!), rejects files > 256 KB or dimensions > 256×256,
+/// scales/copies cleanly into `16×16` RGBA8, and regenerates the 5-level linear mipmap chain
+/// for every overridden layer. Returns the number of layers successfully overridden.
+pub fn load_texture_overrides(atlas: &mut TextureAtlasData, override_dir: &Path) -> usize {
+    if !override_dir.is_dir() {
+        return 0;
+    }
+    let layer_limit = atlas.albedo_mips.len().min(tile::LAYER_COUNT as usize);
+    let mut overridden = 0usize;
+
+    for (layer, layer_mips) in atlas.albedo_mips.iter_mut().enumerate().take(layer_limit) {
+        let slug = tile::tile_slug(layer as u16);
+        if !is_safe_tile_slug(slug) {
+            continue;
+        }
+        let rel = PathBuf::from(format!("{slug}.png"));
+        let Some(safe_path) = validate_override_path(override_dir, &rel) else {
+            continue;
+        };
+        let Some(rgba16) = decode_and_scale_override_png(&safe_path) else {
+            tracing::warn!(
+                "Skipping invalid or oversized texture override: {}",
+                safe_path.display()
+            );
+            continue;
+        };
+        *layer_mips = build_albedo_mip_chain(rgba16, is_alpha_cutout_layer(layer as u32));
+        overridden += 1;
+    }
+    overridden
+}
+
+/// Uploads the 5-level mipmap chain of a single albedo layer into a GPU `Texture2DArray`.
+pub fn upload_albedo_layer_mips(
+    queue: &wgpu::Queue,
+    albedo_texture: &wgpu::Texture,
+    layer: u32,
+    albedo_mips: &[Vec<u8>],
+) {
+    for (mip_idx, mip_data) in albedo_mips.iter().enumerate().take(MIP_LEVELS as usize) {
+        let mip = mip_idx as u32;
+        let dim = (TILE_SIZE >> mip).max(1);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: albedo_texture,
+                mip_level: mip,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            mip_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(dim * 4),
+                rows_per_image: Some(dim),
+            },
+            wgpu::Extent3d {
+                width: dim,
+                height: dim,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+}
+
+/// Applies safe external texture overrides from `override_dir` directly onto a live GPU
+/// [`VoxelTextureBundle`], uploading only the overridden layers' regenerated 5-level mip chains.
+pub fn apply_texture_overrides_to_gpu(
+    queue: &wgpu::Queue,
+    bundle: &VoxelTextureBundle,
+    override_dir: &Path,
+) -> usize {
+    if !override_dir.is_dir() {
+        return 0;
+    }
+    let mut overridden = 0usize;
+    for layer in 0..tile::LAYER_COUNT {
+        let slug = tile::tile_slug(layer as u16);
+        if !is_safe_tile_slug(slug) {
+            continue;
+        }
+        let rel = PathBuf::from(format!("{slug}.png"));
+        let Some(safe_path) = validate_override_path(override_dir, &rel) else {
+            continue;
+        };
+        let Some(rgba16) = decode_and_scale_override_png(&safe_path) else {
+            tracing::warn!(
+                "Skipping invalid or oversized texture override: {}",
+                safe_path.display()
+            );
+            continue;
+        };
+        let mips = build_albedo_mip_chain(rgba16, is_alpha_cutout_layer(layer));
+        upload_albedo_layer_mips(queue, &bundle.albedo_texture, layer, &mips);
+        overridden += 1;
+    }
+    overridden
 }
 
 /// Crea ambos `Texture2DArray` (`16×16×83`, 5 mipmaps: Albedo sRGB + PBR lineal) y el sampler
@@ -1893,10 +2826,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_83_layers_generate_complete_5_level_albedo_and_pbr_mips() {
+    fn all_122_layers_generate_complete_5_level_albedo_and_pbr_mips() {
+        assert_eq!(tile::LAYER_COUNT, 122);
+        let atlas = generate_full_atlas();
+        assert_eq!(atlas.layer_count(), 122);
         let expected_sizes = [16u32, 8, 4, 2, 1];
         for layer in 0..tile::LAYER_COUNT {
-            let (albedo_mips, pbr_mips) = generate_layer_mips(layer);
+            let albedo_mips = &atlas.albedo_mips[layer as usize];
+            let pbr_mips = &atlas.pbr_mips[layer as usize];
             assert_eq!(albedo_mips.len(), MIP_LEVELS as usize);
             assert_eq!(pbr_mips.len(), MIP_LEVELS as usize);
             for (i, &dim) in expected_sizes.iter().enumerate() {
@@ -1909,6 +2846,145 @@ mod tests {
                 assert_eq!(pbr_mips[i].len(), expected_bytes, "layer {layer} pbr mip {i}");
             }
         }
+
+        // Verify translucent glass & portal layers carry non-opaque interior alpha
+        for layer in [
+            tile::GLASS,
+            tile::STAINED_GLASS_CYAN,
+            tile::STAINED_GLASS_AMBER,
+            tile::STAINED_GLASS_VIOLET,
+            tile::PORTAL_AETHER_CORE,
+            tile::PORTAL_UMBRA_CORE,
+        ] {
+            let min_alpha = atlas.albedo_mips[layer as usize][0]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|px| px[3])
+                .min()
+                .unwrap_or(255);
+            assert!(
+                min_alpha < 210,
+                "translucent layer {layer} must have translucent interior alpha, min={min_alpha}"
+            );
+        }
+
+        // Verify new v4 emissive layers have strong emissive masks
+        for layer in [
+            tile::TORCH_EMISSIVE,
+            tile::BRAZIER_TOP,
+            tile::BRAZIER_SIDE,
+            tile::CAMPFIRE_TOP,
+            tile::CAMPFIRE_SIDE,
+            tile::GLOW_RUNE_GOLD,
+            tile::GLOW_RUNE_CYAN,
+            tile::UMBRA_CRYSTAL,
+            tile::PORTAL_AETHER_CORE,
+            tile::PORTAL_UMBRA_CORE,
+        ] {
+            let max_em = atlas.pbr_mips[layer as usize][0]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|px| px[2])
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_em >= 180,
+                "v4 emissive layer {layer} should emit light, max_em={max_em}"
+            );
+        }
+
+        // Verify Umbra moss has subtle bioluminescent emissive veins
+        let moss_em = atlas.pbr_mips[tile::UMBRA_MOSS as usize][0]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[2])
+            .max()
+            .unwrap_or(0);
+        assert!(moss_em >= 60, "umbra_moss should have bioluminescent veins, got {moss_em}");
+    }
+
+    #[test]
+    fn external_texture_override_loads_valid_png_and_blocks_traversal_and_oversize() {
+        let base = std::env::temp_dir().join(format!(
+            "vox_tex_override_sec_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let override_dir = base.join("pack_textures");
+        std::fs::create_dir_all(&override_dir).expect("create override dir");
+
+        // Place a secret PNG outside override_dir to verify path traversal is strictly blocked
+        let secret_png = base.join("stone.png");
+        let solid_red_16 = [255u8, 0, 0, 255].repeat(16 * 16);
+        crate::write_rgba8_png(&secret_png, 16, 16, &solid_red_16).expect("write outside png");
+
+        assert!(
+            validate_override_path(&override_dir, Path::new("../stone.png")).is_none(),
+            "parent traversal must be rejected"
+        );
+        assert!(
+            validate_override_path(&override_dir, Path::new("..\\stone.png")).is_none(),
+            "backslash traversal must be rejected"
+        );
+        assert!(
+            validate_override_path(&override_dir, &secret_png).is_none(),
+            "absolute path must be rejected"
+        );
+
+        // 1. Valid 16×16 override for stone.png (solid vivid green)
+        let solid_green_16 = [16u8, 240, 32, 255].repeat(16 * 16);
+        crate::write_rgba8_png(override_dir.join("stone.png"), 16, 16, &solid_green_16)
+            .expect("write stone override");
+
+        // 2. Valid 32×32 override for oak_planks.png (scaled cleanly down to 16×16!)
+        let solid_blue_32 = [20u8, 40, 250, 255].repeat(32 * 32);
+        crate::write_rgba8_png(override_dir.join("oak_planks.png"), 32, 32, &solid_blue_32)
+            .expect("write oak_planks 32x32 override");
+
+        // 3. Oversized dimensions (> 256×256) for dirt.png -> must be rejected
+        let huge_300 = [200u8, 100, 50, 255].repeat(300 * 300);
+        crate::write_rgba8_png(override_dir.join("dirt.png"), 300, 300, &huge_300)
+            .expect("write huge 300x300 png");
+
+        // 4. Oversized file (> 256 KB) for sand.png -> must be rejected
+        let oversized_bytes = vec![0xABu8; (MAX_OVERRIDE_FILE_BYTES as usize) + 1024];
+        std::fs::write(override_dir.join("sand.png"), oversized_bytes)
+            .expect("write >256KB file");
+
+        // 5. Corrupt PNG for granite.png -> must be rejected safely
+        std::fs::write(override_dir.join("granite.png"), b"not a real png").expect("write corrupt");
+
+        let mut atlas = generate_full_atlas();
+        let orig_dirt = atlas.albedo_mips[tile::DIRT as usize][0].clone();
+        let orig_sand = atlas.albedo_mips[tile::SAND as usize][0].clone();
+        let orig_granite = atlas.albedo_mips[tile::GRANITE as usize][0].clone();
+
+        let applied = load_texture_overrides(&mut atlas, &override_dir);
+        assert_eq!(applied, 2, "only stone.png and oak_planks.png should apply");
+
+        // Verify stone.png replaced mip 0 and regenerated mip 4 (1×1)
+        assert_eq!(&atlas.albedo_mips[tile::STONE as usize][0][0..4], &[16, 240, 32, 255]);
+        assert_eq!(&atlas.albedo_mips[tile::STONE as usize][4][0..4], &[16, 240, 32, 255]);
+
+        // Verify 32×32 oak_planks.png downscaled cleanly into 16×16 and mip 4
+        assert_eq!(
+            atlas.albedo_mips[tile::OAK_PLANKS as usize][0].len(),
+            (TILE_SIZE * TILE_SIZE * 4) as usize
+        );
+        assert_eq!(
+            &atlas.albedo_mips[tile::OAK_PLANKS as usize][0][0..4],
+            &[20, 40, 250, 255]
+        );
+
+        // Verify rejected overrides left original procedural textures untouched
+        assert_eq!(atlas.albedo_mips[tile::DIRT as usize][0], orig_dirt);
+        assert_eq!(atlas.albedo_mips[tile::SAND as usize][0], orig_sand);
+        assert_eq!(atlas.albedo_mips[tile::GRANITE as usize][0], orig_granite);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

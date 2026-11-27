@@ -5,9 +5,11 @@ use egui::{
     Align2, Color32, ColorImage, CornerRadius, FontId, Margin, Painter, Pos2, Rect, Response,
     Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, TextureWrapMode, Ui, Vec2,
 };
-use vox_core::{BiomeId, GraphicsPreset};
+use vox_core::{BiomeId, DimensionId, GraphicsPreset};
 use vox_ui::paint_voxel_icon;
-use vox_ui::theme::biome_signature_voxel;
+use vox_ui::theme::{
+    biome_signature_voxel, dimension_accent_color, dimension_signature_voxel, dimension_subtitle_es,
+};
 
 /// Resolución nativa del lienzo pictórico hero (`640×380`).
 pub const HERO_ART_WIDTH: usize = 640;
@@ -488,6 +490,7 @@ pub fn world_selector_chip(
     art: &LauncherArt,
     world_name: &str,
     start_biome: Option<BiomeId>,
+    start_dimension: DimensionId,
     width: f32,
 ) -> Response {
     let ctx = ui.ctx().clone();
@@ -536,7 +539,14 @@ pub fn world_selector_chip(
         StrokeKind::Inside,
     );
     let icon_inner = icon_box.shrink(3.5);
-    if let Some(biome) = start_biome {
+    if start_dimension != DimensionId::Overworld {
+        paint_voxel_icon(
+            &ctx,
+            p,
+            icon_inner,
+            dimension_signature_voxel(start_dimension),
+        );
+    } else if let Some(biome) = start_biome {
         paint_voxel_icon(&ctx, p, icon_inner, biome_signature_voxel(biome));
     } else {
         p.image(
@@ -558,22 +568,31 @@ pub fn world_selector_chip(
         MeadowPalette::CREAM_TEXT,
     );
 
-    let sub_text = if let Some(b) = start_biome {
+    let sub_text = if start_dimension != DimensionId::Overworld {
+        format!(
+            "{} · {}",
+            start_dimension.display_name(),
+            dimension_subtitle_es(start_dimension)
+        )
+    } else if let Some(b) = start_biome {
         b.display_name().to_string()
     } else {
-        "Pradera natural".to_string()
+        "Overworld · Pradera".to_string()
     };
     let sub_clipped = truncate_for_width(p, &sub_text, FontId::proportional(11.5), max_text_w);
+    let sub_col = if start_dimension != DimensionId::Overworld {
+        dimension_accent_color(start_dimension)
+    } else if hovered {
+        MeadowPalette::MOSS_TEXT
+    } else {
+        MeadowPalette::MUTED_EARTH
+    };
     p.text(
         Pos2::new(text_x, draw.center().y + 10.0),
         Align2::LEFT_CENTER,
         sub_clipped,
         FontId::proportional(11.5),
-        if hovered {
-            MeadowPalette::MOSS_TEXT
-        } else {
-            MeadowPalette::MUTED_EARTH
-        },
+        sub_col,
     );
 
     let chev_x = draw.max.x - 14.0;
@@ -601,28 +620,100 @@ pub fn world_selector_chip(
     resp.on_hover_text("Cambiar o crear mundo en Mundos")
 }
 
-/// Selector limpio de 3 botones de calidad (`Rápido` | `Equilibrado` | `Cinematográfico`)
-/// mapeado a `Low` / `Medium` / `High` (manteniendo `Ultra`/`Extreme` en `Ajustes`).
+/// Píldoras táctiles para elegir la Dimensión inicial (`Overworld` | `Aetherium` | `Umbra`)
+/// en 1 clic desde `Jugar` o `Mundos`.
+pub fn dimension_pill_selector(ui: &mut Ui, current: DimensionId) -> Option<DimensionId> {
+    let ctx = ui.ctx().clone();
+    let mut picked = None;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for dim in DimensionId::ALL {
+            let selected = current == dim;
+            let accent = dimension_accent_color(dim);
+            let font = FontId::proportional(12.2);
+            let label = dim.display_name();
+            let text_w = ui
+                .painter()
+                .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
+                .size()
+                .x;
+            let size = Vec2::new((text_w + 34.0).max(86.0), 26.0);
+            let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let hovered = resp.hovered();
+
+            let p = ui.painter();
+            let (fill, stroke, text_col) = if selected {
+                (
+                    Color32::from_rgba_unmultiplied(46, 54, 42, 235),
+                    Stroke::new(1.3_f32, accent),
+                    Color32::WHITE,
+                )
+            } else if hovered {
+                (
+                    Color32::from_rgb(66, 52, 38),
+                    Stroke::new(1.0_f32, MeadowPalette::SUN_GOLD),
+                    MeadowPalette::CREAM_TEXT,
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(32, 26, 20, 215),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(110, 90, 68, 120)),
+                    MeadowPalette::PARCHMENT_TEXT,
+                )
+            };
+
+            p.rect_filled(rect, CornerRadius::same(5), fill);
+            p.rect_stroke(rect, CornerRadius::same(5), stroke, StrokeKind::Inside);
+
+            let icon_rect = Rect::from_center_size(
+                Pos2::new(rect.min.x + 14.0, rect.center().y),
+                Vec2::splat(16.0),
+            );
+            paint_voxel_icon(&ctx, p, icon_rect, dimension_signature_voxel(dim));
+
+            p.text(
+                Pos2::new(icon_rect.max.x + 5.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                font,
+                text_col,
+            );
+
+            let tip = format!("{} — {}", dim.display_name(), dimension_subtitle_es(dim));
+            if resp.on_hover_text(tip).clicked() {
+                picked = Some(dim);
+            }
+        }
+    });
+
+    picked
+}
+
+/// Selector limpio de 3 botones de calidad (`Fluido` | `Equilibrado` | `Épico`)
+/// mapeado a `Low` / `High` / `Ultra` (manteniendo `Medium`/`Extreme` en `Ajustes`).
 pub fn quality_segment_selector(ui: &mut Ui, current: GraphicsPreset) -> Option<GraphicsPreset> {
     const OPTIONS: [(GraphicsPreset, &str, &str); 3] = [
         (
             GraphicsPreset::Low,
-            "Rápido",
-            "Máximos FPS en cualquier portátil o GPU integrada (sin RTGI ni sombras DDA).",
-        ),
-        (
-            GraphicsPreset::Medium,
-            "Equilibrado",
-            "Gran fluidez con 2x MSAA, sombras solares DDA e iluminación global ligera.",
+            "Fluido",
+            "Low — Máximos FPS en cualquier portátil o GPU integrada (sin RTGI ni sombras DDA).",
         ),
         (
             GraphicsPreset::High,
-            "Cinematográfico",
-            "Visual completo: 4x MSAA, sombras DDA, Probe RTGI de 2 rebotes y agua cristalina.",
+            "Equilibrado",
+            "High — 4x MSAA, sombras solares DDA, Probe RTGI de 2 rebotes y agua cristalina.",
+        ),
+        (
+            GraphicsPreset::Ultra,
+            "Épico",
+            "Ultra — Máximo detalle con distancia extendida, God-Rays volumétricos y Bloom.",
         ),
     ];
 
-    let is_custom_high = matches!(current, GraphicsPreset::Ultra | GraphicsPreset::Extreme);
+    let is_medium = current == GraphicsPreset::Medium;
+    let is_extreme = current == GraphicsPreset::Extreme;
     let mut picked = None;
 
     ui.vertical(|ui| {
@@ -633,11 +724,11 @@ pub fn quality_segment_selector(ui: &mut Ui, current: GraphicsPreset) -> Option<
                     .size(11.5)
                     .color(MeadowPalette::PARCHMENT_TEXT),
             );
-            if is_custom_high {
-                let badge_lbl = match current {
-                    GraphicsPreset::Ultra => "Ultra (Ajustes)",
-                    GraphicsPreset::Extreme => "Extremo (Ajustes)",
-                    _ => "",
+            if is_medium || is_extreme {
+                let badge_lbl = if is_medium {
+                    "Medio (Ajustes)"
+                } else {
+                    "Extremo (Ajustes)"
                 };
                 ui.label(
                     egui::RichText::new(format!("•  {badge_lbl}"))
@@ -661,13 +752,16 @@ pub fn quality_segment_selector(ui: &mut Ui, current: GraphicsPreset) -> Option<
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (preset, label, tip) in OPTIONS {
-                    let selected =
-                        current == preset || (is_custom_high && preset == GraphicsPreset::High);
+                    let selected = current == preset
+                        || (is_medium && preset == GraphicsPreset::High)
+                        || (is_extreme && preset == GraphicsPreset::Ultra);
+                    let custom_sub = (is_medium && preset == GraphicsPreset::High)
+                        || (is_extreme && preset == GraphicsPreset::Ultra);
                     let font = FontId::proportional(13.0);
                     let btn_w = match preset {
-                        GraphicsPreset::Low => 82.0,
-                        GraphicsPreset::Medium => 98.0,
-                        _ => 122.0,
+                        GraphicsPreset::Low => 86.0,
+                        GraphicsPreset::High => 112.0,
+                        _ => 94.0,
                     };
                     let (rect, resp) =
                         ui.allocate_exact_size(Vec2::new(btn_w, 32.0), Sense::click());
@@ -679,7 +773,7 @@ pub fn quality_segment_selector(ui: &mut Ui, current: GraphicsPreset) -> Option<
                             MeadowPalette::MOSS_DARK_BG,
                             Stroke::new(
                                 1.2_f32,
-                                if is_custom_high && preset == GraphicsPreset::High {
+                                if custom_sub {
                                     MeadowPalette::SUN_GOLD
                                 } else {
                                     MeadowPalette::GRASS_BRIGHT

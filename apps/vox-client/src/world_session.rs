@@ -1,18 +1,18 @@
-//! Sesión de mundo de `vox-client` (arquitectura 100% asíncrona sin bloqueos en hilo principal):
-//! - Mundo vertical monumental **576 m (`Y = -256 .. +320`, `cy = -4..=4`, 9 capas `64³`)** con
-//!   ventana vertical 3D dinámica en `ChunkStreamer` (0 overhead en superficie) y omisión rápida de chunks vacíos
+//! Sesión de mundo de `vox-client` (arquitectura v4 100% asíncrona multi-dimensión):
+//! - **3 Dimensiones jugables**:
+//!   - **Overworld**: `576 m` (`Y = -256..+320`, `cy = -4..=4`), 24 biomas, Ciudadela Gótica,
+//!     Puesto del Explorador y Santuarios de Portal (Aetherium y Umbra)
+//!   - **Aetherium**: `320 m` (`Y = -64..+256`, `cy = -1..=3`), islas flotantes, cascadas celestes,
+//!     mar de nubes y Templo del Sol Dorado con Portal de Retorno
+//!   - **Umbra**: `320 m` (`Y = -128..+192`, `cy = -2..=2`), catedral volcánica abovedada, ríos de
+//!     magma, cristales bioluminiscentes y Santuario de Obsidiana con Portal de Retorno
 //! - Almacenamiento Copy-on-Write en `HashMap<ChunkPos, Arc<Chunk64>>` (`Arc::make_mut` al editar)
-//! - Caché O(1) de deltas `.voxc` en disco (cero syscalls de sistema de archivos durante streaming)
-//! - **Mesh Worker Pool asíncrono de 3 niveles (Full / LOD2 / LOD4)** (`rayon` + `crossbeam_channel` +
-//!   `MesherScratch` thread-local) con cancelación por `epoch` / `revision`:
-//!   - Anillo interior (`dist <= 4` en High+, `<= 2` en Low): `mesh_chunk` completo (opaque + foliage + **flora 3D** + water)
-//!   - Anillo medio (`dist 5..=7` en High+, `3..=5` en Low): `mesh_chunk_lod2` (greedy 2× rápido)
-//!   - Anillo horizonte (`dist >= 8` hasta `render_distance + 4`, vistas de **1.2–2.2+ km**): `mesh_chunk_lod4` (mega-horizonte 4×)
-//! - **GPU Brickmap Builder asíncrono** en hilo dedicado (`vox-brickmap`): clona únicamente handles
-//!   `Arc<Chunk64>` (~5 µs en hilo principal), se desliza verticalmente por todo `[-256, 320]` con
-//!   `BRICKMAP_H = 24` (192 m de altura RT), y se **omite al 100%** cuando `rt_sun_shadows == false && probe_gi_enabled == false`
-//! - **Presupuesto estricto de subida a GPU por frame** (`<= 1.5 ms` o máximo `4` chunks/frame)
-//! - Ediciones en vivo del jugador instantáneas (`<1 ms`) con `MesherScratch` reutilizable
+//! - Persistencia empaquetada `16×16` `.voxr` (`VOXREG02` + CRC32 + LZ4 acotado) por dimensión con
+//!   caché O(1) de posiciones guardadas y respaldo transparente de deltas `.voxc` heredados
+//! - **Mesh Worker Pool asíncrono de 3 niveles (Full / LOD2 / LOD4)** incluyendo stream `translucent`
+//!   (cristales, vitrales y núcleos de portales) con cancelación por `epoch` / `revision`
+//! - **GPU Brickmap Builder asíncrono** en hilo dedicado (`vox-brickmap`) adaptado al rango Y de
+//!   cada dimensión, omitido al 100% en modo universal `Low`
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use glam::Vec3;
 use rayon::prelude::*;
-use vox_core::{BiomeId, ChunkPos, WorldPos};
+use vox_core::{BiomeId, ChunkPos, DimensionId, WeatherKind, WorldPos};
 use vox_physics::{PlayerController, VoxelQuery};
 use vox_render::renderer::VoxRenderer;
 use vox_storage::{WorldMetadata, WorldStorage};
@@ -35,8 +35,11 @@ use vox_voxel::{
 };
 use vox_worldgen::{
     BEDROCK_CEILING_Y, BaselineGenerator, ChunkStreamer, SEA_LEVEL, StreamerConfig,
-    WORLD_MAX_CHUNK_Y, WORLD_MAX_Y, WORLD_MIN_CHUNK_Y, WORLD_MIN_Y, WorldGenerator, locate_biome,
+    WORLD_MAX_CHUNK_Y, WORLD_MAX_Y,
+    aetherium::{AETHERIUM_MAX_Y, AETHERIUM_MIN_Y, AETHERIUM_SUN_TEMPLE_POS},
+    find_dimension_spawn, locate_biome,
     structures::SPAWN_CITADEL_POS,
+    umbra::{UMBRA_BEDROCK_TOP_Y, UMBRA_LAVA_LEVEL, UMBRA_MAX_Y, UMBRA_RETURN_PORTAL_POS},
 };
 
 /// Distancia horizontal (en bloques) antes de recentrar el GPU Brickmap alrededor del jugador.
@@ -67,8 +70,7 @@ pub const MAX_GPU_UPLOAD_BUDGET: Duration = Duration::from_micros(1_500);
 const MAX_MESH_IN_FLIGHT: usize = 32;
 /// Límite de mallas listas esperando subida a GPU para aplicar contrapresión limpia.
 const MAX_READY_MESHES: usize = 64;
-/// Máximo de chunks recién generados drenados desde `ChunkStreamer` por frame (solo inserción en RAM;
-/// chunks de cielo `cy=2..=4` vacíos tardan <1 µs y se omiten del meshing).
+/// Máximo de chunks recién generados drenados desde `ChunkStreamer` por frame.
 const STREAMER_DRAIN_PER_FRAME: usize = 16;
 
 /// Coordenada horizontal por defecto del punto de spawn mirando el valle y la Ciudadela Gótica (`[72, -56]`).
@@ -79,10 +81,17 @@ thread_local! {
     static WORKER_MESHER_SCRATCH: RefCell<MesherScratch> = RefCell::new(MesherScratch::new());
 }
 
-/// Nivel de detalle geométrico de un chunk en el sistema 3-tier de Vox v3.
+/// Métricas CPU en microsegundos devueltas por `WorldSession::tick_streaming` para el HUD F3.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamingTimings {
+    pub chunk_stream_us: u32,
+    pub brickmap_us: u32,
+}
+
+/// Nivel de detalle geométrico de un chunk en el sistema 3-tier de Vox v4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkLod {
-    /// Detalle completo `1×1×1` (opaco + follaje + flora cruzada 3D + agua).
+    /// Detalle completo `1×1×1` (opaco + follaje + flora cruzada 3D + agua + translúcido).
     Full,
     /// Horizonte medio `2×2×2` greedy rápido.
     Lod2,
@@ -127,7 +136,6 @@ impl AsyncMeshPool {
         let avail = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        // Amigable con CPUs pequeñas de portátiles (1-2 hilos) y veloz en CPUs de escritorio (4-6 hilos).
         let threads = match avail {
             0..=3 => 1,
             4..=6 => 2,
@@ -207,7 +215,6 @@ impl AsyncMeshPool {
 }
 
 /// Constructor asíncrono de `GpuBrickmapVolume` en un hilo dedicado (`vox-brickmap`) sobre `crossbeam_channel`.
-/// Al hacer `Drop`, el cierre de `job_tx` finaliza el hilo limpiamente sin fugas.
 struct AsyncBrickmapBuilder {
     job_tx: Sender<BrickmapJob>,
     done_rx: Receiver<CompletedBrickmap>,
@@ -275,9 +282,11 @@ impl AsyncBrickmapBuilder {
 pub struct WorldSession {
     pub world_name: String,
     pub seed: u64,
+    pub active_dimension: DimensionId,
     pub storage: WorldStorage,
     use_saved_deltas: bool,
     saved_delta_positions: HashSet<ChunkPos>,
+    dirty_chunks: HashSet<ChunkPos>,
     pub generator: Arc<BaselineGenerator>,
     pub streamer: ChunkStreamer,
     pub chunks: HashMap<ChunkPos, Arc<Chunk64>>,
@@ -314,10 +323,7 @@ impl VoxelQuery for WorldSession {
 }
 
 impl WorldSession {
-    /// Abre almacenamiento, crea el generador + `ChunkStreamer` (`Y = -256..+320`, ventana 3D dinámica),
-    /// genera el núcleo síncrono (`sync_core_radius = 2`) en paralelo y aplica los deltas guardados en disco.
-    /// Si `brickmap_enabled == false`, omite completamente la construcción del GPU Brickmap
-    /// para ahorrar CPU y VRAM en modo universal `Low` (1,000+ FPS).
+    /// Abre almacenamiento, crea el generador + `ChunkStreamer` en Overworld y genera el núcleo síncrono.
     #[allow(dead_code)]
     pub fn open_and_boot(
         saves_dir: &Path,
@@ -328,10 +334,11 @@ impl WorldSession {
         use_saved_deltas: bool,
         brickmap_enabled: bool,
     ) -> Result<Self, String> {
-        Self::open_and_boot_at(
+        Self::open_and_boot_in_dimension(
             saves_dir,
             world_name,
             seed,
+            DimensionId::Overworld,
             render_distance_chunks,
             initial_focus_xz,
             None,
@@ -340,9 +347,8 @@ impl WorldSession {
         )
     }
 
-    /// Variante de arranque con altura inicial opcional `initial_focus_y` (p. ej. partida guardada en
-    /// cavernas abisales a `y = -112` o cumbres alpinas a `y = 240`).
-    #[allow(clippy::too_many_arguments)]
+    /// Variante de arranque con altura inicial opcional en Overworld.
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn open_and_boot_at(
         saves_dir: &Path,
         world_name: &str,
@@ -353,44 +359,71 @@ impl WorldSession {
         use_saved_deltas: bool,
         brickmap_enabled: bool,
     ) -> Result<Self, String> {
+        Self::open_and_boot_in_dimension(
+            saves_dir,
+            world_name,
+            seed,
+            DimensionId::Overworld,
+            render_distance_chunks,
+            initial_focus_xz,
+            initial_focus_y,
+            use_saved_deltas,
+            brickmap_enabled,
+        )
+    }
+
+    /// Variante completa v4 de arranque en cualquier `DimensionId` (`Overworld`, `Aetherium`, `Umbra`),
+    /// leyendo regiones `.voxr` (y deltas `.voxc` heredados en Overworld) sin syscalls por chunk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_and_boot_in_dimension(
+        saves_dir: &Path,
+        world_name: &str,
+        seed: u64,
+        active_dimension: DimensionId,
+        render_distance_chunks: u32,
+        initial_focus_xz: [f32; 2],
+        initial_focus_y: Option<f32>,
+        use_saved_deltas: bool,
+        brickmap_enabled: bool,
+    ) -> Result<Self, String> {
         let storage = WorldStorage::open(saves_dir, world_name)
             .map_err(|e| format!("No se pudo abrir almacenamiento de mundo '{world_name}': {e}"))?;
 
         let saved_delta_positions: HashSet<ChunkPos> = if use_saved_deltas {
-            storage
-                .list_saved_chunk_positions()
-                .unwrap_or_default()
-                .into_iter()
-                .collect()
+            list_saved_positions_for_dimension(&storage, active_dimension)
         } else {
             HashSet::new()
         };
 
         let generator = Arc::new(BaselineGenerator::new(seed));
         let rd = render_distance_chunks.clamp(4, 14) as i32;
+        let (min_cy, max_cy) = active_dimension.chunk_y_range();
         let streamer_cfg = StreamerConfig {
             sync_core_radius: 2,
             render_distance_chunks: rd,
             lod4_extra_chunks: lod4_extra_chunks_for(rd),
-            min_chunk_y: WORLD_MIN_CHUNK_Y,
-            max_chunk_y: WORLD_MAX_CHUNK_Y,
+            min_chunk_y: min_cy,
+            max_chunk_y: max_cy,
             max_in_flight: 32,
             frustum_bonus: 3.5,
             unload_margin: 2,
             worker_threads: 0,
         };
         let mut streamer = ChunkStreamer::new(generator.clone(), streamer_cfg);
+        streamer.set_dimension(active_dimension);
 
-        // Posición heroica de spawn mirando sobre el valle, río y la Ciudadela Gótica ("The Lift")
         let (default_spawn_feet, default_spawn_yaw, default_spawn_pitch) =
-            compute_monolith_vista_spawn(&generator);
+            compute_spawn_for_dimension(&generator, active_dimension);
 
-        let focus_y = initial_focus_y.unwrap_or_else(|| {
-            generator.spawn_height(
-                initial_focus_xz[0].round() as i64,
-                initial_focus_xz[1].round() as i64,
-            ) as f32
-                + 2.0
+        let focus_y = initial_focus_y.unwrap_or_else(|| match active_dimension {
+            DimensionId::Overworld => {
+                generator.spawn_height(
+                    initial_focus_xz[0].round() as i64,
+                    initial_focus_xz[1].round() as i64,
+                ) as f32
+                    + 2.0
+            }
+            DimensionId::Aetherium | DimensionId::Umbra => default_spawn_feet.y + 1.6,
         });
         let boot_focus = Vec3::new(initial_focus_xz[0], focus_y, initial_focus_xz[1]);
         let core_chunks = streamer.generate_sync_core(boot_focus);
@@ -401,7 +434,7 @@ impl WorldSession {
         for chunk in core_chunks {
             let pos = chunk.pos;
             let final_chunk = if use_saved_deltas && saved_delta_positions.contains(&pos) {
-                overlay_saved_delta(&storage, chunk)
+                overlay_saved_chunk_in_dimension(&storage, active_dimension, chunk)
             } else {
                 chunk
             };
@@ -412,7 +445,7 @@ impl WorldSession {
             }
         }
 
-        let bm_cy = compute_brickmap_center_y(focus_y);
+        let bm_cy = compute_brickmap_center_y_in_dimension(focus_y, active_dimension);
         let brickmap_center = Vec3::new(initial_focus_xz[0], bm_cy as f32, initial_focus_xz[1]);
         let brickmap_center_i32 = [
             brickmap_center.x.round() as i32,
@@ -434,9 +467,11 @@ impl WorldSession {
         Ok(Self {
             world_name: world_name.to_string(),
             seed,
+            active_dimension,
             storage,
             use_saved_deltas,
             saved_delta_positions,
+            dirty_chunks: HashSet::new(),
             generator,
             streamer,
             chunks,
@@ -469,6 +504,7 @@ impl WorldSession {
     /// Sube el núcleo inicial ya generado, el GPU Brickmap (solo si está activo) y las nubes macro al renderer.
     pub fn upload_initial_to_renderer(&mut self, renderer: &mut VoxRenderer, focus_pos: Vec3) {
         let upload_start = Instant::now();
+        renderer.set_dimension(self.active_dimension);
         let coords: Vec<ChunkPos> = self.mesh_queue.drain().collect();
         self.mesh_and_upload_batch_sync(&coords, focus_pos, renderer);
         if self.brickmap_enabled {
@@ -478,7 +514,8 @@ impl WorldSession {
 
         let (loaded, oq, fq, wq) = renderer.detailed_stats_summary();
         tracing::info!(
-            "Núcleo inicial subido en {:.2} ms | Chunks VRAM: {} | Quads opacos: {} | follaje+flora: {} | agua: {} | Brickmap: {}",
+            "Núcleo inicial ({}) subido en {:.2} ms | Chunks VRAM: {} | Quads opacos+translúcidos: {} | follaje+flora: {} | agua: {} | Brickmap: {}",
+            self.active_dimension.display_name(),
             upload_start.elapsed().as_secs_f64() * 1000.0,
             loaded,
             oq,
@@ -496,8 +533,142 @@ impl WorldSession {
         );
     }
 
+    /// Número de chunks modificados en memoria pendientes de volcar a regiones `.voxr`.
+    #[inline]
+    pub fn dirty_chunk_count(&self) -> usize {
+        self.dirty_chunks.len()
+    }
+
+    /// Vuelca en lote todos los chunks modificados de la dimensión actual a regiones empaquetadas
+    /// `16×16` `.voxr` (`save_chunks_batch_in_dimension`) de forma atómica.
+    pub fn flush_dirty_chunks(&mut self) -> Result<usize, String> {
+        if self.dirty_chunks.is_empty() {
+            return Ok(0);
+        }
+        let mut batch: Vec<(ChunkPos, &Chunk64)> = Vec::with_capacity(self.dirty_chunks.len());
+        for &pos in &self.dirty_chunks {
+            if let Some(chunk) = self.chunks.get(&pos) {
+                batch.push((pos, chunk.as_ref()));
+            }
+        }
+        let count = batch.len();
+        if count > 0 {
+            self.storage
+                .save_chunks_batch_in_dimension(self.active_dimension, &batch)
+                .map_err(|e| {
+                    format!(
+                        "Error guardando {} chunks en regiones .voxr de {}: {e}",
+                        count,
+                        self.active_dimension.slug()
+                    )
+                })?;
+        }
+        self.dirty_chunks.clear();
+        Ok(count)
+    }
+
+    /// Cambia la dimensión activa (`Overworld` ↔ `Aetherium` ↔ `Umbra`) de forma limpia y sin fugas:
+    /// 1. Vuelca todos los chunks modificados de la dimensión saliente a regiones `.voxr`.
+    /// 2. Incrementa `epoch` y `brickmap_gen` para descartar tareas obsoletas en segundo plano.
+    /// 3. Limpia mapas de chunks/mallas y llama `renderer.clear_world_chunks()` + `renderer.set_dimension(target_dim)`.
+    /// 4. Reconfigura `ChunkStreamer::set_dimension(target_dim)`, genera el núcleo síncrono del destino
+    ///    y devuelve `(spawn_feet, spawn_yaw, spawn_pitch)` seguro.
+    pub fn switch_dimension_world(
+        &mut self,
+        target_dim: DimensionId,
+        renderer: &mut VoxRenderer,
+    ) -> (Vec3, f32, f32) {
+        if let Err(err) = self.flush_dirty_chunks() {
+            tracing::warn!("{err}");
+        }
+
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.brickmap_gen.fetch_add(1, Ordering::AcqRel);
+        self.mesh_pool.drain_stale();
+        self.brickmap_builder.drain_stale();
+
+        self.active_dimension = target_dim;
+        self.streamer.set_dimension(target_dim);
+        self.saved_delta_positions = if self.use_saved_deltas {
+            list_saved_positions_for_dimension(&self.storage, target_dim)
+        } else {
+            HashSet::new()
+        };
+
+        self.chunks.clear();
+        self.uploaded_lods.clear();
+        self.mesh_queue.clear();
+        self.mesh_in_flight.clear();
+        self.ready_meshes.clear();
+        self.chunk_revisions.clear();
+        self.dirty_chunks.clear();
+        self.last_lod_scan_key = None;
+        self.brickmap_in_flight = false;
+        self.pending_brickmap_edits.clear();
+
+        renderer.clear_world_chunks();
+        renderer.set_dimension(target_dim);
+
+        let (spawn_feet, spawn_yaw, spawn_pitch) =
+            compute_spawn_for_dimension(&self.generator, target_dim);
+        self.default_spawn_feet = spawn_feet;
+        self.default_spawn_yaw = spawn_yaw;
+        self.default_spawn_pitch = spawn_pitch;
+
+        let core = self.streamer.generate_sync_core(spawn_feet);
+        let mut coords = Vec::with_capacity(core.len());
+        for chunk in core {
+            let pos = chunk.pos;
+            let final_chunk = if self.use_saved_deltas && self.saved_delta_positions.contains(&pos)
+            {
+                overlay_saved_chunk_in_dimension(&self.storage, target_dim, chunk)
+            } else {
+                chunk
+            };
+            let non_empty = final_chunk.non_empty_brick_count() > 0;
+            self.chunks.insert(pos, Arc::new(final_chunk));
+            if non_empty {
+                coords.push(pos);
+            }
+        }
+
+        self.mesh_and_upload_batch_force_full(&coords, renderer);
+        if self.brickmap_enabled {
+            self.rebuild_and_upload_brickmap(spawn_feet, renderer);
+            renderer.invalidate_all_probes();
+        }
+        self.upload_clouds_around(spawn_feet, renderer);
+
+        let safe_feet = match target_dim {
+            DimensionId::Overworld => self.find_safe_standing_pos(
+                spawn_feet.x.round() as i64,
+                spawn_feet.z.round() as i64,
+            ),
+            DimensionId::Aetherium | DimensionId::Umbra => spawn_feet,
+        };
+        self.default_spawn_feet = safe_feet;
+        (safe_feet, spawn_yaw, spawn_pitch)
+    }
+
+    /// Cambia la dimensión activa y carga síncronamente una vista panorámica 3-tier LOD para QA.
+    pub fn switch_dimension_for_qa(
+        &mut self,
+        target_dim: DimensionId,
+        focus: Vec3,
+        full_radius: i32,
+        lod2_radius: i32,
+        lod4_radius: i32,
+        renderer: &mut VoxRenderer,
+    ) {
+        self.dirty_chunks.clear();
+        self.active_dimension = target_dim;
+        self.streamer.set_dimension(target_dim);
+        renderer.clear_world_chunks();
+        renderer.set_dimension(target_dim);
+        self.reload_around_with_lod(focus, full_radius, lod2_radius, lod4_radius, renderer);
+    }
+
     /// Habilita o deshabilita el mantenimiento/subida del GPU Brickmap (`rt_sun_shadows || probe_gi_enabled`).
-    /// Cuando se desactiva, no se construye ni sube ningún Brickmap (0 CPU en segundo plano y ahorro total de VRAM).
     pub fn set_brickmap_enabled(&mut self, enabled: bool, focus_pos: Vec3) {
         if self.brickmap_enabled == enabled {
             return;
@@ -516,7 +687,7 @@ impl WorldSession {
             self.brickmap_builder.drain_stale();
             self.brickmap = GpuBrickmapVolume::empty([
                 focus_pos.x.round() as i32,
-                compute_brickmap_center_y(focus_pos.y),
+                compute_brickmap_center_y_in_dimension(focus_pos.y, self.active_dimension),
                 focus_pos.z.round() as i32,
             ]);
         }
@@ -528,7 +699,7 @@ impl WorldSession {
         self.brickmap_builder.drain_stale();
         self.brickmap_enabled = true;
         let cx = focus_pos.x.round() as i32;
-        let cy = compute_brickmap_center_y(focus_pos.y);
+        let cy = compute_brickmap_center_y_in_dimension(focus_pos.y, self.active_dimension);
         let cz = focus_pos.z.round() as i32;
         self.brickmap = build_brickmap_from_arcs([cx, cy, cz], &self.chunks);
         self.brickmap_center = Vec3::new(cx as f32, cy as f32, cz as f32);
@@ -567,27 +738,34 @@ impl WorldSession {
     /// Rango de niebla atmosférica sincronizado con el horizonte total (`render_distance + lod4_extra`).
     #[inline]
     pub fn fog_range(&self) -> (f32, f32) {
-        fog_range_for_radius(self.streamer.total_stream_radius())
+        let (start, end) = fog_range_for_radius(self.streamer.total_stream_radius());
+        match self.active_dimension {
+            DimensionId::Overworld => (start, end),
+            DimensionId::Aetherium => (start * 1.15, end * 1.20),
+            DimensionId::Umbra => (start * 0.42, end * 0.65),
+        }
     }
 
     /// Avanza el streaming asíncrono 3D de chunks, despacha meshing 3-tier (Full / LOD2 / LOD4) +
-    /// reconstrucción de GPU Brickmap completamente fuera del hilo principal y sube mallas listas
-    /// respetando un presupuesto estricto de `<= 1.5 ms` y máximo `upload_budget` chunks/frame.
+    /// reconstrucción de GPU Brickmap completamente fuera del hilo principal y devuelve tiempos CPU (µs).
     pub fn tick_streaming(
         &mut self,
         focus_pos: Vec3,
         camera_forward: Vec3,
         renderer: &mut VoxRenderer,
         upload_budget: usize,
-    ) {
-        let upload_start = Instant::now();
+    ) -> StreamingTimings {
+        let total_start = Instant::now();
+        let upload_start = total_start;
         let max_chunk_uploads = upload_budget.max(1);
         let current_epoch = self.epoch.load(Ordering::Acquire);
         let center_cx = (focus_pos.x.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
         let center_cz = (focus_pos.z.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
         let rd = self.render_distance();
+        let mut brickmap_us: u32 = 0;
 
-        // 1. Recibir GPU Brickmap recién construido en segundo plano (0.0 ms de CPU de construcción aquí!)
+        // 1. Recibir GPU Brickmap recién construido en segundo plano
+        let bm_recv_start = Instant::now();
         let mut uploaded_brickmap_this_frame = false;
         if self.brickmap_enabled {
             let current_bm_gen = self.brickmap_gen.load(Ordering::Acquire);
@@ -609,6 +787,7 @@ impl WorldSession {
         } else {
             self.brickmap_builder.drain_stale();
         }
+        brickmap_us = brickmap_us.saturating_add(bm_recv_start.elapsed().as_micros() as u32);
 
         // 2. Avanzar ChunkStreamer (generación de chunks 3D en segundo plano + descargas fuera de rango)
         let update = self
@@ -616,6 +795,18 @@ impl WorldSession {
             .update(focus_pos, camera_forward, STREAMER_DRAIN_PER_FRAME);
 
         for pos in update.unloaded {
+            if self.dirty_chunks.remove(&pos)
+                && let Some(chunk) = self.chunks.get(&pos)
+                && let Err(err) = self
+                    .storage
+                    .save_chunk_in_dimension(self.active_dimension, pos, chunk)
+            {
+                tracing::warn!(
+                    "Error guardando chunk {:?} ({}) antes de descargar: {err}",
+                    pos,
+                    self.active_dimension.slug()
+                );
+            }
             self.chunks.remove(&pos);
             self.uploaded_lods.remove(&pos);
             self.mesh_queue.remove(&pos);
@@ -631,7 +822,7 @@ impl WorldSession {
             let pos = chunk.pos;
             let final_chunk = if self.use_saved_deltas && self.saved_delta_positions.contains(&pos)
             {
-                overlay_saved_delta(&self.storage, chunk)
+                overlay_saved_chunk_in_dimension(&self.storage, self.active_dimension, chunk)
             } else {
                 chunk
             };
@@ -639,7 +830,6 @@ impl WorldSession {
             self.chunks.insert(pos, Arc::new(final_chunk));
             self.bump_chunk_revision(pos);
 
-            // Chunks completamente vacíos (p. ej. cielo cy=2..=4): 0 meshing, 0 remeshing de vecinos, 0 brickmap!
             if is_empty_chunk {
                 continue;
             }
@@ -657,12 +847,14 @@ impl WorldSession {
 
             self.mesh_queue.insert(pos);
 
-            // Re-meshear en segundo plano vecinos cardinales Full cercanos para sellar bordes sin costuras
             let full_radius = full_lod_radius_for(rd);
             if chebyshev_dist(pos, center_cx, center_cz) <= full_radius + 1 {
                 for neighbor in cardinal_neighbors(pos) {
                     if chebyshev_dist(neighbor, center_cx, center_cz) <= full_radius
-                        && self.chunks.get(&neighbor).is_some_and(|c| c.non_empty_brick_count() > 0)
+                        && self
+                            .chunks
+                            .get(&neighbor)
+                            .is_some_and(|c| c.non_empty_brick_count() > 0)
                         && self.chunk_has_or_pending_full_lod(neighbor)
                     {
                         self.mesh_queue.insert(neighbor);
@@ -671,7 +863,7 @@ impl WorldSession {
             }
         }
 
-        // 3. Detectar transiciones LOD (Full <-> LOD2 <-> LOD4) cuando el jugador cruza de chunk o cambia RD
+        // 3. Detectar transiciones LOD (Full <-> LOD2 <-> LOD4)
         let lod_key = (center_cx, center_cz, rd);
         if self.last_lod_scan_key != Some(lod_key) {
             self.last_lod_scan_key = Some(lod_key);
@@ -711,7 +903,7 @@ impl WorldSession {
             self.ready_meshes.insert(done.pos, done);
         }
 
-        // 5. Despachar nuevos trabajos de meshing al pool en segundo plano (snapshots Arc<Chunk64> ~2 µs)
+        // 5. Despachar nuevos trabajos de meshing al pool en segundo plano
         let fwd_xz = Vec3::new(camera_forward.x, 0.0, camera_forward.z);
         let fwd_dir = if fwd_xz.length_squared() > 1e-5 {
             fwd_xz.normalize()
@@ -738,7 +930,8 @@ impl WorldSession {
                 .collect();
 
             if candidates.len() > available_mesh_slots {
-                candidates.select_nth_unstable_by(available_mesh_slots, |a, b| a.0.total_cmp(&b.0));
+                candidates
+                    .select_nth_unstable_by(available_mesh_slots, |a, b| a.0.total_cmp(&b.0));
                 candidates.truncate(available_mesh_slots);
             }
             candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -771,9 +964,7 @@ impl WorldSession {
             }
         }
 
-        // 6. Subir mallas listas a GPU respetando estrictamente <= 1.5 ms y <= max_chunk_uploads.
-        //    En el frame exacto en que se sube un GPU Brickmap completado, diferir subidas de chunks
-        //    al siguiente frame para mantener p99 completamente plano.
+        // 6. Subir mallas listas a GPU (incluyendo `mesh.translucent` vía `upsert_chunk`)
         let mut uploaded_chunks_this_frame = 0usize;
         if !uploaded_brickmap_this_frame && !self.ready_meshes.is_empty() {
             let mut ready_order: Vec<(f32, ChunkPos)> = self
@@ -801,7 +992,6 @@ impl WorldSession {
                     renderer.upsert_chunk(pos, &done.mesh);
                     self.uploaded_lods.insert(pos, done.lod);
                     uploaded_chunks_this_frame += 1;
-                    // Si el jugador voló más cerca mientras estaba en cola, programar mejora de LOD
                     if should_transition_lod(done.lod, pos, center_cx, center_cz, rd) {
                         self.mesh_queue.insert(pos);
                     }
@@ -809,12 +999,13 @@ impl WorldSession {
             }
         }
 
-        // 7. Disparar reconstrucción ASÍNCRONA de GPU Brickmap (horizontal + vertical en [-256, 320])
-        //    únicamente si RT Shadows o Probe RTGI están activos (0 CPU/VRAM en modo Low!).
+        // 7. Disparar reconstrucción ASÍNCRONA de GPU Brickmap
+        let bm_kick_start = Instant::now();
         if self.brickmap_enabled {
             let dist_from_bm_xz = (focus_pos.x - self.brickmap_center.x)
                 .hypot(focus_pos.z - self.brickmap_center.z);
-            let desired_bm_cy = compute_brickmap_center_y(focus_pos.y) as f32;
+            let desired_bm_cy =
+                compute_brickmap_center_y_in_dimension(focus_pos.y, self.active_dimension) as f32;
             let dist_from_bm_y = (desired_bm_cy - self.brickmap_center.y).abs();
             let should_rebuild_bm = !self.brickmap_in_flight
                 && (dist_from_bm_xz > BRICKMAP_RECENTER_DIST
@@ -826,16 +1017,24 @@ impl WorldSession {
                 self.kick_async_brickmap_rebuild(focus_pos);
             }
         }
+        brickmap_us = brickmap_us.saturating_add(bm_kick_start.elapsed().as_micros() as u32);
 
-        // 8. Recentrar nubes macro si el jugador viajó lejos (nunca en el mismo frame que un brickmap o chunks)
+        // 8. Recentrar nubes macro si el jugador viajó lejos
         let dist_from_clouds =
             (focus_pos.x - self.cloud_center.x).hypot(focus_pos.z - self.cloud_center.z);
-        if dist_from_clouds > CLOUD_RECENTER_DIST
+        if self.active_dimension != DimensionId::Umbra
+            && dist_from_clouds > CLOUD_RECENTER_DIST
             && !uploaded_brickmap_this_frame
             && uploaded_chunks_this_frame == 0
             && upload_start.elapsed() < MAX_GPU_UPLOAD_BUDGET
         {
             self.upload_clouds_around(focus_pos, renderer);
+        }
+
+        let total_us = total_start.elapsed().as_micros() as u32;
+        StreamingTimings {
+            chunk_stream_us: total_us.saturating_sub(brickmap_us),
+            brickmap_us,
         }
     }
 
@@ -844,7 +1043,7 @@ impl WorldSession {
         self.brickmap_gen.fetch_add(1, Ordering::AcqRel);
         self.brickmap_builder.drain_stale();
         let cx = focus_pos.x.round() as i32;
-        let cy = compute_brickmap_center_y(focus_pos.y);
+        let cy = compute_brickmap_center_y_in_dimension(focus_pos.y, self.active_dimension);
         let cz = focus_pos.z.round() as i32;
         self.brickmap = build_brickmap_from_arcs([cx, cy, cz], &self.chunks);
         self.brickmap_center = Vec3::new(cx as f32, cy as f32, cz as f32);
@@ -855,11 +1054,10 @@ impl WorldSession {
         renderer.upload_brickmap_volume(&self.brickmap);
     }
 
-    /// Clona únicamente los handles `Arc<Chunk64>` que intersectan el volumen `48×24×48` (~5 µs)
-    /// y delega `GpuBrickmapVolume::build_from_chunks` al hilo dedicado `vox-brickmap`.
+    /// Clona únicamente los handles `Arc<Chunk64>` que intersectan el volumen `48×24×48` (~5 µs).
     fn kick_async_brickmap_rebuild(&mut self, focus_pos: Vec3) {
         let cx = focus_pos.x.round() as i32;
-        let cy = compute_brickmap_center_y(focus_pos.y);
+        let cy = compute_brickmap_center_y_in_dimension(focus_pos.y, self.active_dimension);
         let cz = focus_pos.z.round() as i32;
         let center_world = [cx, cy, cz];
         let snapshot = collect_brickmap_chunk_arcs(center_world, &self.chunks);
@@ -877,12 +1075,8 @@ impl WorldSession {
         });
     }
 
-    /// Edita un único voxel en vivo (romper o colocar) en todo `Y ∈ (-252, +320)` con latencia instantánea (<1 ms):
-    /// 1. Actualiza `Chunk64` copy-on-write vía `Arc::make_mut`
-    /// 2. Re-meshea inmediatamente el chunk (y vecino afectado en frontera `0`/`63`) reutilizando `edit_scratch`
-    /// 3. Parchea `GpuBrickmapVolume` en O(1) y registra el delta por si hay un brickmap asíncrono en vuelo
-    /// 4. Invalida localmente las Light Probes RTGI (`radius = 24.0`)
-    /// 5. Persiste el delta LZ4 en `WorldStorage`
+    /// Edita un único voxel en vivo (romper o colocar) con latencia instantánea (<1 ms)
+    /// y marca el chunk para persistencia atómica en regiones empaquetadas `.voxr`.
     pub fn edit_voxel(
         &mut self,
         world_pos: WorldPos,
@@ -890,7 +1084,12 @@ impl WorldSession {
         renderer: &mut VoxRenderer,
     ) -> bool {
         let cs = CHUNK_SIZE as i64;
-        if world_pos.y <= BEDROCK_CEILING_Y || world_pos.y >= WORLD_MAX_Y {
+        let (min_y_exclusive, max_y_exclusive) = match self.active_dimension {
+            DimensionId::Overworld => (BEDROCK_CEILING_Y, WORLD_MAX_Y),
+            DimensionId::Aetherium => (AETHERIUM_MIN_Y - 1, AETHERIUM_MAX_Y),
+            DimensionId::Umbra => (UMBRA_BEDROCK_TOP_Y, UMBRA_MAX_Y),
+        };
+        if world_pos.y <= min_y_exclusive || world_pos.y >= max_y_exclusive {
             return false;
         }
         let chunk_pos = ChunkPos::from_world_pos(world_pos, cs);
@@ -907,12 +1106,8 @@ impl WorldSession {
         let chunk = Arc::make_mut(chunk_arc);
         chunk.set(lx, ly, lz, new_voxel);
 
-        // Guardar delta inmediatamente para persistencia instantánea sin pérdidas
-        if let Err(err) = self.storage.save_chunk_delta(chunk_pos, chunk) {
-            tracing::warn!("Error guardando delta del chunk {:?}: {err}", chunk_pos);
-        } else {
-            self.saved_delta_positions.insert(chunk_pos);
-        }
+        self.dirty_chunks.insert(chunk_pos);
+        self.saved_delta_positions.insert(chunk_pos);
 
         // Re-meshear inmediatamente el chunk editado y los vecinos tocados en frontera (<1 ms!)
         let mut to_remesh = Vec::with_capacity(4);
@@ -941,7 +1136,6 @@ impl WorldSession {
                 self.uploaded_lods.insert(pos, ChunkLod::Full);
                 self.mesh_queue.remove(&pos);
                 self.ready_meshes.remove(&pos);
-                // Incrementar revisión para que cualquier malla vieja en vuelo sea descartada
                 self.bump_chunk_revision(pos);
             }
         }
@@ -965,7 +1159,6 @@ impl WorldSession {
                 self.brickmap_needs_refresh = true;
             }
 
-            // Invalidate nearby Light Probes so caves/emissives/skylights react immediately!
             let center = Vec3::new(
                 world_pos.x as f32 + 0.5,
                 world_pos.y as f32 + 0.5,
@@ -976,14 +1169,33 @@ impl WorldSession {
         true
     }
 
-    /// Teletransporta el mundo a cualquiera de los 24 biomas usando `locate_biome`,
-    /// recargando el núcleo síncrono y actualizando Brickmap + Probes RTGI.
+    /// Teletransporta el mundo a cualquiera de los 24 biomas de Overworld usando `locate_biome`.
+    /// Si el jugador estaba en Aetherium o Umbra, vuelca chunks modificados y vuelve limpiamente a Overworld.
     pub fn teleport_to_biome(
         &mut self,
         biome: BiomeId,
         current_pos: Vec3,
         renderer: &mut VoxRenderer,
     ) -> Vec3 {
+        if self.active_dimension != DimensionId::Overworld {
+            if let Err(err) = self.flush_dirty_chunks() {
+                tracing::warn!("{err}");
+            }
+            self.active_dimension = DimensionId::Overworld;
+            self.streamer.set_dimension(DimensionId::Overworld);
+            self.saved_delta_positions = if self.use_saved_deltas {
+                list_saved_positions_for_dimension(&self.storage, DimensionId::Overworld)
+            } else {
+                HashSet::new()
+            };
+            renderer.clear_world_chunks();
+            renderer.set_dimension(DimensionId::Overworld);
+            let (def_feet, def_yaw, def_pitch) =
+                compute_spawn_for_dimension(&self.generator, DimensionId::Overworld);
+            self.default_spawn_feet = def_feet;
+            self.default_spawn_yaw = def_yaw;
+            self.default_spawn_pitch = def_pitch;
+        }
         let origin = [current_pos.x.round() as i64, current_pos.z.round() as i64];
         let [tx, tz] = locate_biome(self.seed, origin, biome);
         let focus_y = self.generator.spawn_height(tx, tz) as f32 + 4.0;
@@ -992,17 +1204,22 @@ impl WorldSession {
         self.find_safe_standing_pos(tx, tz)
     }
 
-    /// Regenera todo el mundo con una nueva semilla, limpiando los deltas `.voxc` de la semilla
-    /// anterior para evitar contaminación y reconstruyendo el spawn clásico.
+    /// Regenera todo el mundo con una nueva semilla, limpiando regiones `.voxr` y deltas `.voxc`
+    /// anteriores para evitar contaminación y reconstruyendo el spawn clásico de Overworld.
     pub fn regenerate_seed(
         &mut self,
         new_seed: u64,
         renderer: &mut VoxRenderer,
     ) -> (Vec3, f32, f32) {
         self.clear_saved_chunk_deltas();
+        self.dirty_chunks.clear();
         self.use_saved_deltas = true;
         self.seed = new_seed;
+        self.active_dimension = DimensionId::Overworld;
         self.generator = Arc::new(BaselineGenerator::new(new_seed));
+        self.streamer.set_dimension(DimensionId::Overworld);
+        renderer.clear_world_chunks();
+        renderer.set_dimension(DimensionId::Overworld);
         let (spawn_feet, spawn_yaw, spawn_pitch) = compute_monolith_vista_spawn(&self.generator);
         self.default_spawn_feet = spawn_feet;
         self.default_spawn_yaw = spawn_yaw;
@@ -1021,7 +1238,7 @@ impl WorldSession {
         (safe_feet, spawn_yaw, spawn_pitch)
     }
 
-    /// Elimina los archivos `.voxc` de chunks guardados en disco para este mundo (al regenerar semilla).
+    /// Elimina archivos `.voxc` heredados y regiones `.voxr` de todas las dimensiones (al regenerar semilla).
     fn clear_saved_chunk_deltas(&mut self) {
         let chunks_dir = self.storage.chunks_dir();
         if let Ok(entries) = std::fs::read_dir(chunks_dir) {
@@ -1034,17 +1251,37 @@ impl WorldSession {
                 }
             }
         }
+        for dim in DimensionId::ALL {
+            let regions_dir = self.storage.dimension_regions_dir(dim);
+            if let Ok(entries) = std::fs::read_dir(regions_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|s| s.to_str()) == Some("voxr")
+                        && let Err(err) = std::fs::remove_file(&path)
+                    {
+                        tracing::warn!(
+                            "No se pudo eliminar región obsoleta {}: {err}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
         self.saved_delta_positions.clear();
+        self.dirty_chunks.clear();
     }
 
-    /// Carga síncronamente un radio completo de chunks alrededor de `focus` (usado en teletransporte y respawn).
-    /// Invalida al instante cualquier malla o brickmap asíncrono obsoleto vía incremento de `epoch`.
+    /// Carga síncronamente un radio completo de chunks alrededor de `focus` (preservando `active_dimension`).
     pub fn reload_around(
         &mut self,
         focus: Vec3,
         sync_radius: i32,
         renderer: &mut VoxRenderer,
     ) {
+        if let Err(err) = self.flush_dirty_chunks() {
+            tracing::warn!("{err}");
+        }
+
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.brickmap_gen.fetch_add(1, Ordering::AcqRel);
         self.mesh_pool.drain_stale();
@@ -1052,24 +1289,27 @@ impl WorldSession {
 
         let clamped_sync = sync_radius.clamp(1, 6);
         let rd = self.render_distance().max(clamped_sync);
+        let (min_cy, max_cy) = self.active_dimension.chunk_y_range();
         if self.streamer.config().sync_core_radius == clamped_sync {
             self.streamer.set_render_distance(rd);
             self.streamer
                 .set_lod4_extra_chunks(lod4_extra_chunks_for(rd));
             self.streamer.reset(self.generator.clone());
+            self.streamer.set_dimension(self.active_dimension);
         } else {
             let cfg = StreamerConfig {
                 sync_core_radius: clamped_sync,
                 render_distance_chunks: rd,
                 lod4_extra_chunks: lod4_extra_chunks_for(rd),
-                min_chunk_y: WORLD_MIN_CHUNK_Y,
-                max_chunk_y: WORLD_MAX_CHUNK_Y,
+                min_chunk_y: min_cy,
+                max_chunk_y: max_cy,
                 max_in_flight: 32,
                 frustum_bonus: 3.5,
                 unload_margin: 2,
                 worker_threads: 0,
             };
             self.streamer = ChunkStreamer::new(self.generator.clone(), cfg);
+            self.streamer.set_dimension(self.active_dimension);
         }
 
         self.chunks.clear();
@@ -1082,14 +1322,16 @@ impl WorldSession {
         self.brickmap_in_flight = false;
         self.pending_brickmap_edits.clear();
         renderer.clear_chunks();
+        renderer.set_dimension(self.active_dimension);
 
         let core = self.streamer.generate_sync_core(focus);
         let mut coords = Vec::with_capacity(core.len());
+        let dim = self.active_dimension;
         for chunk in core {
             let pos = chunk.pos;
             let final_chunk = if self.use_saved_deltas && self.saved_delta_positions.contains(&pos)
             {
-                overlay_saved_delta(&self.storage, chunk)
+                overlay_saved_chunk_in_dimension(&self.storage, dim, chunk)
             } else {
                 chunk
             };
@@ -1100,7 +1342,6 @@ impl WorldSession {
             }
         }
 
-        // Meshear únicamente los chunks no vacíos en detalle completo (Full) en paralelo
         self.mesh_and_upload_batch_force_full(&coords, renderer);
         if self.brickmap_enabled {
             self.rebuild_and_upload_brickmap(focus, renderer);
@@ -1110,7 +1351,7 @@ impl WorldSession {
     }
 
     /// Carga síncronamente una vista panorámica de 3 niveles (Full interior + LOD2 medio + LOD4 horizonte)
-    /// para la suite de capturas QA (`--capture-shots`), generando horizontes neblinosos de 1+ km en <0.5 s!
+    /// para la suite de capturas QA (`--capture-shots`) en la dimensión activa (`Overworld`/`Aetherium`/`Umbra`).
     pub fn reload_around_with_lod(
         &mut self,
         focus: Vec3,
@@ -1132,6 +1373,7 @@ impl WorldSession {
         self.streamer
             .set_lod4_extra_chunks((lod4_r - rd).max(lod4_extra_chunks_for(rd)));
         self.streamer.reset(self.generator.clone());
+        self.streamer.set_dimension(self.active_dimension);
 
         self.chunks.clear();
         self.uploaded_lods.clear();
@@ -1139,13 +1381,16 @@ impl WorldSession {
         self.mesh_in_flight.clear();
         self.ready_meshes.clear();
         self.chunk_revisions.clear();
+        self.dirty_chunks.clear();
         self.last_lod_scan_key = None;
         self.brickmap_in_flight = false;
         self.pending_brickmap_edits.clear();
         renderer.clear_chunks();
+        renderer.set_dimension(self.active_dimension);
 
         let center_cx = (focus.x.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
         let center_cz = (focus.z.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
+        let active_dim = self.active_dimension;
 
         let mut coords_with_lod: Vec<(ChunkPos, ChunkLod)> = Vec::new();
         for dz in -lod4_r..=lod4_r {
@@ -1158,13 +1403,12 @@ impl WorldSession {
                 } else {
                     ChunkLod::Lod4
                 };
-                // Para vistas exteriores en superficie solo necesitamos cy = 0..=4 en anillos LOD2/LOD4
-                // (los chunks vacíos de cielo cy=2..=4 tardan ~0.02 ms).
-                let (min_cy, max_cy) = if focus.y >= 16.0 && cheb > 2 {
-                    (0, WORLD_MAX_CHUNK_Y)
-                } else {
-                    self.streamer.active_chunk_y_range(focus.y, dx, dz)
-                };
+                let (min_cy, max_cy) =
+                    if active_dim == DimensionId::Overworld && focus.y >= 16.0 && cheb > 2 {
+                        (0, WORLD_MAX_CHUNK_Y)
+                    } else {
+                        self.streamer.active_chunk_y_range(focus.y, dx, dz)
+                    };
                 for cy in min_cy..=max_cy {
                     coords_with_lod.push((ChunkPos::new(center_cx + dx, cy, center_cz + dz), lod));
                 }
@@ -1175,7 +1419,7 @@ impl WorldSession {
         let generated: Vec<(ChunkLod, Chunk64)> = self.mesh_pool.pool.install(|| {
             coords_with_lod
                 .par_iter()
-                .map(|&(pos, lod)| (lod, generator.generate_chunk(pos)))
+                .map(|&(pos, lod)| (lod, generator.generate_chunk_for_dimension(pos, active_dim)))
                 .collect()
         });
 
@@ -1235,39 +1479,75 @@ impl WorldSession {
         self.upload_clouds_around(focus, renderer);
     }
 
-    /// Calcula una posición segura de pie en `(wx, wz)` usando los voxels reales cargados
-    /// en todo el rango vertical `Y ∈ [SEA_LEVEL, 316]` (evita aparecer en hojas, rocas o agua).
+    /// Calcula una posición segura de pie en `(wx, wz)` respetando la geometría vertical de la dimensión activa.
     pub fn find_safe_standing_pos(&self, wx: i64, wz: i64) -> Vec3 {
-        let top_y = WORLD_MAX_Y - 4;
-        // Buscar de arriba hacia abajo la primera columna seca libre de 2 bloques sobre sólido no-follaje
-        for wy in (SEA_LEVEL..top_y).rev() {
-            let below = self.get_voxel_world(wx, wy - 1, wz);
-            let feet = self.get_voxel_world(wx, wy, wz);
-            let head = self.get_voxel_world(wx, wy + 1, wz);
-            if below.is_opaque()
-                && !below.is_foliage()
-                && !feet.is_opaque()
-                && !feet.is_water()
-                && !head.is_opaque()
-                && !head.is_water()
-            {
-                return Vec3::new(wx as f32 + 0.5, wy as f32 + 0.05, wz as f32 + 0.5);
+        match self.active_dimension {
+            DimensionId::Overworld => {
+                let top_y = WORLD_MAX_Y - 4;
+                for wy in (SEA_LEVEL..top_y).rev() {
+                    let below = self.get_voxel_world(wx, wy - 1, wz);
+                    let feet = self.get_voxel_world(wx, wy, wz);
+                    let head = self.get_voxel_world(wx, wy + 1, wz);
+                    if !below.is_passable()
+                        && !below.is_foliage()
+                        && feet.is_passable()
+                        && !feet.is_water()
+                        && head.is_passable()
+                        && !head.is_water()
+                    {
+                        return Vec3::new(wx as f32 + 0.5, wy as f32 + 0.05, wz as f32 + 0.5);
+                    }
+                }
+                for wy in (SEA_LEVEL..top_y).rev() {
+                    let below = self.get_voxel_world(wx, wy - 1, wz);
+                    let feet = self.get_voxel_world(wx, wy, wz);
+                    let head = self.get_voxel_world(wx, wy + 1, wz);
+                    if !below.is_passable() && feet.is_passable() && head.is_passable() {
+                        return Vec3::new(wx as f32 + 0.5, wy as f32 + 0.05, wz as f32 + 0.5);
+                    }
+                }
+                let h = self
+                    .generator
+                    .spawn_height(wx, wz)
+                    .clamp(SEA_LEVEL + 2, top_y);
+                Vec3::new(wx as f32 + 0.5, h as f32 + 2.0, wz as f32 + 0.5)
+            }
+            DimensionId::Aetherium => {
+                for wy in (24..(AETHERIUM_MAX_Y - 4)).rev() {
+                    let below = self.get_voxel_world(wx, wy - 1, wz);
+                    let feet = self.get_voxel_world(wx, wy, wz);
+                    let head = self.get_voxel_world(wx, wy + 1, wz);
+                    if !below.is_passable()
+                        && !below.is_foliage()
+                        && feet.is_passable()
+                        && !feet.is_water()
+                        && head.is_passable()
+                        && !head.is_water()
+                    {
+                        return Vec3::new(wx as f32 + 0.5, wy as f32 + 0.05, wz as f32 + 0.5);
+                    }
+                }
+                find_dimension_spawn(self.seed, DimensionId::Aetherium)
+            }
+            DimensionId::Umbra => {
+                // Buscar de abajo hacia arriba dentro de la caverna catedralicia (evita el techo abovedado y lava).
+                for wy in (UMBRA_LAVA_LEVEL + 2)..116 {
+                    let below = self.get_voxel_world(wx, wy - 1, wz);
+                    let feet = self.get_voxel_world(wx, wy, wz);
+                    let head = self.get_voxel_world(wx, wy + 1, wz);
+                    if !below.is_passable()
+                        && below != VoxelId::LAVA_MAGMA
+                        && feet.is_passable()
+                        && !feet.is_water()
+                        && head.is_passable()
+                        && !head.is_water()
+                    {
+                        return Vec3::new(wx as f32 + 0.5, wy as f32 + 0.05, wz as f32 + 0.5);
+                    }
+                }
+                find_dimension_spawn(self.seed, DimensionId::Umbra)
             }
         }
-        // Fallback: cualquier superficie sólida libre de colisión
-        for wy in (SEA_LEVEL..top_y).rev() {
-            let below = self.get_voxel_world(wx, wy - 1, wz);
-            let feet = self.get_voxel_world(wx, wy, wz);
-            let head = self.get_voxel_world(wx, wy + 1, wz);
-            if below.is_opaque() && !feet.is_opaque() && !head.is_opaque() {
-                return Vec3::new(wx as f32 + 0.5, wy as f32 + 0.05, wz as f32 + 0.5);
-            }
-        }
-        let h = self
-            .generator
-            .spawn_height(wx, wz)
-            .clamp(SEA_LEVEL + 2, top_y);
-        Vec3::new(wx as f32 + 0.5, h as f32 + 2.0, wz as f32 + 0.5)
     }
 
     /// Consulta directa de un voxel en coordenadas de mundo dentro de los chunks cargados.
@@ -1289,8 +1569,17 @@ impl WorldSession {
         )
     }
 
-    /// Guarda `world.toml` con el estado actual del jugador y la hora del día.
-    pub fn save_metadata(&self, player: &PlayerController, time_of_day: f32) -> Result<(), String> {
+    /// Vuelca los chunks modificados a regiones `.voxr` y guarda `world.toml` con el estado completo v4
+    /// (posición del jugador, hora, modo de movimiento, dimensión activa y clima).
+    pub fn save_metadata(
+        &mut self,
+        player: &PlayerController,
+        time_of_day: f32,
+        weather_kind: WeatherKind,
+    ) -> Result<(), String> {
+        if let Err(err) = self.flush_dirty_chunks() {
+            tracing::warn!("{err}");
+        }
         let meta = WorldMetadata {
             name: self.world_name.clone(),
             seed: self.seed,
@@ -1300,6 +1589,8 @@ impl WorldSession {
             time_of_day,
             walk_mode: matches!(player.mode, vox_physics::MovementMode::Walk),
             modified_chunks: self.storage.count_saved_chunks(),
+            active_dimension: self.active_dimension,
+            weather_kind,
         };
         self.storage
             .save_metadata(&meta)
@@ -1335,6 +1626,10 @@ impl WorldSession {
     }
 
     fn upload_clouds_around(&mut self, focus: Vec3, renderer: &mut VoxRenderer) {
+        if self.active_dimension == DimensionId::Umbra {
+            renderer.upload_clouds(&[]);
+            return;
+        }
         let radius_world =
             ((self.streamer.total_stream_radius() as i64 + 1) * CHUNK_SIZE as i64).max(512);
         let mut clouds = self.generator.generate_clouds(radius_world);
@@ -1348,8 +1643,7 @@ impl WorldSession {
         renderer.upload_clouds(&clouds);
     }
 
-    /// Usado únicamente durante el arranque inicial (`upload_initial_to_renderer`) para tener
-    /// el núcleo jugable listo en el primer frame (<150 ms).
+    /// Usado únicamente durante el arranque inicial (`upload_initial_to_renderer`).
     fn mesh_and_upload_batch_sync(
         &mut self,
         coords: &[ChunkPos],
@@ -1404,7 +1698,7 @@ impl WorldSession {
         }
     }
 
-    /// Meshea en paralelo en detalle completo (`Full`) para teletransporte y respawn.
+    /// Meshea en paralelo en detalle completo (`Full`) para teletransporte, cambio dimensional y respawn.
     fn mesh_and_upload_batch_force_full(
         &mut self,
         coords: &[ChunkPos],
@@ -1444,31 +1738,47 @@ pub fn fog_range_for_radius(radius_chunks: i32) -> (f32, f32) {
 }
 
 /// Calcula el centro vertical inteligente `center_world[1]` del GPU Brickmap (`BRICKMAP_H = 24` = 192 m)
-/// alineado a múltiplos de `BRICK_SIZE` (8 m) a lo largo de todo el rango `Y ∈ [-256, +320]`:
-/// - En superficie (`focus_y >= 16.0`): sesgado hacia arriba para cubrir torres góticas de 232 m,
-///   pilares kársticos y cumbres alpinas sin perder el valle/río inferior.
-/// - Bajo tierra (`focus_y < 16.0`): centrado en el jugador descendiendo suavemente hasta `-256`
-///   para cavernas abisales (`y = -112`) y cámaras de magma (`y = -224`).
+/// para Overworld `Y ∈ [-256, +320]`.
+#[allow(dead_code)]
 #[inline]
 pub fn compute_brickmap_center_y(focus_y: f32) -> i32 {
+    compute_brickmap_center_y_in_dimension(focus_y, DimensionId::Overworld)
+}
+
+/// Calcula el centro vertical inteligente `center_world[1]` del GPU Brickmap adaptado al rango Y
+/// de la dimensión activa (`Overworld [-256, 320]`, `Aetherium [-64, 256]`, `Umbra [-128, 192]`).
+#[inline]
+pub fn compute_brickmap_center_y_in_dimension(focus_y: f32, dim: DimensionId) -> i32 {
     let b = BRICK_SIZE as i32;
     let half_bricks = (BRICKMAP_H as i32) / 2; // 12 -> 96 m por debajo y 96 m por encima
-    let min_origin_by = (WORLD_MIN_Y as i32).div_euclid(b); // -32 -> cubre [-256, -64)
-    let max_origin_by = (WORLD_MAX_Y as i32).div_euclid(b) - BRICKMAP_H as i32; // 16 -> cubre [128, 320)
+    let (dim_min_y, dim_max_y) = dim.y_range();
+    let min_origin_by = (dim_min_y as i32).div_euclid(b);
+    let max_origin_by = (dim_max_y as i32).div_euclid(b) - BRICKMAP_H as i32;
 
-    let origin_by = if focus_y >= 16.0 {
-        let base_by = (focus_y / b as f32).floor() as i32;
-        (base_by - 5).clamp(0, max_origin_by)
-    } else {
-        let base_by = (focus_y / b as f32).floor() as i32;
-        (base_by - half_bricks).clamp(min_origin_by, max_origin_by)
+    let origin_by = match dim {
+        DimensionId::Overworld => {
+            if focus_y >= 16.0 {
+                let base_by = (focus_y / b as f32).floor() as i32;
+                (base_by - 5).clamp(0, max_origin_by)
+            } else {
+                let base_by = (focus_y / b as f32).floor() as i32;
+                (base_by - half_bricks).clamp(min_origin_by, max_origin_by)
+            }
+        }
+        DimensionId::Aetherium => {
+            let base_by = (focus_y / b as f32).floor() as i32;
+            (base_by - 8).clamp(min_origin_by, max_origin_by)
+        }
+        DimensionId::Umbra => {
+            // Cubre simultáneamente el río de magma (-24), los mesetas (+20..+64) y los arcos del techo (+125..+160)
+            let base_by = (focus_y / b as f32).floor() as i32;
+            (base_by - 8).clamp(min_origin_by, max_origin_by)
+        }
     };
     (origin_by + half_bricks) * b
 }
 
-/// Ancho del anillo extra de horizonte LOD4 según `render_distance`:
-/// - `Low` (`render_distance <= 5`): `0` (mantiene 1,000+ FPS en portátiles / iGPU).
-/// - `Medium`/`High`/`Ultra`/`Extreme` (`>= 6`): `+4` chunks (1.2–2.2+ km de horizonte neblinoso).
+/// Ancho del anillo extra de horizonte LOD4 según `render_distance`.
 #[inline]
 pub const fn lod4_extra_chunks_for(render_distance: i32) -> i32 {
     if render_distance < LOD2_MIN_RENDER_DISTANCE {
@@ -1484,9 +1794,6 @@ pub fn chebyshev_dist(pos: ChunkPos, center_cx: i32, center_cz: i32) -> i32 {
     (pos.0.x - center_cx).abs().max((pos.0.z - center_cz).abs())
 }
 
-/// Radio Chebyshev del anillo interior en detalle completo según `render_distance`:
-/// - `render_distance <= 5` (modo `Low` portátil/iGPU): `<= 2` Full.
-/// - `render_distance >= 6` (Medium/High/Ultra/Extreme): `<= 4` Full (576 m diámetro con flora 3D).
 #[inline]
 pub const fn full_lod_radius_for(render_distance: i32) -> i32 {
     if render_distance < LOD2_MIN_RENDER_DISTANCE {
@@ -1496,9 +1803,6 @@ pub const fn full_lod_radius_for(render_distance: i32) -> i32 {
     }
 }
 
-/// Radio Chebyshev máximo del anillo medio LOD2 según `render_distance`:
-/// - `render_distance <= 5` (modo `Low`): `<= 5` LOD2.
-/// - `render_distance >= 6`: `5..=7` LOD2 y `>= 8` LOD4 mega-horizonte.
 #[inline]
 pub const fn lod2_max_radius_for(render_distance: i32) -> i32 {
     if render_distance < LOD2_MIN_RENDER_DISTANCE {
@@ -1508,9 +1812,6 @@ pub const fn lod2_max_radius_for(render_distance: i32) -> i32 {
     }
 }
 
-/// Decide el LOD objetivo de un chunk en el sistema 3-tier:
-/// - Modo `Low` (`render_distance <= 5`): Full en `<= 2`, LOD2 en `3..=5`, LOD4 en `>= 6`.
-/// - `render_distance >= 6`: Full en `<= 4` (576 m), LOD2 en `5..=7`, LOD4 en `>= 8` (hasta `rd + 4`).
 #[inline]
 pub fn desired_lod(pos: ChunkPos, center_cx: i32, center_cz: i32, render_distance: i32) -> ChunkLod {
     let dist = chebyshev_dist(pos, center_cx, center_cz);
@@ -1523,10 +1824,6 @@ pub fn desired_lod(pos: ChunkPos, center_cx: i32, center_cz: i32, render_distanc
     }
 }
 
-/// Decide si un chunk ya cargado debe transicionar de LOD con histéresis de 1 chunk en ambas fronteras
-/// (`Full <-> Lod2` y `Lod2 <-> Lod4`) para cero oscilaciones al caminar/volar:
-/// - Subir calidad (acercarse): inmediato (`Lod4 -> Lod2` en `<= lod2_r`, `Lod2 -> Full` en `<= full_r`).
-/// - Bajar calidad (alejarse): con margen `+2` (`Full -> Lod2` en `>= full_r + 2`, `Lod2 -> Lod4` en `>= lod2_r + 2`).
 #[inline]
 pub fn should_transition_lod(
     current: ChunkLod,
@@ -1545,9 +1842,6 @@ pub fn should_transition_lod(
     }
 }
 
-/// Puntaje de prioridad de meshing/subida (menor = más urgente):
-/// favorece chunks interiores Full, cercanos a la cámara y alineados con el frustum frontal;
-/// luego anillo LOD2 y finalmente anillo horizonte LOD4.
 #[inline]
 fn chunk_priority_score(
     pos: ChunkPos,
@@ -1638,8 +1932,6 @@ fn gather_neighbor_arcs(
     ]
 }
 
-/// Recolecta únicamente los handles `Arc<Chunk64>` no vacíos que intersectan el volumen
-/// `48×24×48` del GPU Brickmap (~5 µs en hilo principal).
 fn collect_brickmap_chunk_arcs(
     center_world: [i32; 3],
     chunks: &HashMap<ChunkPos, Arc<Chunk64>>,
@@ -1685,15 +1977,36 @@ fn build_brickmap_from_arcs(
     GpuBrickmapVolume::build_from_chunks(center_world, &owned)
 }
 
-fn overlay_saved_delta(storage: &WorldStorage, generated: Chunk64) -> Chunk64 {
+/// Construye en arranque o al cambiar de dimensión el conjunto O(1) de posiciones guardadas
+/// usando lectura acotada solo-cabecera de regiones `.voxr` (cero cargas de archivo completo a RAM)
+/// más respaldo transparente de `.voxc` heredados en Overworld.
+fn list_saved_positions_for_dimension(storage: &WorldStorage, dim: DimensionId) -> HashSet<ChunkPos> {
+    let mut out = HashSet::new();
+    if let Ok(packed) = storage.list_region_chunk_positions(dim) {
+        out.extend(packed);
+    }
+    if dim == DimensionId::Overworld
+        && let Ok(legacy) = storage.list_saved_chunk_positions()
+    {
+        out.extend(legacy);
+    }
+    out
+}
+
+fn overlay_saved_chunk_in_dimension(
+    storage: &WorldStorage,
+    dim: DimensionId,
+    generated: Chunk64,
+) -> Chunk64 {
     let pos = generated.pos;
-    match storage.load_chunk_delta(pos) {
+    match storage.load_chunk_in_dimension(dim, pos) {
         Ok(Some(saved)) => saved,
         Ok(None) => generated,
         Err(err) => {
             tracing::warn!(
-                "Delta corrupto o incompatible en chunk {:?} ({err}); usando chunk procedural",
-                pos
+                "Chunk guardado corrupto o incompatible {:?} en {} ({err}); usando procedural",
+                pos,
+                dim.slug()
             );
             generated
         }
@@ -1721,13 +2034,48 @@ pub fn compute_monolith_vista_spawn(generator: &BaselineGenerator) -> (Vec3, f32
     (Vec3::new(sx as f32 + 0.5, sy, sz as f32 + 0.5), yaw, pitch)
 }
 
+/// Calcula el punto de llegada seguro y ángulo panorámico inicial para cualquier dimensión v4.
+pub fn compute_spawn_for_dimension(
+    generator: &BaselineGenerator,
+    dim: DimensionId,
+) -> (Vec3, f32, f32) {
+    match dim {
+        DimensionId::Overworld => compute_monolith_vista_spawn(generator),
+        DimensionId::Aetherium => {
+            let feet = find_dimension_spawn(generator.seed.0, DimensionId::Aetherium);
+            let origin = feet + Vec3::new(0.0, 1.6, 0.0);
+            let target = Vec3::new(
+                AETHERIUM_SUN_TEMPLE_POS[0] as f32 + 0.5,
+                feet.y + 4.5,
+                AETHERIUM_SUN_TEMPLE_POS[1] as f32 + 0.5,
+            );
+            let dir = (target - origin).normalize_or_zero();
+            let yaw = dir.z.atan2(dir.x);
+            let pitch = dir.y.asin().clamp(-0.35, 0.35);
+            (feet, yaw, pitch)
+        }
+        DimensionId::Umbra => {
+            let feet = find_dimension_spawn(generator.seed.0, DimensionId::Umbra);
+            let origin = feet + Vec3::new(0.0, 1.6, 0.0);
+            let target = Vec3::new(
+                UMBRA_RETURN_PORTAL_POS[0] as f32 * 0.4,
+                feet.y + 2.0,
+                -42.0,
+            );
+            let dir = (target - origin).normalize_or_zero();
+            let yaw = dir.z.atan2(dir.x);
+            let pitch = dir.y.asin().clamp(-0.35, 0.35);
+            (feet, yaw, pitch)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn three_tier_lod_switching_and_hysteresis_cover_low_and_high_presets() {
-        // Low preset (render_distance <= 5): Full <= 2, LOD2 3..=5, no extra LOD4 ring
         assert_eq!(lod4_extra_chunks_for(5), 0);
         assert_eq!(desired_lod(ChunkPos::new(2, 0, -2), 0, 0, 5), ChunkLod::Full);
         assert_eq!(desired_lod(ChunkPos::new(3, 0, 0), 0, 0, 5), ChunkLod::Lod2);
@@ -1736,7 +2084,6 @@ mod tests {
         assert!(!should_transition_lod(ChunkLod::Full, ChunkPos::new(3, 0, 0), 0, 0, 5));
         assert!(should_transition_lod(ChunkLod::Full, ChunkPos::new(4, 0, 0), 0, 0, 5));
 
-        // High+ presets (render_distance >= 6): Full <= 4, LOD2 5..=7, LOD4 >= 8, +4 extra horizon chunks
         assert_eq!(lod4_extra_chunks_for(9), DEFAULT_LOD4_EXTRA_CHUNKS);
         assert_eq!(desired_lod(ChunkPos::new(0, 0, 0), 0, 0, 9), ChunkLod::Full);
         assert_eq!(desired_lod(ChunkPos::new(4, 0, -4), 0, 0, 9), ChunkLod::Full);
@@ -1745,13 +2092,11 @@ mod tests {
         assert_eq!(desired_lod(ChunkPos::new(8, 0, 0), 0, 0, 9), ChunkLod::Lod4);
         assert_eq!(desired_lod(ChunkPos::new(-13, 1, 9), 0, 0, 9), ChunkLod::Lod4);
 
-        // Hysteresis Full <-> Lod2 (band at dist == 5)
         assert!(should_transition_lod(ChunkLod::Lod2, ChunkPos::new(4, 0, 0), 0, 0, 9));
         assert!(!should_transition_lod(ChunkLod::Lod2, ChunkPos::new(5, 0, 0), 0, 0, 9));
         assert!(!should_transition_lod(ChunkLod::Full, ChunkPos::new(5, 0, 0), 0, 0, 9));
         assert!(should_transition_lod(ChunkLod::Full, ChunkPos::new(6, 0, 0), 0, 0, 9));
 
-        // Hysteresis Lod2 <-> Lod4 (band at dist == 8)
         assert!(should_transition_lod(ChunkLod::Lod4, ChunkPos::new(7, 0, 0), 0, 0, 9));
         assert!(!should_transition_lod(ChunkLod::Lod4, ChunkPos::new(8, 0, 0), 0, 0, 9));
         assert!(!should_transition_lod(ChunkLod::Lod2, ChunkPos::new(8, 0, 0), 0, 0, 9));
@@ -1759,34 +2104,37 @@ mod tests {
     }
 
     #[test]
-    fn brickmap_vertical_sliding_spans_full_576m_world() {
+    fn brickmap_vertical_sliding_spans_all_three_dimensions() {
         let half = (BRICKMAP_H * BRICK_SIZE / 2) as i32; // 96
 
-        // Deep mantle magma chamber (-224) -> covers [-256, -64)
         let cy_magma = compute_brickmap_center_y(-224.0);
         assert_eq!(cy_magma - half, -256);
         assert_eq!(cy_magma + half, -64);
 
-        // Deep abyssal caverns (-112) -> covers around -112 cleanly
         let cy_abyss = compute_brickmap_center_y(-112.0);
         assert!(cy_abyss - half <= -180 && cy_abyss + half >= -32);
 
-        // Forest valley (56) -> covers valley floor, river & tall trees/citadel
         let cy_valley = compute_brickmap_center_y(56.0);
         assert!(cy_valley - half <= 32 && cy_valley + half >= 200);
 
-        // Elevated Citadel vista (88) -> covers river at 44 AND 232m Citadel Spire crown!
         let cy_vista = compute_brickmap_center_y(88.0);
         assert!(cy_vista - half <= 48 && cy_vista + half >= 232);
 
-        // Soaring alpine peak (250) -> clamps cleanly to top of world [128, 320)
         let cy_alpine = compute_brickmap_center_y(250.0);
         assert_eq!(cy_alpine + half, 320);
         assert_eq!(cy_alpine - half, 128);
+
+        // Aetherium [-64, 256]
+        let cy_aether = compute_brickmap_center_y_in_dimension(102.0, DimensionId::Aetherium);
+        assert!(cy_aether - half >= -64 && cy_aether + half <= 256);
+
+        // Umbra [-128, 192]
+        let cy_umbra = compute_brickmap_center_y_in_dimension(24.0, DimensionId::Umbra);
+        assert!(cy_umbra - half >= -128 && cy_umbra + half <= 192);
     }
 
     #[test]
-    fn async_mesh_pool_meshes_full_with_flora_lod2_and_lod4_off_main_thread() {
+    fn async_mesh_pool_meshes_full_with_translucent_lod2_and_lod4_off_main_thread() {
         let pool = AsyncMeshPool::new();
         let epoch = Arc::new(AtomicU64::new(1));
 
@@ -1795,6 +2143,7 @@ mod tests {
         c0.set(10, 12, 10, VoxelId::LEAVES_BIRCH);
         c0.set(4, 8, 4, VoxelId::TALL_GRASS);
         c0.set(12, 12, 12, VoxelId::WATER);
+        c0.set(14, 12, 14, VoxelId::STAINED_GLASS_CYAN);
         let arc0 = Arc::new(c0);
 
         pool.dispatch(
@@ -1838,6 +2187,7 @@ mod tests {
                         assert!(!done.mesh.foliage.is_empty());
                         assert!(!done.mesh.flora.is_empty());
                         assert!(!done.mesh.water.is_empty());
+                        assert!(!done.mesh.translucent.is_empty());
                         got_full = true;
                     }
                     ChunkLod::Lod2 => {
@@ -1845,6 +2195,7 @@ mod tests {
                         assert!(done.mesh.foliage.is_empty());
                         assert!(done.mesh.flora.is_empty());
                         assert!(done.mesh.water.is_empty());
+                        assert!(done.mesh.translucent.is_empty());
                         got_lod2 = true;
                     }
                     ChunkLod::Lod4 => {
@@ -1852,6 +2203,7 @@ mod tests {
                         assert!(done.mesh.foliage.is_empty());
                         assert!(done.mesh.flora.is_empty());
                         assert!(done.mesh.water.is_empty());
+                        assert!(done.mesh.translucent.is_empty());
                         got_lod4 = true;
                     }
                 }
@@ -1878,7 +2230,6 @@ mod tests {
         let snapshot = collect_brickmap_chunk_arcs([0, 96, 0], &map);
         assert_eq!(snapshot.len(), 1);
 
-        // Dispatch an obsolete generation=1 job followed by active generation=2 job
         builder.dispatch(BrickmapJob {
             epoch: 7,
             generation: 1,
@@ -1886,7 +2237,6 @@ mod tests {
             chunks: snapshot.clone(),
         });
 
-        // Mutate the map via Arc::make_mut while background snapshot holds the original Arc
         Arc::make_mut(map.get_mut(&ChunkPos::ZERO).unwrap()).set(15, 20, 15, VoxelId::AIR);
 
         builder.dispatch(BrickmapJob {
@@ -1901,26 +2251,22 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("brickmap job should finish");
         assert_eq!(completed.epoch, 7);
-        assert_eq!(
-            completed.generation, 2,
-            "stale generation=1 job must be discarded by worker"
-        );
+        assert_eq!(completed.generation, 2);
         assert_eq!(
             completed.volume.sample_voxel(15, 20, 15),
             VoxelId::GLOW_MUSHROOM_CYAN
         );
         assert_eq!(completed.volume.sample_voxel(2, 2, 2), VoxelId::STONE);
 
-        // Replay the concurrent edit onto the finished brickmap
         let mut bm = completed.volume;
         assert!(bm.patch_voxel(15, 20, 15, VoxelId::AIR));
         assert_eq!(bm.sample_voxel(15, 20, 15), VoxelId::AIR);
     }
 
     #[test]
-    fn world_session_skips_brickmap_when_disabled_and_uses_dynamic_3d_surface_window() {
+    fn world_session_skips_brickmap_when_disabled_and_flushes_packed_regions_per_dimension() {
         let tmp_saves = std::env::temp_dir().join(format!(
-            "vox_perf_world_session_test_{}",
+            "vox_perf_world_session_v4_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp_saves);
@@ -1931,31 +2277,78 @@ mod tests {
             2026,
             5,
             [0.0, 0.0],
-            false,
+            true,
             false,
         )
         .expect("boot WorldSession with brickmap disabled");
 
         assert!(!session.is_brickmap_enabled());
-        assert_eq!(
-            session.brickmap.detailed_brick_count(),
-            0,
-            "brickmap must stay empty when RT Shadows & Probe RTGI are disabled"
-        );
+        assert_eq!(session.active_dimension, DimensionId::Overworld);
+        assert_eq!(session.brickmap.detailed_brick_count(), 0);
         assert!(!session.chunks.is_empty());
-        // Dynamic 3D surface window must NEVER load deep underground cy <= -2 during surface boot!
-        assert!(
-            session.chunks.keys().all(|p| p.0.y >= -1),
-            "surface boot must not waste CPU/RAM on deep cy <= -2 layers"
-        );
+        assert!(session.chunks.keys().all(|p| p.0.y >= -1));
         assert_eq!(session.total_stream_radius(), 5);
 
-        // Enabling synchronously for boot populates the brickmap from the Arc<Chunk64> store
+        // Mutate a chunk and flush to packed `.voxr` region in Overworld
+        let edit_pos = ChunkPos::new(0, 0, 0);
+        if let Some(ch) = session.chunks.get_mut(&edit_pos) {
+            Arc::make_mut(ch).set(7, 45, 7, VoxelId::GOLD_BLOCK);
+            session.dirty_chunks.insert(edit_pos);
+        }
+        let flushed = session.flush_dirty_chunks().expect("flush dirty chunks");
+        assert_eq!(flushed, 1);
+        assert_eq!(session.dirty_chunk_count(), 0);
+        assert!(session.storage.count_region_files() >= 1);
+
+        let loaded = session
+            .storage
+            .load_chunk_in_dimension(DimensionId::Overworld, edit_pos)
+            .expect("load chunk from .voxr")
+            .expect("chunk must exist in .voxr");
+        assert_eq!(loaded.get(7, 45, 7), VoxelId::GOLD_BLOCK);
+        assert!(
+            session
+                .storage
+                .load_chunk_in_dimension(DimensionId::Aetherium, edit_pos)
+                .expect("aetherium region check")
+                .is_none(),
+            "Overworld edits must stay isolated from Aetherium"
+        );
+
+        // Booting directly into Aetherium & Umbra works cleanly with dimension-specific chunks
+        let aether = WorldSession::open_and_boot_in_dimension(
+            &tmp_saves,
+            "aether_boot_test",
+            2026,
+            DimensionId::Aetherium,
+            5,
+            [0.0, 0.0],
+            None,
+            false,
+            false,
+        )
+        .expect("boot Aetherium session");
+        assert_eq!(aether.active_dimension, DimensionId::Aetherium);
+        assert!(!aether.chunks.is_empty());
+
+        let umbra = WorldSession::open_and_boot_in_dimension(
+            &tmp_saves,
+            "umbra_boot_test",
+            2026,
+            DimensionId::Umbra,
+            5,
+            [0.0, 0.0],
+            None,
+            false,
+            false,
+        )
+        .expect("boot Umbra session");
+        assert_eq!(umbra.active_dimension, DimensionId::Umbra);
+        assert!(!umbra.chunks.is_empty());
+
         session.enable_brickmap_sync_for_boot(Vec3::new(0.0, 56.0, 0.0));
         assert!(session.is_brickmap_enabled());
         assert!(session.brickmap.detailed_brick_count() > 0);
-
-        // Disabling frees detailed brickmap slots immediately
         session.set_brickmap_enabled(false, Vec3::new(0.0, 56.0, 0.0));
         assert!(!session.is_brickmap_enabled());
         assert_eq!(session.brickmap.detailed_brick_count(), 0);

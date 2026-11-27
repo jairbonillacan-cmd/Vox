@@ -1,7 +1,9 @@
 //! HUD minimalista e inmersivo in-game:
 //! - Mira pixel-art limpia con sombra suave
-//! - Píldora ligera superior izquierda con icono 3D del bioma + nombre (indicador de modo
-//!   únicamente al volar, usar gancho o cámara isométrica; panel técnico F3 oculto salvo `show_debug_hud`)
+//! - Píldora ligera superior izquierda con icono 3D del bioma o dimensión + clima activo cuando
+//!   no es despejado (indicador de modo únicamente al volar, usar gancho o cámara isométrica;
+//!   panel técnico F3 con barras CPU/GPU oculto salvo `show_debug_hud`)
+//! - Estandarte escénico de llegada dimensional y notificaciones transitorias (`F5` shaders)
 //! - Hotbar compacta de 9 espacios (`42px`) en roble tallado, esquinas musgosas sutiles,
 //!   iconos 3D isométricos nítidos, borde dorado suave en el activo y título discreto encima
 
@@ -9,15 +11,19 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
     Vec2,
 };
-use vox_core::GameSettings;
+use vox_core::{DimensionId, FrameStageTimings, GameSettings, WeatherKind};
 use vox_render::CameraMode;
 
 use crate::pixel_art::paint_voxel_icon;
-use crate::theme::{VoxPalette, biome_signature_voxel, voxel_emissive_glow};
+use crate::theme::{
+    VoxPalette, biome_signature_voxel, dimension_accent_color, dimension_signature_voxel,
+    dimension_subtitle_es, voxel_emissive_glow, weather_accent_color, weather_short_label,
+};
 use crate::widgets::{draw_pixel_bevel_box, paint_pixel_sparkle};
 use crate::{HudState, UiTelemetry};
 
-/// Dibuja los elementos del HUD sobre la escena 3D (ocultos limpiamente cuando hay un modal abierto).
+/// Dibuja los elementos del HUD sobre la escena 3D (ocultos limpiamente cuando hay un modal abierto,
+/// preservando las notificaciones toast superiores).
 pub fn draw_hud(
     ctx: &egui::Context,
     hud: &mut HudState,
@@ -25,10 +31,13 @@ pub fn draw_hud(
     telemetry: &UiTelemetry,
 ) {
     if hud.is_modal_open() {
+        draw_toast_overlay(ctx, hud, false);
         return;
     }
     draw_crosshair(ctx, telemetry.target_voxel.is_some());
     draw_minimal_biome_pill(ctx, hud, settings, telemetry);
+    draw_dimension_arrival_banner(ctx, hud);
+    draw_toast_overlay(ctx, hud, hud.dimension_banner.is_some());
     draw_compact_oak_hotbar(ctx, hud);
 }
 
@@ -90,7 +99,8 @@ fn draw_crosshair(ctx: &egui::Context, has_target: bool) {
     }
 }
 
-/// Píldora minimalista superior izquierda: icono 3D del bioma + nombre; modo solo cuando es especial.
+/// Píldora minimalista superior izquierda: icono 3D del bioma (o dimensión activa) + clima cuando
+/// no es despejado + modo solo cuando es especial.
 fn draw_minimal_biome_pill(
     ctx: &egui::Context,
     hud: &HudState,
@@ -100,6 +110,8 @@ fn draw_minimal_biome_pill(
     let show_iso = hud.camera_mode == CameraMode::Isometric;
     let show_fly = !telemetry.walk_mode && !show_iso;
     let show_grapple = telemetry.grapple_active;
+    let non_default_dim = hud.active_dimension != DimensionId::Overworld;
+    let non_clear_weather = hud.active_weather.kind != WeatherKind::Clear;
 
     egui::Area::new(egui::Id::new("vox_hud_top_left"))
         .anchor(Align2::LEFT_TOP, Vec2::new(14.0, 14.0))
@@ -109,7 +121,7 @@ fn draw_minimal_biome_pill(
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
 
-                // Píldora ligera y translúcida de bioma (sin caja pesada)
+                // Píldora ligera y translúcida de ubicación/dimensión/clima (sin caja pesada)
                 let bg_slot = ui.painter().add(Shape::Noop);
                 let pill_resp = egui::Frame::new()
                     .fill(Color32::TRANSPARENT)
@@ -119,22 +131,36 @@ fn draw_minimal_biome_pill(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
 
-                            // Pequeño icono 3D isométrico representativo del bioma actual
+                            // Icono 3D isométrico del bioma en Overworld o de la dimensión en Aetherium/Umbra
                             let (icon_rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                            paint_voxel_icon(
-                                ctx,
-                                ui.painter(),
-                                icon_rect,
-                                biome_signature_voxel(telemetry.current_biome),
-                            );
+                            let primary_voxel = if non_default_dim {
+                                dimension_signature_voxel(hud.active_dimension)
+                            } else {
+                                biome_signature_voxel(telemetry.current_biome)
+                            };
+                            paint_voxel_icon(ctx, ui.painter(), icon_rect, primary_voxel);
 
-                            ui.label(
-                                egui::RichText::new(telemetry.current_biome.display_name())
-                                    .size(13.0)
-                                    .strong()
-                                    .color(VoxPalette::TEXT_PRIMARY),
-                            );
+                            if non_default_dim {
+                                ui.label(
+                                    egui::RichText::new(hud.active_dimension.display_name())
+                                        .size(13.0)
+                                        .strong()
+                                        .color(dimension_accent_color(hud.active_dimension)),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(telemetry.current_biome.display_name())
+                                        .size(13.0)
+                                        .strong()
+                                        .color(VoxPalette::TEXT_PRIMARY),
+                                );
+                            }
+
+                            // Etiqueta compacta de clima cuando es distinto a Despejado
+                            if non_clear_weather {
+                                draw_subtle_weather_tag(ui, hud.active_weather.kind);
+                            }
 
                             // Indicadores sutiles SOLO cuando el modo no es caminar normal en FPS
                             if show_iso {
@@ -154,6 +180,12 @@ fn draw_minimal_biome_pill(
                     });
 
                 let rect = pill_resp.response.rect;
+                let border_col = if non_default_dim {
+                    let accent = dimension_accent_color(hud.active_dimension);
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 135)
+                } else {
+                    Color32::from_rgba_unmultiplied(150, 110, 70, 115)
+                };
                 let bg = vec![
                     Shape::rect_filled(
                         rect.translate(Vec2::new(0.0, 2.0)),
@@ -168,10 +200,7 @@ fn draw_minimal_biome_pill(
                     Shape::rect_stroke(
                         rect,
                         CornerRadius::same(6),
-                        Stroke::new(
-                            1.0_f32,
-                            Color32::from_rgba_unmultiplied(150, 110, 70, 115),
-                        ),
+                        Stroke::new(1.0_f32, border_col),
                         StrokeKind::Inside,
                     ),
                 ];
@@ -179,9 +208,265 @@ fn draw_minimal_biome_pill(
 
                 // Panel técnico F3: completamente oculto salvo `settings.gameplay.show_debug_hud == true`
                 if settings.gameplay.show_debug_hud {
-                    draw_f3_debug_card(ui, telemetry);
+                    draw_f3_debug_card(ui, hud, telemetry);
                 }
             });
+        });
+}
+
+fn draw_subtle_weather_tag(ui: &mut egui::Ui, kind: WeatherKind) {
+    let accent = weather_accent_color(kind);
+    ui.label(
+        egui::RichText::new("·")
+            .size(12.0)
+            .color(VoxPalette::TEXT_MUTED),
+    );
+    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+    paint_weather_glyph(ui.painter(), icon_rect.center(), kind, accent);
+    ui.label(
+        egui::RichText::new(weather_short_label(kind))
+            .size(11.5)
+            .strong()
+            .color(accent),
+    );
+}
+
+fn paint_weather_glyph(painter: &egui::Painter, c: Pos2, kind: WeatherKind, accent: Color32) {
+    match kind {
+        WeatherKind::Clear => {
+            painter.circle_filled(c, 3.4, accent);
+        }
+        WeatherKind::Overcast => {
+            painter.circle_filled(Pos2::new(c.x - 2.0, c.y + 0.5), 2.8, accent);
+            painter.circle_filled(Pos2::new(c.x + 1.5, c.y - 0.5), 3.1, accent);
+            painter.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x, c.y + 2.0), Vec2::new(7.5, 2.5)),
+                CornerRadius::same(1),
+                accent,
+            );
+        }
+        WeatherKind::Rain => {
+            let s = Stroke::new(1.4_f32, accent);
+            painter.line_segment([Pos2::new(c.x - 2.5, c.y - 3.0), Pos2::new(c.x - 4.0, c.y + 3.0)], s);
+            painter.line_segment([Pos2::new(c.x + 0.8, c.y - 3.5), Pos2::new(c.x - 0.8, c.y + 3.5)], s);
+            painter.line_segment([Pos2::new(c.x + 3.8, c.y - 2.5), Pos2::new(c.x + 2.2, c.y + 3.0)], s);
+        }
+        WeatherKind::Thunderstorm => {
+            let s = Stroke::new(1.7_f32, accent);
+            painter.line_segment([Pos2::new(c.x + 1.2, c.y - 4.5), Pos2::new(c.x - 2.2, c.y + 0.2)], s);
+            painter.line_segment([Pos2::new(c.x - 2.2, c.y + 0.2), Pos2::new(c.x + 1.8, c.y + 0.2)], s);
+            painter.line_segment([Pos2::new(c.x + 1.8, c.y + 0.2), Pos2::new(c.x - 1.5, c.y + 4.8)], s);
+        }
+        WeatherKind::Snow => {
+            let s = Stroke::new(1.2_f32, accent);
+            painter.line_segment([Pos2::new(c.x - 4.0, c.y), Pos2::new(c.x + 4.0, c.y)], s);
+            painter.line_segment([Pos2::new(c.x, c.y - 4.0), Pos2::new(c.x, c.y + 4.0)], s);
+            painter.line_segment([Pos2::new(c.x - 2.8, c.y - 2.8), Pos2::new(c.x + 2.8, c.y + 2.8)], s);
+            painter.line_segment([Pos2::new(c.x + 2.8, c.y - 2.8), Pos2::new(c.x - 2.8, c.y + 2.8)], s);
+        }
+        WeatherKind::Sandstorm => {
+            let s = Stroke::new(1.4_f32, accent);
+            painter.line_segment([Pos2::new(c.x - 4.5, c.y - 2.5), Pos2::new(c.x + 3.5, c.y - 2.5)], s);
+            painter.line_segment([Pos2::new(c.x - 3.0, c.y + 0.3), Pos2::new(c.x + 4.5, c.y + 0.3)], s);
+            painter.line_segment([Pos2::new(c.x - 4.0, c.y + 3.0), Pos2::new(c.x + 2.5, c.y + 3.0)], s);
+        }
+    }
+}
+
+/// Estandarte escénico superior-central al entrar en una dimensión (se desvanece suavemente en 3.5s).
+fn draw_dimension_arrival_banner(ctx: &egui::Context, hud: &HudState) {
+    let Some((dim, rem)) = hud.dimension_banner else {
+        return;
+    };
+    if rem <= 0.0 {
+        return;
+    }
+
+    let elapsed = (3.5 - rem).clamp(0.0, 3.5);
+    let fade_in = (elapsed / 0.45).clamp(0.0, 1.0);
+    let fade_out = (rem / 0.75).clamp(0.0, 1.0);
+    let alpha = fade_in.min(fade_out);
+    if alpha <= 0.02 {
+        return;
+    }
+
+    let accent = dimension_accent_color(dim);
+    let bg_alpha = (alpha * 208.0).round() as u8;
+    let border_alpha = (alpha * 185.0).round() as u8;
+    let text_alpha = (alpha * 255.0).round() as u8;
+
+    egui::Area::new(egui::Id::new("vox_hud_dimension_banner"))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 20.0))
+        .order(Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let bg_slot = ui.painter().add(Shape::Noop);
+            let resp = egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
+                .inner_margin(egui::Margin::symmetric(16, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (ic_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                        if alpha > 0.25 {
+                            paint_voxel_icon(
+                                ctx,
+                                ui.painter(),
+                                ic_rect,
+                                dimension_signature_voxel(dim),
+                            );
+                        }
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(
+                                egui::RichText::new(dim.display_name())
+                                    .size(16.5)
+                                    .strong()
+                                    .color(Color32::from_rgba_unmultiplied(
+                                        accent.r(),
+                                        accent.g(),
+                                        accent.b(),
+                                        text_alpha,
+                                    )),
+                            );
+                            ui.label(
+                                egui::RichText::new(dimension_subtitle_es(dim))
+                                    .size(11.5)
+                                    .color(Color32::from_rgba_unmultiplied(
+                                        VoxPalette::TEXT_SECONDARY.r(),
+                                        VoxPalette::TEXT_SECONDARY.g(),
+                                        VoxPalette::TEXT_SECONDARY.b(),
+                                        text_alpha,
+                                    )),
+                            );
+                        });
+                    });
+                });
+
+            let rect = resp.response.rect;
+            let shapes = vec![
+                Shape::rect_filled(
+                    rect.translate(Vec2::new(0.0, 3.0)),
+                    CornerRadius::same(7),
+                    Color32::from_black_alpha((alpha * 95.0).round() as u8),
+                ),
+                Shape::rect_filled(
+                    rect,
+                    CornerRadius::same(6),
+                    Color32::from_rgba_unmultiplied(28, 22, 16, bg_alpha),
+                ),
+                Shape::rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    Stroke::new(
+                        1.2_f32,
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), border_alpha),
+                    ),
+                    StrokeKind::Inside,
+                ),
+                Shape::rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(rect.min.x + 12.0, rect.min.y + 1.5),
+                        Vec2::new((rect.width() - 24.0).max(0.0), 2.0),
+                    ),
+                    CornerRadius::same(1),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), border_alpha),
+                ),
+            ];
+            ui.painter().set(bg_slot, Shape::Vec(shapes));
+        });
+}
+
+/// Notificación transitoria superior-central (ej. recarga en caliente de shaders `F5`).
+fn draw_toast_overlay(ctx: &egui::Context, hud: &HudState, below_banner: bool) {
+    let Some((ref msg, is_error, rem)) = hud.toast_message else {
+        return;
+    };
+    if rem <= 0.0 || msg.is_empty() {
+        return;
+    }
+
+    let alpha = (rem / 0.5).clamp(0.0, 1.0);
+    if alpha <= 0.02 {
+        return;
+    }
+
+    let accent = if is_error {
+        VoxPalette::DANGER
+    } else {
+        VoxPalette::GRASS_HIGHLIGHT
+    };
+    let y_offset = if below_banner { 82.0 } else { 18.0 };
+    let bg_a = (alpha * 226.0).round() as u8;
+    let border_a = (alpha * 210.0).round() as u8;
+    let text_a = (alpha * 255.0).round() as u8;
+
+    egui::Area::new(egui::Id::new("vox_hud_toast_overlay"))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, y_offset))
+        .order(Order::Tooltip)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let bg_slot = ui.painter().add(Shape::Noop);
+            let resp = egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let (pip_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                        let c = pip_rect.center();
+                        ui.painter().add(Shape::convex_polygon(
+                            vec![
+                                Pos2::new(c.x, c.y - 3.8),
+                                Pos2::new(c.x + 3.8, c.y),
+                                Pos2::new(c.x, c.y + 3.8),
+                                Pos2::new(c.x - 3.8, c.y),
+                            ],
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), text_a),
+                            Stroke::NONE,
+                        ));
+                        ui.label(
+                            egui::RichText::new(msg)
+                                .size(12.5)
+                                .strong()
+                                .color(Color32::from_rgba_unmultiplied(
+                                    VoxPalette::TEXT_PRIMARY.r(),
+                                    VoxPalette::TEXT_PRIMARY.g(),
+                                    VoxPalette::TEXT_PRIMARY.b(),
+                                    text_a,
+                                )),
+                        );
+                    });
+                });
+
+            let rect = resp.response.rect;
+            let bg_col = if is_error {
+                Color32::from_rgba_unmultiplied(54, 24, 20, bg_a)
+            } else {
+                Color32::from_rgba_unmultiplied(28, 22, 16, bg_a)
+            };
+            let shapes = vec![
+                Shape::rect_filled(
+                    rect.translate(Vec2::new(0.0, 2.5)),
+                    CornerRadius::same(6),
+                    Color32::from_black_alpha((alpha * 92.0).round() as u8),
+                ),
+                Shape::rect_filled(rect, CornerRadius::same(6), bg_col),
+                Shape::rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    Stroke::new(
+                        1.2_f32,
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), border_a),
+                    ),
+                    StrokeKind::Inside,
+                ),
+            ];
+            ui.painter().set(bg_slot, Shape::Vec(shapes));
         });
 }
 
@@ -234,7 +519,7 @@ fn draw_subtle_mode_tag(ui: &mut egui::Ui, label: &str, accent: Color32, kind: u
     );
 }
 
-fn draw_f3_debug_card(ui: &mut egui::Ui, telemetry: &UiTelemetry) {
+fn draw_f3_debug_card(ui: &mut egui::Ui, hud: &HudState, telemetry: &UiTelemetry) {
     let fps_color = if telemetry.fps >= 90.0 {
         VoxPalette::GRASS_HIGHLIGHT
     } else if telemetry.fps >= 50.0 {
@@ -244,15 +529,15 @@ fn draw_f3_debug_card(ui: &mut egui::Ui, telemetry: &UiTelemetry) {
     };
 
     egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(24, 19, 14, 196))
+        .fill(Color32::from_rgba_unmultiplied(16, 13, 10, 236))
         .stroke(Stroke::new(
             1.0_f32,
-            Color32::from_rgba_unmultiplied(118, 96, 72, 120),
+            Color32::from_rgba_unmultiplied(118, 96, 72, 148),
         ))
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(10, 7))
+        .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().item_spacing.y = 3.0;
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(format!(
@@ -289,9 +574,141 @@ fn draw_f3_debug_card(ui: &mut egui::Ui, telemetry: &UiTelemetry) {
                 ))
                 .monospace()
                 .size(10.5)
-                .color(VoxPalette::TEXT_MUTED),
+                .color(Color32::from_rgb(224, 214, 198)),
             );
+            ui.label(
+                egui::RichText::new(format!(
+                    "Dim: {} · Clima: {} ({:.0}%) · Mobs: {}",
+                    hud.active_dimension.display_name(),
+                    hud.active_weather.kind.display_name(),
+                    hud.active_weather.intensity.clamp(0.0, 1.0) * 100.0,
+                    hud.active_mobs,
+                ))
+                .monospace()
+                .size(10.5)
+                .color(VoxPalette::TEXT_SECONDARY),
+            );
+
+            ui.add_space(3.0);
+            draw_stage_timing_bars(ui, &hud.stage_timings);
         });
+}
+
+/// Dibuja mini barras horizontales de perfilado CPU/GPU en microsegundos para el HUD `F3`.
+pub(crate) fn draw_stage_timing_bars(ui: &mut egui::Ui, t: &FrameStageTimings) {
+    let cpu_stages: [(&str, u32, Color32); 4] = [
+        ("Sim", t.sim_physics_us, VoxPalette::GRASS_HIGHLIGHT),
+        ("Mobs", t.mobs_ai_us, Color32::from_rgb(162, 214, 128)),
+        ("Stream", t.chunk_stream_us, VoxPalette::GOLD_SUN),
+        ("Brickmap", t.brickmap_us, Color32::from_rgb(232, 160, 88)),
+    ];
+    let gpu_stages: [(&str, u32, Color32); 4] = [
+        ("GPU RTGI", t.gpu_shadow_rtgi_us, Color32::from_rgb(122, 212, 224)),
+        ("GPU Opaque", t.gpu_opaque_us, Color32::from_rgb(154, 198, 240)),
+        ("GPU Water/FX", t.gpu_water_fx_us, Color32::from_rgb(186, 152, 236)),
+        ("GPU Post", t.gpu_post_ui_us, Color32::from_rgb(236, 144, 118)),
+    ];
+
+    let max_us = cpu_stages
+        .iter()
+        .chain(gpu_stages.iter())
+        .map(|(_, us, _)| *us)
+        .max()
+        .unwrap_or(0)
+        .max(2_000) as f32;
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (label, us, col) in cpu_stages {
+                paint_mini_timing_bar(ui, label, us, max_us, col);
+            }
+        });
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (label, us, col) in gpu_stages {
+                paint_mini_timing_bar(ui, label, us, max_us, col);
+            }
+        });
+    });
+
+    let cpu_total = t
+        .sim_physics_us
+        .saturating_add(t.mobs_ai_us)
+        .saturating_add(t.chunk_stream_us)
+        .saturating_add(t.brickmap_us);
+    let gpu_sum = t
+        .gpu_shadow_rtgi_us
+        .saturating_add(t.gpu_opaque_us)
+        .saturating_add(t.gpu_water_fx_us)
+        .saturating_add(t.gpu_post_ui_us);
+    let gpu_total = t.gpu_total_us.max(gpu_sum);
+    let ts_tag = if t.gpu_timestamps_supported {
+        "GPU HW"
+    } else {
+        "GPU est."
+    };
+    ui.label(
+        egui::RichText::new(format!(
+            "CPU {} · {ts_tag} {}",
+            format_micros(cpu_total),
+            format_micros(gpu_total)
+        ))
+        .monospace()
+        .size(9.5)
+        .color(Color32::from_rgb(224, 214, 198)),
+    );
+}
+
+fn paint_mini_timing_bar(ui: &mut egui::Ui, label: &str, us: u32, max_us: f32, color: Color32) {
+    let row_w = 186.0_f32;
+    let row_h = 12.0_f32;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+    let p = ui.painter();
+
+    p.text(
+        Pos2::new(rect.min.x, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::monospace(9.5),
+        VoxPalette::TEXT_SECONDARY,
+    );
+
+    let bar_x0 = rect.min.x + 76.0;
+    let bar_w = 62.0;
+    let bar_rect = Rect::from_center_size(
+        Pos2::new(bar_x0 + bar_w * 0.5, rect.center().y),
+        Vec2::new(bar_w, 6.0),
+    );
+    p.rect_filled(bar_rect, CornerRadius::same(2), VoxPalette::BG_INPUT);
+    let frac = (us as f32 / max_us).clamp(0.0, 1.0);
+    if frac > 0.01 {
+        let fill_w = (bar_w * frac).max(2.0);
+        p.rect_filled(
+            Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
+            CornerRadius::same(2),
+            color,
+        );
+    }
+
+    p.text(
+        Pos2::new(rect.max.x, rect.center().y),
+        Align2::RIGHT_CENTER,
+        format_micros(us),
+        FontId::monospace(9.5),
+        VoxPalette::TEXT_PRIMARY,
+    );
+}
+
+fn format_micros(us: u32) -> String {
+    if us >= 10_000 {
+        format!("{:.1}ms", us as f32 / 1000.0)
+    } else if us >= 1_000 {
+        format!("{:.2}ms", us as f32 / 1000.0)
+    } else {
+        format!("{us}us")
+    }
 }
 
 /// Hotbar refinada y compacta (`42px` por casilla) en roble tallado con esquinas musgosas sutiles.

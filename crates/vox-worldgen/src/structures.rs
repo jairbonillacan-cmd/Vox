@@ -22,6 +22,12 @@ use crate::noise::{fbm_2d, hash_f32_2, hash_f32_3};
 pub const SPAWN_MONOLITH_POS: [i64; 2] = [72, -56];
 /// Alias for [`SPAWN_MONOLITH_POS`].
 pub const SPAWN_CITADEL_POS: [i64; 2] = SPAWN_MONOLITH_POS;
+/// Spawn-valley scenic Aetherium Dimension Portal Shrine (marble & gold dais).
+pub const SPAWN_AETHER_PORTAL_POS: [i64; 2] = [-36, -22];
+/// Spawn-valley scenic Umbra Dimension Portal Shrine (sunken obsidian & basalt ring).
+pub const SPAWN_UMBRA_PORTAL_POS: [i64; 2] = [36, 38];
+/// Cozy Explorer's Outpost / Watchtower showcasing the rich v4 timber, masonry, glass & hearth palette.
+pub const SPAWN_OUTPOST_POS: [i64; 2] = [-18, 26];
 
 const MONOLITH_CELL: i64 = 512;
 const ARCADE_CELL: i64 = 256;
@@ -195,6 +201,23 @@ pub fn is_in_structure_clearing(seed: u64, wx: i64, wz: i64) -> bool {
         return true;
     }
 
+    // 1b. Spawn-valley Dimension Portal Shrines & Explorer's Outpost clearings (zero trees clipping portals/walls!)
+    if (wx - SPAWN_AETHER_PORTAL_POS[0]).abs() <= 10 && (wz - SPAWN_AETHER_PORTAL_POS[1]).abs() <= 10
+    {
+        return true;
+    }
+    if (wx - SPAWN_UMBRA_PORTAL_POS[0]).abs() <= 10 && (wz - SPAWN_UMBRA_PORTAL_POS[1]).abs() <= 10
+    {
+        return true;
+    }
+    // Generous ~16-block grassy meadow clearing around Explorer's Outpost & campfire patio (`dx = +5..+8`)
+    // so the cabin, porch, and front lawn breathe cleanly with zero trees clipping into the roof/patio.
+    let odx = wx - (SPAWN_OUTPOST_POS[0] + 2);
+    let odz = wz - SPAWN_OUTPOST_POS[1];
+    if odx * odx + odz * odz <= 16 * 16 {
+        return true;
+    }
+
     // 2. Regional Citadel Spires
     let (mrx, mrz) = (wx.div_euclid(MONOLITH_CELL), wz.div_euclid(MONOLITH_CELL));
     let (mx, mz) = region_anchor(seed, mrx, mrz, MONOLITH_CELL, 80, 0x1010_AAA1);
@@ -248,6 +271,35 @@ pub fn stamp_structures_in_chunk(
         base_z,
         SPAWN_MONOLITH_POS[0],
         SPAWN_MONOLITH_POS[1],
+    );
+
+    // 1a-v4. Overworld Dimension Portal Shrines (Aetherium & Umbra) + Cozy Explorer's Outpost!
+    stamp_aetherium_portal_shrine(
+        seed,
+        chunk,
+        base_x,
+        base_y,
+        base_z,
+        SPAWN_AETHER_PORTAL_POS[0],
+        SPAWN_AETHER_PORTAL_POS[1],
+    );
+    stamp_umbra_portal_shrine(
+        seed,
+        chunk,
+        base_x,
+        base_y,
+        base_z,
+        SPAWN_UMBRA_PORTAL_POS[0],
+        SPAWN_UMBRA_PORTAL_POS[1],
+    );
+    stamp_explorers_outpost(
+        seed,
+        chunk,
+        base_x,
+        base_y,
+        base_z,
+        SPAWN_OUTPOST_POS[0],
+        SPAWN_OUTPOST_POS[1],
     );
 
     // 1b. Regional Grand Gothic Citadel Spires in BirchWhisperForest & AncientAqueductValley
@@ -542,7 +594,7 @@ fn stamp_gothic_citadel_spire(
                         // Suspended wooden lift cage inside atrium at rel_y = 34..36
                         if (34..=36).contains(&rel_y) && adx <= 2 && adz <= 2 {
                             if rel_y == 34 {
-                                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::OAK_LOG);
+                                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::OAK_PLANKS);
                             } else if rel_y == 35 && (adx == 2 || adz == 2) {
                                 let mat = if adx == 2 && adz == 2 {
                                     VoxelId::LANTERN_WARM
@@ -550,6 +602,8 @@ fn stamp_gothic_citadel_spire(
                                     VoxelId::DARK_RUIN_BRICK
                                 };
                                 set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+                            } else if rel_y == 35 && dx == 0 && dz == 0 {
+                                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::WOOD_CRATE);
                             }
                             continue;
                         }
@@ -557,7 +611,7 @@ fn stamp_gothic_citadel_spire(
                         if rel_y > 0 && rel_y % 22 == 0 && cheb >= half_w - 4 {
                             set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::RUIN_BRICK);
                         }
-                        // Ground cathedral paved floor
+                        // Ground cathedral paved floor + subtle explorer camp accents
                         if rel_y == 0 {
                             let floor_mat = if (dx + dz) & 1 == 0 {
                                 VoxelId::LIMESTONE
@@ -565,6 +619,15 @@ fn stamp_gothic_citadel_spire(
                                 VoxelId::RUIN_BRICK
                             };
                             set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, floor_mat);
+                        } else if rel_y == 1 && dx == -10 && (-10..=-8).contains(&dz) {
+                            let decor = if dz == -9 {
+                                VoxelId::BOOKSHELF
+                            } else {
+                                VoxelId::WOOD_CRATE
+                            };
+                            set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, decor);
+                        } else if rel_y == 1 && dx == -8 && dz == -9 {
+                            set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::CAMPFIRE);
                         }
                         continue;
                     }
@@ -698,11 +761,29 @@ fn stamp_gothic_citadel_spire(
                     };
 
                     if carved_open {
+                        // Subtle amber stained-glass clerestory tracery high in Tier 2 central lancet peaks!
+                        if tier == 2 && wall_depth == 1 && (58..=60).contains(&rel_y) && face_u == 0
+                        {
+                            set_inside(
+                                chunk,
+                                base_x,
+                                base_y,
+                                base_z,
+                                wx,
+                                wy,
+                                wz,
+                                VoxelId::STAINED_GLASS_AMBER,
+                            );
+                        }
                         continue;
                     }
 
                     if tier == 1 && wall_depth == 2 && rel_y == 10 && face_u.abs() == 6 {
                         set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::LANTERN_WARM);
+                        continue;
+                    }
+                    if tier == 1 && wall_depth == 0 && rel_y == 2 && face_u.abs() == 6 {
+                        set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::BRAZIER_FIRE);
                         continue;
                     }
 
@@ -856,11 +937,17 @@ fn select_citadel_masonry(
     }
     if is_outer {
         if (wy % 9 == 0 && wear > 0.25) || wear > 0.78 {
-            VoxelId::LIMESTONE
+            if wear > 0.90 {
+                VoxelId::CHISELED_STONE
+            } else {
+                VoxelId::LIMESTONE
+            }
         } else if wear < 0.14 {
             VoxelId::DARK_RUIN_BRICK
-        } else if wear < 0.24 {
-            VoxelId::STONE
+        } else if wear < 0.20 {
+            VoxelId::CRACKED_BRICKS
+        } else if wear < 0.28 {
+            VoxelId::STONE_BRICKS
         } else {
             VoxelId::RUIN_BRICK
         }
@@ -1312,7 +1399,15 @@ fn stamp_mossy_ruins(
                 let mat = if wear > 0.52 {
                     VoxelId::MOSS_STONE
                 } else if cheb == 6 || cheb == 9 {
-                    VoxelId::DARK_RUIN_BRICK
+                    if wear < 0.28 {
+                        VoxelId::CHISELED_STONE
+                    } else {
+                        VoxelId::DARK_RUIN_BRICK
+                    }
+                } else if wear < 0.20 {
+                    VoxelId::CRACKED_BRICKS
+                } else if wear < 0.34 {
+                    VoxelId::STONE_BRICKS
                 } else {
                     VoxelId::RUIN_BRICK
                 };
@@ -1370,8 +1465,8 @@ fn stamp_mossy_ruins(
             set_inside(chunk, base_x, base_y, base_z, cx + dx, ground + 2, cz + dz, VoxelId::DARK_RUIN_BRICK);
         }
     }
-    set_inside(chunk, base_x, base_y, base_z, cx, ground + 3, cz, VoxelId::ANCIENT_PILLAR);
-    set_inside(chunk, base_x, base_y, base_z, cx, ground + 4, cz, VoxelId::LANTERN_WARM);
+    set_inside(chunk, base_x, base_y, base_z, cx, ground + 3, cz, VoxelId::CHISELED_STONE);
+    set_inside(chunk, base_x, base_y, base_z, cx, ground + 4, cz, VoxelId::BRAZIER_FIRE);
 }
 
 // ---------------------------------------------------------------------------
@@ -1572,4 +1667,403 @@ fn stamp_alpine_watchtower(
     }
     set_inside(chunk, base_x, base_y, base_z, cx, deck_y + 2, cz, VoxelId::LAVA_MAGMA);
     set_inside(chunk, base_x, base_y, base_z, cx, deck_y + 3, cz, VoxelId::LANTERN_WARM);
+}
+
+// ---------------------------------------------------------------------------
+// Structure 8: Overworld Aetherium Portal Shrine (`[-36, -22]`)
+// Elevated marble & gold dais with cyan stained glass, gold glow runes,
+// and an unmistakable 5×6 PORTAL_AETHER_FRAME + PORTAL_AETHER_CORE arch!
+// ---------------------------------------------------------------------------
+fn stamp_aetherium_portal_shrine(
+    seed: u64,
+    chunk: &mut Chunk64,
+    base_x: i64,
+    base_y: i64,
+    base_z: i64,
+    cx: i64,
+    cz: i64,
+) {
+    if base_x + CHUNK_SIZE as i64 <= cx - 10
+        || base_x > cx + 10
+        || base_z + CHUNK_SIZE as i64 <= cz - 10
+        || base_z > cz + 10
+    {
+        return;
+    }
+
+    let ground = evaluate_surface_height(seed, cx, cz).max(SEA_LEVEL + 3);
+    if base_y > ground + 14 || base_y + CHUNK_SIZE as i64 <= ground - 10 {
+        return;
+    }
+
+    // 1. Stepped elevated Marble & Gold Dais (`15×15` outer plinth, `11×11` upper sanctuary deck)
+    for dz in -7i64..=7 {
+        for dx in -7i64..=7 {
+            let cheb = dx.abs().max(dz.abs());
+            if dx.abs() + dz.abs() > 11 {
+                continue; // Chamfered octagonal shrine dais
+            }
+            let wx = cx + dx;
+            let wz = cz + dz;
+            let top_y = if cheb <= 5 { ground + 2 } else { ground + 1 };
+            let col_h = evaluate_surface_height(seed, wx, wz);
+            let min_y = (col_h - 4).min(ground - 6);
+
+            for wy in min_y..=top_y {
+                let mat = if wy < ground {
+                    VoxelId::STONE_BRICKS
+                } else if wy == top_y {
+                    if cheb == 5 || cheb == 7 {
+                        VoxelId::GOLD_TEMPLE_BRICK
+                    } else if (dx == 0 || dz == 0) && (2..=4).contains(&cheb) {
+                        VoxelId::GLOW_RUNE_GOLD
+                    } else if cheb == 4 {
+                        VoxelId::CHISELED_STONE
+                    } else {
+                        VoxelId::MARBLE
+                    }
+                } else {
+                    VoxelId::MARBLE
+                };
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+            }
+
+            // Clear headroom above dais
+            for wy in (top_y + 1)..=(ground + 11) {
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::AIR);
+            }
+        }
+    }
+
+    let deck_y = ground + 2;
+
+    // 2. Four corner sun-pillars with glowing cyan stained-glass finials & warm lanterns
+    for &(px, pz) in &[(-4, -4), (4, -4), (-4, 4), (4, 4)] {
+        for dy in 1..=5 {
+            let mat = match dy {
+                1 => VoxelId::CHISELED_STONE,
+                4 => VoxelId::STAINED_GLASS_CYAN,
+                5 => VoxelId::GOLD_BLOCK,
+                _ => VoxelId::ANCIENT_PILLAR,
+            };
+            set_inside(chunk, base_x, base_y, base_z, cx + px, deck_y + dy, cz + pz, mat);
+        }
+        set_inside(chunk, base_x, base_y, base_z, cx + px, deck_y + 6, cz + pz, VoxelId::LANTERN_WARM);
+    }
+
+    // 3. Flanking cyan stained-glass wings beside the portal arch
+    for side in [-3i64, 3i64] {
+        set_inside(chunk, base_x, base_y, base_z, cx + side, deck_y + 1, cz, VoxelId::GOLD_TEMPLE_BRICK);
+        set_inside(chunk, base_x, base_y, base_z, cx + side, deck_y + 2, cz, VoxelId::STAINED_GLASS_CYAN);
+        set_inside(chunk, base_x, base_y, base_z, cx + side, deck_y + 3, cz, VoxelId::STAINED_GLASS_CYAN);
+        set_inside(chunk, base_x, base_y, base_z, cx + side, deck_y + 4, cz, VoxelId::MARBLE);
+    }
+
+    // 4. Centerpiece `5×6` Aetherium Portal Arch (`PORTAL_AETHER_FRAME` + `3×4` `PORTAL_AETHER_CORE`)
+    let portal_base_y = deck_y + 1;
+    for dy in 0i64..=5 {
+        for dx in -2i64..=2 {
+            let is_frame = dy == 0 || dy == 5 || dx.abs() == 2;
+            let mat = if is_frame {
+                VoxelId::PORTAL_AETHER_FRAME
+            } else {
+                VoxelId::PORTAL_AETHER_CORE
+            };
+            set_inside(chunk, base_x, base_y, base_z, cx + dx, portal_base_y + dy, cz, mat);
+        }
+    }
+    set_inside(chunk, base_x, base_y, base_z, cx, portal_base_y + 6, cz, VoxelId::GLOW_RUNE_GOLD);
+    set_inside(chunk, base_x, base_y, base_z, cx - 1, portal_base_y + 6, cz, VoxelId::GOLD_TEMPLE_BRICK);
+    set_inside(chunk, base_x, base_y, base_z, cx + 1, portal_base_y + 6, cz, VoxelId::GOLD_TEMPLE_BRICK);
+}
+
+// ---------------------------------------------------------------------------
+// Structure 9: Overworld Umbra Portal Shrine (`[36, 38]`)
+// Sunken obsidian & basalt ceremonial ring with UMBRA_CRYSTAL, BRAZIER_FIRE,
+// STAINED_GLASS_VIOLET, and a 5×6 PORTAL_UMBRA_FRAME + PORTAL_UMBRA_CORE arch!
+// ---------------------------------------------------------------------------
+fn stamp_umbra_portal_shrine(
+    seed: u64,
+    chunk: &mut Chunk64,
+    base_x: i64,
+    base_y: i64,
+    base_z: i64,
+    cx: i64,
+    cz: i64,
+) {
+    if base_x + CHUNK_SIZE as i64 <= cx - 10
+        || base_x > cx + 10
+        || base_z + CHUNK_SIZE as i64 <= cz - 10
+        || base_z > cz + 10
+    {
+        return;
+    }
+
+    let ground = evaluate_surface_height(seed, cx, cz).max(SEA_LEVEL + 3);
+    if base_y > ground + 14 || base_y + CHUNK_SIZE as i64 <= ground - 10 {
+        return;
+    }
+
+    // 1. Sunken Obsidian & Umbra Basalt Ceremonial Ring (`radius ~7`, recessed basin at `ground - 1`)
+    for dz in -7i64..=7 {
+        for dx in -7i64..=7 {
+            let d2 = dx * dx + dz * dz;
+            if d2 > 54 {
+                continue;
+            }
+            let wx = cx + dx;
+            let wz = cz + dz;
+            let is_outer_ring = d2 >= 36;
+            let floor_y = if is_outer_ring { ground + 1 } else { ground };
+            let col_h = evaluate_surface_height(seed, wx, wz);
+            let min_y = (col_h - 4).min(ground - 6);
+
+            for wy in min_y..=floor_y {
+                let mat = if wy < ground - 1 {
+                    VoxelId::UMBRA_BASALT
+                } else if is_outer_ring {
+                    if ((wx + wz) & 3) == 0 {
+                        VoxelId::OBSIDIAN
+                    } else {
+                        VoxelId::UMBRA_BASALT
+                    }
+                } else if (dx == 0 || dz == 0) && (4..=25).contains(&d2) {
+                    VoxelId::GLOW_RUNE_CYAN
+                } else if (dx + dz) & 1 == 0 {
+                    VoxelId::OBSIDIAN
+                } else {
+                    VoxelId::UMBRA_BASALT
+                };
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+            }
+
+            // Clear headroom cleanly inside ceremonial ring
+            for wy in (floor_y + 1)..=(ground + 11) {
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::AIR);
+            }
+        }
+    }
+
+    // 2. Four corner basalt pedestals crowned with blazing `BRAZIER_FIRE` & glowing `UMBRA_CRYSTAL` shards!
+    for &(px, pz) in &[(-5, -4), (5, -4), (-5, 4), (5, 4)] {
+        set_inside(chunk, base_x, base_y, base_z, cx + px, ground + 2, cz + pz, VoxelId::OBSIDIAN);
+        set_inside(chunk, base_x, base_y, base_z, cx + px, ground + 3, cz + pz, VoxelId::CHISELED_STONE);
+        set_inside(chunk, base_x, base_y, base_z, cx + px, ground + 4, cz + pz, VoxelId::BRAZIER_FIRE);
+    }
+    for &(qx, qz) in &[(-6, 0), (6, 0), (0, -6), (0, 6)] {
+        set_inside(chunk, base_x, base_y, base_z, cx + qx, ground + 2, cz + qz, VoxelId::UMBRA_CRYSTAL);
+        set_inside(chunk, base_x, base_y, base_z, cx + qx, ground + 3, cz + qz, VoxelId::UMBRA_CRYSTAL);
+    }
+
+    // 3. Flanking violet stained-glass obsidian fins
+    for side in [-3i64, 3i64] {
+        set_inside(chunk, base_x, base_y, base_z, cx + side, ground + 1, cz, VoxelId::OBSIDIAN);
+        set_inside(chunk, base_x, base_y, base_z, cx + side, ground + 2, cz, VoxelId::STAINED_GLASS_VIOLET);
+        set_inside(chunk, base_x, base_y, base_z, cx + side, ground + 3, cz, VoxelId::STAINED_GLASS_VIOLET);
+        set_inside(chunk, base_x, base_y, base_z, cx + side, ground + 4, cz, VoxelId::UMBRA_CRYSTAL);
+    }
+
+    // 4. Centerpiece `5×6` Umbra Portal Arch (`PORTAL_UMBRA_FRAME` + `3×4` `PORTAL_UMBRA_CORE`)
+    let portal_base_y = ground + 1;
+    for dy in 0i64..=5 {
+        for dx in -2i64..=2 {
+            let is_frame = dy == 0 || dy == 5 || dx.abs() == 2;
+            let mat = if is_frame {
+                VoxelId::PORTAL_UMBRA_FRAME
+            } else {
+                VoxelId::PORTAL_UMBRA_CORE
+            };
+            set_inside(chunk, base_x, base_y, base_z, cx + dx, portal_base_y + dy, cz, mat);
+        }
+    }
+    set_inside(chunk, base_x, base_y, base_z, cx, portal_base_y + 6, cz, VoxelId::GLOW_RUNE_CYAN);
+    set_inside(chunk, base_x, base_y, base_z, cx - 2, portal_base_y + 6, cz, VoxelId::UMBRA_CRYSTAL);
+    set_inside(chunk, base_x, base_y, base_z, cx + 2, portal_base_y + 6, cz, VoxelId::UMBRA_CRYSTAL);
+}
+
+// ---------------------------------------------------------------------------
+// Structure 10: Cozy Explorer's Outpost / Watchtower (`[-18, 26]`)
+// Showcases the rich v4 building palette: OAK_PLANKS, BIRCH_PLANKS, COBBLESTONE,
+// STONE_BRICKS, GLASS, STAINED_GLASS_AMBER, BOOKSHELF, WOOD_CRATE, CAMPFIRE, LANTERN_WARM!
+// ---------------------------------------------------------------------------
+fn stamp_explorers_outpost(
+    seed: u64,
+    chunk: &mut Chunk64,
+    base_x: i64,
+    base_y: i64,
+    base_z: i64,
+    cx: i64,
+    cz: i64,
+) {
+    if base_x + CHUNK_SIZE as i64 <= cx - 10
+        || base_x > cx + 10
+        || base_z + CHUNK_SIZE as i64 <= cz - 10
+        || base_z > cz + 10
+    {
+        return;
+    }
+
+    let ground = evaluate_surface_height(seed, cx, cz).max(SEA_LEVEL + 2);
+    if base_y > ground + 18 || base_y + CHUNK_SIZE as i64 <= ground - 8 {
+        return;
+    }
+
+    // 1. Stone & Cobblestone Foundation Terrace (`11×11`, `dx, dz in -5..=5`) + Side Campfire Patio (`dx = 6..=8`)
+    for dz in -5i64..=5 {
+        for dx in -5i64..=8 {
+            let wx = cx + dx;
+            let wz = cz + dz;
+            let in_cabin_footprint = (-4..=4).contains(&dx) && dz.abs() <= 4;
+            let in_campfire_patio = dx >= 5 && dz.abs() <= 3;
+            if !in_cabin_footprint && !in_campfire_patio && dx.abs() > 5 {
+                continue;
+            }
+            let col_h = evaluate_surface_height(seed, wx, wz);
+            let min_y = (col_h - 4).min(ground - 5);
+            for wy in min_y..=ground {
+                let mat = if wy == ground && in_cabin_footprint {
+                    if (dx + dz) & 1 == 0 {
+                        VoxelId::OAK_PLANKS
+                    } else {
+                        VoxelId::BIRCH_PLANKS
+                    }
+                } else if wy == ground && in_campfire_patio {
+                    if ((wx + wz) & 1) == 0 {
+                        VoxelId::COBBLESTONE
+                    } else {
+                        VoxelId::STONE_BRICKS
+                    }
+                } else if (wx + wz + wy) % 5 == 0 {
+                    VoxelId::CRACKED_BRICKS
+                } else if (wx + wz) & 1 == 0 {
+                    VoxelId::COBBLESTONE
+                } else {
+                    VoxelId::STONE_BRICKS
+                };
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, mat);
+            }
+            // Clear air above ground floor
+            for wy in (ground + 1)..=(ground + 15) {
+                set_inside(chunk, base_x, base_y, base_z, wx, wy, wz, VoxelId::AIR);
+            }
+        }
+    }
+
+    // 2. Ground Floor Cozy Lodge (`dx, dz in -4..=4`, `dy = 1..=5`)
+    for dy in 1i64..=5 {
+        let wy = ground + dy;
+        for dz in -4i64..=4 {
+            for dx in -4i64..=4 {
+                let is_wall = dx.abs() == 4 || dz.abs() == 4;
+                if !is_wall {
+                    continue;
+                }
+                let is_corner = dx.abs() == 4 && dz.abs() == 4;
+                // Open front doorway facing south (+Z) toward spawn path
+                let is_door = dz == 4 && dx.abs() <= 1 && dy <= 3;
+                if is_door {
+                    continue;
+                }
+                let is_window = !is_corner
+                    && (dy == 2 || dy == 3)
+                    && ((dz.abs() == 4 && dx.abs() == 2)
+                        || (dx.abs() == 4 && dz.abs() <= 1));
+
+                let mat = if is_corner {
+                    VoxelId::OAK_LOG
+                } else if dy == 1 {
+                    if (dx + dz) & 1 == 0 {
+                        VoxelId::COBBLESTONE
+                    } else {
+                        VoxelId::STONE_BRICKS
+                    }
+                } else if is_window {
+                    VoxelId::GLASS
+                } else if dy == 5 {
+                    VoxelId::OAK_LOG
+                } else if dy == 3 {
+                    VoxelId::BIRCH_PLANKS
+                } else {
+                    VoxelId::OAK_PLANKS
+                };
+                set_inside(chunk, base_x, base_y, base_z, cx + dx, wy, cz + dz, mat);
+            }
+        }
+    }
+
+    // Interior furnishings: bookshelves along north wall, supply crates, warm lanterns!
+    for dx in -2i64..=2 {
+        set_inside(chunk, base_x, base_y, base_z, cx + dx, ground + 1, cz - 3, VoxelId::BOOKSHELF);
+        set_inside(chunk, base_x, base_y, base_z, cx + dx, ground + 2, cz - 3, VoxelId::BOOKSHELF);
+    }
+    set_inside(chunk, base_x, base_y, base_z, cx - 3, ground + 1, cz - 2, VoxelId::WOOD_CRATE);
+    set_inside(chunk, base_x, base_y, base_z, cx - 3, ground + 1, cz - 1, VoxelId::WOOD_CRATE);
+    set_inside(chunk, base_x, base_y, base_z, cx - 3, ground + 2, cz - 2, VoxelId::WOOD_CRATE);
+    set_inside(chunk, base_x, base_y, base_z, cx + 3, ground + 1, cz - 2, VoxelId::WOOD_CRATE);
+    set_inside(chunk, base_x, base_y, base_z, cx, ground + 4, cz, VoxelId::LANTERN_WARM);
+    // Warm porch lanterns flanking the entrance
+    set_inside(chunk, base_x, base_y, base_z, cx - 2, ground + 3, cz + 5, VoxelId::LANTERN_WARM);
+    set_inside(chunk, base_x, base_y, base_z, cx + 2, ground + 3, cz + 5, VoxelId::LANTERN_WARM);
+
+    // 3. Second Floor Deck (`dy = 5`) & Watchtower Lantern Turret (`dx, dz in -3..=3`, `dy = 6..=10`)
+    for dz in -4i64..=4 {
+        for dx in -4i64..=4 {
+            if dx.abs() < 4 && dz.abs() < 4 {
+                set_inside(chunk, base_x, base_y, base_z, cx + dx, ground + 5, cz + dz, VoxelId::BIRCH_PLANKS);
+            }
+        }
+    }
+    for dy in 6i64..=10 {
+        let wy = ground + dy;
+        for dz in -3i64..=3 {
+            for dx in -3i64..=3 {
+                let is_wall = dx.abs() == 3 || dz.abs() == 3;
+                if !is_wall {
+                    continue;
+                }
+                let is_corner = dx.abs() == 3 && dz.abs() == 3;
+                let is_amber_window = !is_corner && (dy == 7 || dy == 8) && (dx.abs() <= 1 || dz.abs() <= 1);
+                let mat = if is_corner {
+                    VoxelId::STONE_BRICKS
+                } else if is_amber_window {
+                    VoxelId::STAINED_GLASS_AMBER
+                } else if dy == 6 {
+                    VoxelId::CHISELED_STONE
+                } else {
+                    VoxelId::OAK_PLANKS
+                };
+                set_inside(chunk, base_x, base_y, base_z, cx + dx, wy, cz + dz, mat);
+            }
+        }
+    }
+    // Watchtower interior beacon lantern
+    set_inside(chunk, base_x, base_y, base_z, cx, ground + 9, cz, VoxelId::LANTERN_WARM);
+
+    // 4. Stepped Pitched Timber Roof (`dy = 11..=14`) crowned with warm signal lantern!
+    for step in 0i64..=3 {
+        let r = 4 - step;
+        let wy = ground + 11 + step;
+        for dz in -r..=r {
+            for dx in -r..=r {
+                if dx.abs() == r || dz.abs() == r || step == 3 {
+                    let mat = if (dx + dz) & 1 == 0 {
+                        VoxelId::REDWOOD_PLANKS
+                    } else {
+                        VoxelId::OAK_PLANKS
+                    };
+                    set_inside(chunk, base_x, base_y, base_z, cx + dx, wy, cz + dz, mat);
+                }
+            }
+        }
+    }
+    set_inside(chunk, base_x, base_y, base_z, cx, ground + 15, cz, VoxelId::LANTERN_WARM);
+
+    // 5. Welcoming Outdoor Campfire Hearth + Supply Crates on the Side Stone Patio (`cx + 6, cz`)!
+    set_inside(chunk, base_x, base_y, base_z, cx + 6, ground + 1, cz, VoxelId::CAMPFIRE);
+    for &(ox, oz) in &[(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        set_inside(chunk, base_x, base_y, base_z, cx + 6 + ox, ground, cz + oz, VoxelId::COBBLESTONE);
+    }
+    set_inside(chunk, base_x, base_y, base_z, cx + 7, ground + 1, cz + 2, VoxelId::WOOD_CRATE);
+    set_inside(chunk, base_x, base_y, base_z, cx + 7, ground + 1, cz - 2, VoxelId::OAK_LOG);
+    set_inside(chunk, base_x, base_y, base_z, cx + 7, ground + 2, cz - 2, VoxelId::TORCH_EMISSIVE);
 }

@@ -885,12 +885,34 @@ impl GameSettings {
     }
 
     pub fn load_or_default(path: impl AsRef<Path>) -> Self {
-        match std::fs::read_to_string(path.as_ref()) {
-            Ok(raw) => toml::from_str::<Self>(&raw)
-                .map(Self::sanitized)
-                .unwrap_or_default(),
-            Err(_) => Self::default(),
+        use std::io::Read;
+        const MAX_SETTINGS_FILE_BYTES: usize = 256 * 1024;
+
+        let Ok(file) = std::fs::File::open(path.as_ref()) else {
+            return Self::default();
+        };
+        let Ok(meta) = file.metadata() else {
+            return Self::default();
+        };
+        if !meta.is_file() || meta.len() > MAX_SETTINGS_FILE_BYTES as u64 {
+            return Self::default();
         }
+
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_SETTINGS_FILE_BYTES));
+        if file
+            .take((MAX_SETTINGS_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > MAX_SETTINGS_FILE_BYTES
+        {
+            return Self::default();
+        }
+        let Ok(raw) = String::from_utf8(bytes) else {
+            return Self::default();
+        };
+        toml::from_str::<Self>(&raw)
+            .map(Self::sanitized)
+            .unwrap_or_default()
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
@@ -1053,6 +1075,14 @@ mod tests {
         custom.save(&settings_path).expect("save settings.toml");
         let reloaded = GameSettings::load_or_default(&settings_path);
         assert_eq!(reloaded, custom);
+
+        // Oversized settings.toml (> 256 KiB) falls back cleanly to defaults.
+        let huge = vec![b' '; 256 * 1024 + 64];
+        std::fs::write(&settings_path, huge).expect("write oversized settings");
+        assert_eq!(
+            GameSettings::load_or_default(&settings_path),
+            GameSettings::default()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

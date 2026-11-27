@@ -6,10 +6,9 @@ license.workspace = true
 
 [dependencies]
 cpal.workspace = true
+crossbeam-channel.workspace = true
 glam.workspace = true
 serde.workspace = true
+vox-core.workspace = true
 vox-physics.workspace = true
 vox-voxel.workspace = true
-
-[dev-dependencies]
-vox-core.workspace = true

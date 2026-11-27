@@ -16,6 +16,7 @@ pollster.workspace = true
 serde.workspace = true
 tracing.workspace = true
 vox-core.workspace = true
+vox-ecs.workspace = true
 vox-voxel.workspace = true
 vox-worldgen.workspace = true
 wgpu.workspace = true

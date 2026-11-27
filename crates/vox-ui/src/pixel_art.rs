@@ -1,5 +1,5 @@
 //! Sistema procedural de arte pixel-art e iconos 3D isométricos en Pure Rust (`TextureOptions::NEAREST`):
-//! - Iconos 3D isométricos (`32×32` RGBA) para los 70 bloques colocables (`VoxelId::ALL_PLACEABLE`)
+//! - Iconos 3D isométricos (`32×32` RGBA) para los 105 bloques colocables (`VoxelId::ALL_PLACEABLE`)
 //! - Franja colgante repetible de pasto esmeralda, raíces y flores silvestres (`64×20`)
 //! - Emblema heroico 3D de bloque de pasto (`64×64`) para el menú `ESC`, HUD y Launcher
 //!
@@ -118,6 +118,17 @@ pub fn build_voxel_icon_image(id: VoxelId) -> ColorImage {
     let right_tex = render_tile_16x16(right_tile);
 
     let is_water = id.is_water();
+    let is_translucent = id.is_translucent();
+    let is_glossy = is_water
+        || is_translucent
+        || matches!(
+            id,
+            VoxelId::GLACIER_ICE
+                | VoxelId::PACKED_ICE
+                | VoxelId::GOLD_BLOCK
+                | VoxelId::COPPER_BLOCK
+                | VoxelId::MARBLE
+        );
     let emissive_tint = crate::theme::voxel_emissive_glow(id);
 
     // 1. Halo emisivo suave detrás del cubo para bloques luminosos
@@ -163,8 +174,8 @@ pub fn build_voxel_icon_image(id: VoxelId) -> ColorImage {
                     [1.10 * edge_hi, 1.07 * edge_hi, 1.01 * edge_hi],
                     is_water,
                 );
-                // Destello especular en agua y cristales sobre la cara superior
-                if (is_water || id == VoxelId::GLACIER_ICE || id == VoxelId::PACKED_ICE)
+                // Destello especular en agua, vidrios, metales y cristales sobre la cara superior
+                if is_glossy
                     && ((tx as i32 - ty as i32).abs() <= 1 && (3..=11).contains(&tx))
                 {
                     col[0] = col[0].saturating_add(36);
@@ -229,6 +240,14 @@ pub fn build_voxel_icon_image(id: VoxelId) -> ColorImage {
             (glow.g() as f32 * 0.28) as u8,
             (glow.b() as f32 * 0.28) as u8,
             230,
+        ]
+    } else if is_translucent {
+        let [ar, ag, ab] = id.visual().albedo_rgb;
+        [
+            (ar * 92.0).round().clamp(24.0, 120.0) as u8,
+            (ag * 92.0).round().clamp(24.0, 120.0) as u8,
+            (ab * 92.0).round().clamp(24.0, 120.0) as u8,
+            220,
         ]
     } else {
         [24, 18, 13, 225]
@@ -498,7 +517,7 @@ pub fn build_grass_crest_image() -> ColorImage {
 }
 
 // ---------------------------------------------------------------------------
-// Generador procedural de las 83 caras 16×16 (coherente con el atlas del mundo)
+// Generador procedural de las 122 caras 16×16 (coherente con el atlas del mundo)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
@@ -742,6 +761,144 @@ fn make_coral(x: u32, y: u32, salt: u32, s: [u8; 3], m: [u8; 3], l: [u8; 3]) -> 
     let pore = hash_u32(x, y, salt ^ 0xC04A).is_multiple_of(7);
     let v = if pore { fbm * 0.32 } else { 0.36 + fbm * 0.64 };
     PixelTexel::solid(ramp3(s, m, l, v.clamp(0.0, 1.0)))
+}
+
+fn make_planks(
+    x: u32,
+    y: u32,
+    salt: u32,
+    seam: [u8; 3],
+    s: [u8; 3],
+    m: [u8; 3],
+    l: [u8; 3],
+) -> PixelTexel {
+    let row = y / 4;
+    let ly = y % 4;
+    let joint_x = (row * 5 + 3) % 16;
+    let fbm = tile_fbm(x, y, salt);
+    if ly == 0 || x == joint_x {
+        return PixelTexel::solid(lerp_rgb(seam, s, fbm * 0.25));
+    }
+    let plank_id = hash_f(if x < joint_x { 0 } else { 1 }, row, salt ^ 0x91A4);
+    let grain = ((x as f32 * 0.55 + plank_id * 6.0 + tile_noise(x, y, 4, salt) * 1.4).sin() * 0.5
+        + 0.5)
+        * 0.24;
+    let bevel = if ly == 1 {
+        0.16
+    } else if ly == 3 {
+        -0.12
+    } else {
+        0.0
+    };
+    let v = (0.34 + plank_id * 0.22 + fbm * 0.28 + grain + bevel).clamp(0.0, 1.0);
+    PixelTexel::solid(ramp3(s, m, l, v))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_stained_glass(
+    x: u32,
+    y: u32,
+    salt: u32,
+    frame: [u8; 3],
+    dark: [u8; 3],
+    mid: [u8; 3],
+    light: [u8; 3],
+    clear_glass: bool,
+) -> PixelTexel {
+    let fbm = tile_fbm(x, y, salt);
+    let outer_rim = x == 0 || y == 0 || x == 15 || y == 15;
+    let corner_stud = (x <= 1 || x >= 14) && (y <= 1 || y >= 14);
+    let inner_bevel = x == 1 || y == 1 || x == 14 || y == 14;
+    let glint = (x == 3 && y == 4)
+        || (x == 4 && y == 3)
+        || (x == 5 && y == 2)
+        || (x == 4 && y == 4)
+        || (x == 10 && y == 12)
+        || (x == 11 && y == 11);
+    if corner_stud && !clear_glass {
+        return PixelTexel::solid(lerp_rgb(frame, light, 0.30)).with_alpha(252);
+    }
+    if outer_rim {
+        return PixelTexel::solid(lerp_rgb(frame, light, fbm * 0.30)).with_alpha(248);
+    }
+    if inner_bevel {
+        return PixelTexel::solid(lerp_rgb(mid, light, 0.45 + fbm * 0.35)).with_alpha(224);
+    }
+    if glint {
+        return PixelTexel::solid(lerp_rgb(light, [255, 255, 255], 0.72))
+            .with_alpha(242)
+            .with_emissive(if clear_glass { 0.15 } else { 0.45 });
+    }
+    let dx = (x as f32 - 7.5).abs() / 6.5;
+    let dy = (y as f32 - 7.5).abs() / 6.5;
+    let diamond = (dx + dy).clamp(0.0, 1.0);
+    let rgb = ramp3(dark, mid, light, ((1.0 - diamond * 0.55) * 0.65 + fbm * 0.35).clamp(0.0, 1.0));
+    if clear_glass {
+        PixelTexel::solid(rgb).with_alpha(164)
+    } else {
+        PixelTexel::solid(rgb).with_alpha(182).with_emissive(0.24)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_glow_rune(
+    x: u32,
+    y: u32,
+    salt: u32,
+    stone_s: [u8; 3],
+    stone_m: [u8; 3],
+    stone_l: [u8; 3],
+    rune_mid: [u8; 3],
+    rune_hi: [u8; 3],
+) -> PixelTexel {
+    let fbm = tile_fbm(x, y, salt);
+    let dx = (x as i32 - 7).abs().min((x as i32 - 8).abs());
+    let dy = (y as i32 - 7).abs().min((y as i32 - 8).abs());
+    let border_glyph = ((x == 2 || x == 13) && (2..=13).contains(&y))
+        || ((y == 2 || y == 13) && (2..=13).contains(&x));
+    let diamond_glyph = dx + dy == 4 || (dx == 0 && dy <= 5) || (dy == 0 && dx <= 5);
+    let core_glyph = dx <= 1 && dy <= 1;
+    if core_glyph {
+        PixelTexel::solid(rune_hi).with_emissive(1.0)
+    } else if diamond_glyph || border_glyph {
+        PixelTexel::solid(lerp_rgb(rune_mid, rune_hi, fbm * 0.65)).with_emissive(0.92)
+    } else if x == 0 || y == 0 || x == 15 || y == 15 {
+        PixelTexel::solid(lerp_rgb(stone_s, stone_m, fbm * 0.4))
+    } else {
+        PixelTexel::solid(ramp3(stone_s, stone_m, stone_l, fbm))
+    }
+}
+
+fn make_portal_core(
+    x: u32,
+    y: u32,
+    salt: u32,
+    deep: [u8; 3],
+    mid: [u8; 3],
+    bright: [u8; 3],
+    core: [u8; 3],
+) -> PixelTexel {
+    let fbm = tile_fbm(x, y, salt);
+    let dx = x as f32 - 7.5;
+    let dy = y as f32 - 7.5;
+    let r = (dx * dx + dy * dy).sqrt();
+    let angle = dy.atan2(dx);
+    let swirl = ((r * 1.15 - angle * 2.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+    let v = (swirl * 0.68 + fbm * 0.32).clamp(0.0, 1.0);
+    if r < 2.2 {
+        PixelTexel::solid(lerp_rgb(bright, core, 0.72))
+            .with_alpha(246)
+            .with_emissive(1.0)
+    } else if v > 0.64 {
+        let t = ((v - 0.64) / 0.36).clamp(0.0, 1.0);
+        PixelTexel::solid(lerp_rgb(bright, core, t * 0.65))
+            .with_alpha(234)
+            .with_emissive(0.88 + t * 0.12)
+    } else {
+        PixelTexel::solid(ramp3(deep, mid, bright, v / 0.64))
+            .with_alpha(180)
+            .with_emissive(0.55 + v * 0.30)
+    }
 }
 
 fn eval_tile_texel(layer: u16, x: u32, y: u32) -> PixelTexel {
@@ -1160,6 +1317,500 @@ fn eval_tile_texel(layer: u16, x: u32, y: u32) -> PixelTexel {
                 })
             }
         }
+        // --- Tablones, decoración interior, mampostería y metales (83..=95) ---
+        tile::OAK_PLANKS => make_planks(
+            x,
+            y,
+            salt,
+            [74, 50, 28],
+            [118, 82, 48],
+            [162, 118, 70],
+            [202, 156, 98],
+        ),
+        tile::BIRCH_PLANKS => make_planks(
+            x,
+            y,
+            salt,
+            [134, 118, 86],
+            [176, 158, 118],
+            [212, 194, 148],
+            [240, 224, 182],
+        ),
+        tile::REDWOOD_PLANKS => make_planks(
+            x,
+            y,
+            salt,
+            [62, 26, 18],
+            [96, 44, 30],
+            [142, 70, 46],
+            [178, 98, 66],
+        ),
+        tile::CHERRY_PLANKS => make_planks(
+            x,
+            y,
+            salt,
+            [112, 66, 72],
+            [156, 98, 104],
+            [206, 142, 148],
+            [238, 182, 188],
+        ),
+        tile::BOOKSHELF_SIDE => {
+            // Marco cálido de roble con dos estantes repletos de lomos coloridos de libros
+            let is_shelf_plank = y <= 1 || y == 7 || y == 8 || y >= 14 || x == 0 || x == 15;
+            if is_shelf_plank {
+                make_planks(
+                    x,
+                    y,
+                    salt,
+                    [72, 48, 28],
+                    [116, 80, 46],
+                    [158, 114, 68],
+                    [194, 148, 94],
+                )
+            } else {
+                let shelf_row = if y < 7 { 0u32 } else { 1u32 };
+                let local_y = if y < 7 { y - 2 } else { y - 9 }; // 0..=4
+                let book_slot = (x - 1) / 2; // 7 libros por balda
+                let spine_edge = (x - 1) % 2 == 1;
+                let seed = hash_u32(book_slot, shelf_row, salt ^ 0xB00C);
+                let short_book = (seed & 3) == 0 && local_y == 0;
+                if short_book {
+                    PixelTexel::solid([38, 26, 18])
+                } else {
+                    const SPINES: [([u8; 3], [u8; 3]); 6] = [
+                        ([154, 42, 38], [202, 74, 64]),   // carmesí
+                        ([44, 88, 152], [78, 132, 198]),  // cobalto
+                        ([48, 124, 64], [84, 166, 96]),   // esmeralda
+                        ([176, 126, 40], [224, 174, 68]), // ocre dorado
+                        ([116, 56, 138], [164, 96, 188]), // ciruela
+                        ([168, 148, 116], [216, 198, 162]), // pergamino
+                    ];
+                    let (dark_col, light_col) = SPINES[(seed as usize) % SPINES.len()];
+                    let gold_band = local_y == 1 && !spine_edge && ((seed >> 2) & 1 == 0);
+                    if gold_band {
+                        PixelTexel::solid([242, 202, 86])
+                    } else if spine_edge {
+                        PixelTexel::solid(lerp_rgb(dark_col, [28, 20, 16], 0.35))
+                    } else {
+                        PixelTexel::solid(lerp_rgb(dark_col, light_col, 0.45 + fbm * 0.45))
+                    }
+                }
+            }
+        }
+        tile::WOOD_CRATE => {
+            let rim = x <= 1 || y <= 1 || x >= 14 || y >= 14;
+            let rivet = (x == 1 || x == 14) && (y == 1 || y == 14);
+            let diag = (x as i32 - y as i32).abs() <= 1 && (2..=13).contains(&x);
+            if rivet {
+                PixelTexel::solid([72, 68, 66])
+            } else if rim || diag {
+                let hi = x == 0 || y == 0 || (diag && x == y);
+                let col = if hi {
+                    lerp_rgb([162, 116, 66], [198, 150, 92], fbm)
+                } else {
+                    lerp_rgb([102, 68, 38], [142, 98, 56], fbm)
+                };
+                PixelTexel::solid(col)
+            } else {
+                make_planks(
+                    x,
+                    y,
+                    salt ^ 0xC4A7,
+                    [68, 46, 26],
+                    [106, 74, 42],
+                    [144, 104, 62],
+                    [174, 132, 82],
+                )
+            }
+        }
+        tile::COBBLESTONE => {
+            let row = y / 4;
+            let shift = (row * 3) % 5;
+            let cx = (x + shift) % 5;
+            let cy = y % 4;
+            let mortar = cx == 0 || cy == 0 || (cx == 4 && cy == 3);
+            if mortar {
+                PixelTexel::solid(lerp_rgb([56, 58, 64], [78, 82, 88], fbm))
+            } else {
+                let cid = hash_f((x + shift) / 5, row, salt ^ 0xC0BB);
+                let bevel = if cy == 1 || cx == 1 { 0.18 } else { -0.06 };
+                let v = (0.28 + cid * 0.36 + fbm * 0.26 + bevel).clamp(0.0, 1.0);
+                PixelTexel::solid(ramp3([90, 94, 100], [130, 134, 140], [174, 176, 178], v))
+            }
+        }
+        tile::STONE_BRICKS => make_bricks(
+            x,
+            y,
+            salt,
+            [68, 72, 78],
+            [112, 116, 122],
+            [148, 152, 158],
+            [184, 188, 192],
+        ),
+        tile::CHISELED_STONE => {
+            let d = (x.min(15 - x)).min(y.min(15 - y));
+            if d == 0 {
+                PixelTexel::solid(lerp_rgb([86, 88, 92], [116, 118, 122], fbm))
+            } else if d == 2 || d == 5 {
+                PixelTexel::solid(lerp_rgb([64, 66, 72], [88, 90, 96], fbm))
+            } else if d == 3 || d == 6 {
+                PixelTexel::solid(ramp3([148, 150, 152], [178, 180, 180], [206, 206, 204], fbm))
+            } else {
+                PixelTexel::solid(ramp3([118, 120, 124], [148, 150, 152], [178, 180, 180], fbm))
+            }
+        }
+        tile::CRACKED_BRICKS => {
+            let crack = (x == y && (3..=12).contains(&x))
+                || (x + y == 14 && (5..=10).contains(&x))
+                || (x == 11 && (2..=6).contains(&y))
+                || (y == 10 && (3..=7).contains(&x));
+            if crack {
+                PixelTexel::solid([42, 44, 48])
+            } else {
+                make_bricks(
+                    x,
+                    y,
+                    salt,
+                    [54, 56, 60],
+                    [92, 94, 98],
+                    [124, 126, 130],
+                    [156, 158, 160],
+                )
+            }
+        }
+        tile::MARBLE => {
+            let vein_wave =
+                ((x as f32 * 0.65 + y as f32 * 0.45 + tile_noise(x, y, 4, salt ^ 0x4A4B) * 3.0)
+                    .sin())
+                .abs();
+            if vein_wave < 0.14 {
+                PixelTexel::solid(lerp_rgb([162, 160, 154], [198, 194, 186], fbm))
+            } else {
+                PixelTexel::solid(ramp3([216, 214, 208], [238, 236, 230], [254, 252, 248], fbm))
+            }
+        }
+        tile::COPPER_BLOCK => {
+            let rim = x == 0 || y == 0 || x == 15 || y == 15;
+            let rivet = (x == 2 || x == 13) && (y == 2 || y == 13);
+            let patina = hash_u32(x, y, salt ^ 0xC099).is_multiple_of(29);
+            let sheen = ((x as i32 + y as i32 - 14).abs() <= 2) as u8;
+            if rim {
+                PixelTexel::solid([118, 62, 40])
+            } else if rivet {
+                PixelTexel::solid([242, 164, 118])
+            } else if patina {
+                PixelTexel::solid([94, 174, 148])
+            } else if sheen == 1 {
+                PixelTexel::solid(lerp_rgb([226, 144, 98], [250, 186, 142], fbm))
+            } else {
+                PixelTexel::solid(ramp3([148, 80, 50], [198, 116, 74], [234, 154, 108], fbm))
+            }
+        }
+        tile::GOLD_BLOCK => {
+            let rim = x == 0 || y == 0 || x == 15 || y == 15;
+            let inset = x == 2 || y == 2 || x == 13 || y == 13;
+            let glint = (x as i32 - y as i32).abs() <= 1 && (3..=11).contains(&x);
+            if rim {
+                PixelTexel::solid([154, 106, 24])
+            } else if inset {
+                PixelTexel::solid(if x == 2 || y == 2 {
+                    [255, 240, 142]
+                } else {
+                    [184, 130, 32]
+                })
+            } else if glint {
+                PixelTexel::solid(lerp_rgb([252, 230, 124], [255, 250, 206], fbm))
+            } else {
+                PixelTexel::solid(ramp3([192, 138, 32], [238, 192, 62], [255, 228, 114], fbm))
+            }
+        }
+
+        // --- Vidrios translúcidos, iluminación cálida y runas (96..=106) ---
+        tile::GLASS => make_stained_glass(
+            x,
+            y,
+            salt,
+            [184, 222, 238],
+            [176, 214, 232],
+            [208, 236, 248],
+            [244, 252, 255],
+            true,
+        ),
+        tile::STAINED_GLASS_CYAN => make_stained_glass(
+            x,
+            y,
+            salt,
+            [38, 92, 106],
+            [42, 154, 182],
+            [78, 212, 236],
+            [172, 248, 255],
+            false,
+        ),
+        tile::STAINED_GLASS_AMBER => make_stained_glass(
+            x,
+            y,
+            salt,
+            [114, 72, 28],
+            [184, 116, 26],
+            [238, 174, 52],
+            [255, 230, 132],
+            false,
+        ),
+        tile::STAINED_GLASS_VIOLET => make_stained_glass(
+            x,
+            y,
+            salt,
+            [74, 42, 108],
+            [122, 56, 182],
+            [174, 102, 236],
+            [232, 184, 255],
+            false,
+        ),
+        tile::TORCH_EMISSIVE => {
+            // Antorcha ardiente centrada con cabeza de llama incandescente y soporte tallado
+            let in_flame = (2..=7).contains(&y)
+                && ((y >= 4 && (6..=9).contains(&x)) || (y < 4 && (7..=8).contains(&x)));
+            let in_core = (4..=6).contains(&y) && (7..=8).contains(&x);
+            let in_shaft = (8..=14).contains(&y) && (7..=8).contains(&x);
+            let spark = (x == 5 && y == 3) || (x == 10 && y == 4);
+            if in_core {
+                PixelTexel::solid([255, 250, 212]).with_emissive(1.0)
+            } else if in_flame {
+                let heat = (7 - y) as f32 / 5.0;
+                PixelTexel::solid(ramp3([240, 108, 22], [255, 178, 52], [255, 232, 128], heat))
+                    .with_emissive(0.95)
+            } else if spark {
+                PixelTexel::solid([255, 210, 88]).with_emissive(0.9)
+            } else if in_shaft {
+                PixelTexel::solid(lerp_rgb([104, 68, 38], [148, 102, 58], fbm))
+            } else {
+                // Halo cálido sobre soporte de piedra oscura tallada
+                let dx = x as f32 - 7.5;
+                let dy = y as f32 - 5.5;
+                let glow = (1.0 - (dx * dx + dy * dy).sqrt() / 9.5).clamp(0.0, 1.0);
+                PixelTexel::solid(lerp_rgb([52, 46, 44], [156, 94, 44], glow * 0.65))
+                    .with_emissive(glow * 0.35)
+            }
+        }
+        tile::BRAZIER_TOP => {
+            let rim = x <= 1 || y <= 1 || x >= 14 || y >= 14;
+            if rim {
+                PixelTexel::solid(lerp_rgb([44, 42, 48], [76, 72, 80], fbm))
+            } else {
+                let dx = (x as f32 - 7.5) / 5.5;
+                let dy = (y as f32 - 7.5) / 5.5;
+                let heat = (1.0 - (dx * dx + dy * dy).sqrt() * 0.7 + (fbm - 0.5) * 0.45)
+                    .clamp(0.0, 1.0);
+                PixelTexel::solid(ramp3([186, 42, 12], [248, 118, 24], [255, 236, 126], heat))
+                    .with_emissive(0.70 + heat * 0.30)
+            }
+        }
+        tile::BRAZIER_SIDE => {
+            let rim = y <= 1 || y >= 14 || x == 0 || x == 15;
+            let bar = x.is_multiple_of(4) || y == 8;
+            if rim || bar {
+                PixelTexel::solid(lerp_rgb([42, 40, 46], [76, 74, 82], fbm))
+            } else {
+                let heat = (1.0 - (y as f32 / 15.0) * 0.5 + fbm * 0.35).clamp(0.2, 1.0);
+                PixelTexel::solid(ramp3([192, 46, 14], [248, 122, 26], [255, 224, 96], heat))
+                    .with_emissive(0.82)
+            }
+        }
+        tile::CAMPFIRE_TOP => {
+            let dx = (x as f32 - 7.5).abs();
+            let dy = (y as f32 - 7.5).abs();
+            let r = (dx * dx + dy * dy).sqrt();
+            let log_cross = ((x as i32 - y as i32).abs() <= 1 || (x + y).abs_diff(15) <= 1) && r > 3.2;
+            if r < 3.6 {
+                let t = (1.0 - r / 3.6).clamp(0.0, 1.0);
+                PixelTexel::solid(ramp3([242, 102, 20], [255, 184, 54], [255, 246, 186], t))
+                    .with_emissive(0.95)
+            } else if log_cross {
+                PixelTexel::solid(ramp3([72, 46, 28], [116, 76, 44], [148, 100, 60], fbm))
+            } else {
+                PixelTexel::solid(ramp3([58, 38, 28], [112, 48, 22], [218, 92, 24], fbm))
+                    .with_emissive(0.42 * fbm)
+            }
+        }
+        tile::CAMPFIRE_SIDE => {
+            if y >= 11 {
+                // Piedras del fogón en la base
+                let stone_seam = x.is_multiple_of(4) || y == 11;
+                if stone_seam {
+                    PixelTexel::solid([58, 58, 64])
+                } else {
+                    PixelTexel::solid(ramp3([92, 94, 100], [126, 128, 134], [156, 158, 162], fbm))
+                }
+            } else if y >= 6 {
+                // Troncos cruzados con brasas ardientes entre ellos
+                let ember = (y == 7 || y == 9) && (4..=11).contains(&x);
+                if ember {
+                    PixelTexel::solid(lerp_rgb([238, 92, 20], [255, 206, 74], fbm))
+                        .with_emissive(0.90)
+                } else {
+                    PixelTexel::solid(ramp3([76, 48, 28], [118, 78, 46], [150, 102, 62], fbm))
+                }
+            } else {
+                // Llamas altas
+                let dx = (x as f32 - 7.5).abs();
+                if dx < (y as f32 + 2.0) * 0.9 {
+                    let t = (1.0 - dx / 6.0).clamp(0.0, 1.0);
+                    PixelTexel::solid(ramp3([236, 94, 18], [255, 178, 48], [255, 244, 178], t))
+                        .with_emissive(0.95)
+                } else {
+                    PixelTexel::solid([48, 34, 24])
+                }
+            }
+        }
+        tile::GLOW_RUNE_GOLD => make_glow_rune(
+            x,
+            y,
+            salt,
+            [44, 42, 46],
+            [68, 64, 68],
+            [92, 86, 90],
+            [244, 178, 46],
+            [255, 242, 164],
+        ),
+        tile::GLOW_RUNE_CYAN => make_glow_rune(
+            x,
+            y,
+            salt,
+            [36, 44, 54],
+            [56, 68, 82],
+            [80, 94, 110],
+            [42, 214, 236],
+            [188, 255, 255],
+        ),
+
+        // --- Set dimensional Aetherium, Umbra y Portales (107..=121) ---
+        tile::AETHER_STONE => {
+            let strata = ((y as f32 * 0.75 + tile_noise(x, y, 4, salt) * 2.0).sin() * 0.5 + 0.5) * 0.35;
+            let v = (0.35 + fbm * 0.45 + strata).clamp(0.0, 1.0);
+            PixelTexel::solid(ramp3([164, 178, 202], [202, 214, 234], [238, 244, 254], v))
+        }
+        tile::AETHER_GRASS_TOP => {
+            if hash_u32(x, y, salt ^ 0xAE74).is_multiple_of(17) {
+                PixelTexel::solid([252, 240, 166])
+            } else {
+                make_grass_top(x, y, salt, [56, 152, 148], [94, 202, 192], [156, 238, 228])
+            }
+        }
+        tile::AETHER_GRASS_SIDE => make_grass_side(
+            x,
+            y,
+            salt,
+            [56, 152, 148],
+            [94, 202, 192],
+            [154, 238, 226],
+            [164, 178, 202],
+            [202, 214, 234],
+            [236, 242, 252],
+        ),
+        tile::AETHER_LOG_SIDE => {
+            make_bark_vertical(x, y, salt, [168, 158, 138], [212, 204, 184], [244, 238, 220])
+        }
+        tile::AETHER_LOG_TOP => {
+            make_wood_top(x, y, salt, [224, 216, 194], [192, 168, 122], [244, 230, 188])
+        }
+        tile::AETHER_LEAVES => {
+            make_leaves(x, y, salt, [82, 168, 182], [138, 218, 228], [204, 248, 252])
+        }
+        tile::CLOUD_SOLID => {
+            let puff = tile_noise(x, y, 4, salt ^ 0xC10D);
+            let shade_bot = if y >= 13 { -0.22 } else { 0.0 };
+            let v = (0.45 + puff * 0.45 + fbm * 0.20 + shade_bot).clamp(0.0, 1.0);
+            PixelTexel::solid(ramp3([206, 218, 238], [238, 244, 252], [255, 255, 255], v))
+        }
+        tile::GOLD_TEMPLE_BRICK => make_bricks(
+            x,
+            y,
+            salt,
+            [148, 114, 48],
+            [196, 154, 62],
+            [234, 196, 98],
+            [255, 234, 154],
+        ),
+        tile::UMBRA_BASALT => {
+            make_bark_vertical(x, y, salt, [26, 22, 36], [44, 38, 58], [68, 58, 86])
+        }
+        tile::UMBRA_MOSS => {
+            let moss = tile_noise(x, y, 4, salt ^ 0x5B4A) + (fbm - 0.5) * 0.25;
+            if moss > 0.44 {
+                let t = ((moss - 0.44) / 0.56).clamp(0.0, 1.0);
+                let spore = hash_u32(x, y, salt ^ 0x590E).is_multiple_of(13);
+                if spore {
+                    PixelTexel::solid([136, 252, 234]).with_emissive(0.95)
+                } else {
+                    PixelTexel::solid(ramp3([22, 92, 90], [42, 154, 146], [88, 218, 202], t))
+                        .with_emissive(0.45 + t * 0.35)
+                }
+            } else {
+                PixelTexel::solid(ramp3([26, 22, 36], [42, 36, 56], [62, 54, 80], fbm))
+            }
+        }
+        tile::UMBRA_CRYSTAL => {
+            let facet = tile_noise(x, y, 4, salt ^ 0x5C47);
+            let ridge = (x as i32 - y as i32).rem_euclid(6) == 0
+                || (x as i32 + y as i32).rem_euclid(7) == 0;
+            if ridge {
+                PixelTexel::solid([252, 194, 255]).with_emissive(1.0)
+            } else {
+                PixelTexel::solid(ramp3(
+                    [92, 24, 134],
+                    [184, 58, 226],
+                    [236, 128, 254],
+                    facet * 0.65 + fbm * 0.35,
+                ))
+                .with_emissive(0.72)
+            }
+        }
+        tile::PORTAL_AETHER_FRAME => {
+            let border = x <= 1 || y <= 1 || x >= 14 || y >= 14;
+            let gem = (x == 3 || x == 12) && (y == 3 || y == 12);
+            let trim = x == 2 || y == 2 || x == 13 || y == 13;
+            if gem {
+                PixelTexel::solid([118, 238, 255]).with_emissive(0.85)
+            } else if border {
+                PixelTexel::solid(ramp3([186, 152, 68], [228, 194, 98], [252, 230, 148], fbm))
+            } else if trim {
+                PixelTexel::solid([152, 122, 54])
+            } else {
+                PixelTexel::solid(ramp3([204, 202, 192], [232, 228, 214], [248, 244, 232], fbm))
+            }
+        }
+        tile::PORTAL_AETHER_CORE => make_portal_core(
+            x,
+            y,
+            salt,
+            [36, 156, 212],
+            [94, 216, 248],
+            [178, 246, 255],
+            [252, 254, 240],
+        ),
+        tile::PORTAL_UMBRA_FRAME => {
+            let border = x <= 1 || y <= 1 || x >= 14 || y >= 14;
+            let gem = (x == 3 || x == 12) && (y == 3 || y == 12);
+            let trim = x == 2 || y == 2 || x == 13 || y == 13;
+            if gem {
+                PixelTexel::solid([224, 108, 255]).with_emissive(0.88)
+            } else if trim {
+                PixelTexel::solid([122, 56, 168])
+            } else if border {
+                PixelTexel::solid(ramp3([28, 20, 44], [50, 36, 76], [76, 54, 108], fbm))
+            } else {
+                PixelTexel::solid(ramp3([20, 16, 30], [36, 28, 52], [58, 44, 82], fbm))
+            }
+        }
+        tile::PORTAL_UMBRA_CORE => make_portal_core(
+            x,
+            y,
+            salt,
+            [74, 20, 128],
+            [156, 48, 218],
+            [226, 118, 255],
+            [255, 212, 255],
+        ),
         _ => PixelTexel::solid(ramp3([128, 128, 128], [164, 164, 164], [192, 192, 192], fbm)),
     }
 }

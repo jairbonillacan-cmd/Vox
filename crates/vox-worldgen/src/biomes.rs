@@ -11,12 +11,14 @@
 use serde::{Deserialize, Serialize};
 use vox_core::BiomeId;
 use vox_voxel::VoxelId;
+use wide::{CmpLt, f32x8};
 
 use crate::SEA_LEVEL;
 use crate::noise::{
-    continentalness_to_elevation, domain_warp_2d, erosion_to_roughness, fbm_2d, hash_to_unit_f32,
-    lerp, peaks_to_spire_factor, ridged_2d, sample_river_network, simplex_2d, smoothstep,
-    stepped_terrace, worley_2d, worley_2d_vec,
+    continentalness_to_elevation, domain_warp_2d, domain_warp_2d_x8, erosion_to_roughness, fbm_2d,
+    fbm_2d_x8, hash_to_unit_f32, lerp, lerp_x8, peaks_to_spire_factor, ridged_2d, ridged_2d_x8,
+    sample_river_network, sample_river_network_x8, simplex_2d, simplex_2d_x8, smoothstep,
+    smoothstep_x8, stepped_terrace, worley_2d, worley_2d_vec,
 };
 
 /// 5-dimensional continuous climate vector (all axes in `[-1.0, 1.0]`).
@@ -494,7 +496,7 @@ pub const fn palette_for_biome(biome: BiomeId) -> BiomePalette {
             surface_alt: VoxelId::SNOW_CAP,
             subsurface: VoxelId::SLATE,
             cliff_primary: VoxelId::SLATE,
-            cliff_secondary: VoxelId::GRANITE,
+            cliff_secondary: VoxelId::LIMESTONE,
             deep_stone: VoxelId::SLATE,
             underwater_bed: VoxelId::SLATE,
             shore: VoxelId::SNOW,
@@ -673,6 +675,16 @@ fn stretch_climate(raw: f32) -> f32 {
     (raw * 2.25).tanh()
 }
 
+/// 8-wide SIMD version of [`stretch_climate`] (`tanh(raw * 2.25)`).
+#[inline]
+fn stretch_climate_x8(raw: f32x8) -> f32x8 {
+    let two_x = (raw * f32x8::splat(4.5))
+        .fast_max(f32x8::splat(-12.0))
+        .fast_min(f32x8::splat(12.0));
+    let e2x = two_x.exp();
+    (e2x - f32x8::ONE) / (e2x + f32x8::ONE)
+}
+
 /// Samples the continuous 5D climate field at world column `(wx, wz)`.
 /// Wide continental macro scale (~450–800m cohesive regions) so every biome sweeps majestically
 /// across the horizon while all 24 biomes remain naturally represented & `<1 ms` locatable.
@@ -749,10 +761,92 @@ pub fn sample_climate_5d(seed: u64, wx: i64, wz: i64) -> Climate5D {
     }
 }
 
-/// Evaluates the top-3 closest biomes and their smooth RBF blend weights at `(wx, wz)`.
+/// 8-wide SIMD 5D climate sampler for 8 consecutive columns `(wx0..wx0+8, wz)`.
 #[inline]
-pub fn sample_biome_blend(seed: u64, wx: i64, wz: i64) -> BiomeBlend {
-    let climate = sample_climate_5d(seed, wx, wz);
+pub fn sample_climate_5d_x8(seed: u64, wx0: i64, wz: i64) -> [Climate5D; 8] {
+    let base_x = wx0 as f32;
+    let fx = f32x8::splat(base_x) + f32x8::new([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    let fz = f32x8::splat(wz as f32);
+
+    let warp_freq = f32x8::splat(0.000_68);
+    let warp_amp = f32x8::splat(96.0);
+    let warp_x = simplex_2d_x8(fx * warp_freq, fz * warp_freq, seed ^ 0x41A3_0001) * warp_amp;
+    let warp_z = simplex_2d_x8(
+        fx * warp_freq + f32x8::splat(47.3),
+        fz * warp_freq - f32x8::splat(61.9),
+        seed ^ 0x5E6F_7A8B,
+    ) * warp_amp;
+    let ux = fx + warp_x;
+    let uz = fz + warp_z;
+
+    let mut temp = stretch_climate_x8(fbm_2d_x8(
+        ux * f32x8::splat(0.000_74) + f32x8::splat(13.7),
+        uz * f32x8::splat(0.000_74) - f32x8::splat(29.4),
+        seed ^ 0xA1B2_0001,
+        2,
+    ));
+    let mut moist = stretch_climate_x8(fbm_2d_x8(
+        ux * f32x8::splat(0.000_78) - f32x8::splat(71.2),
+        uz * f32x8::splat(0.000_78) + f32x8::splat(43.8),
+        seed ^ 0xB2C3_0002,
+        2,
+    ));
+    let mut cont = stretch_climate_x8(fbm_2d_x8(
+        ux * f32x8::splat(0.000_70) + f32x8::splat(109.5),
+        uz * f32x8::splat(0.000_70) + f32x8::splat(17.1),
+        seed ^ 0xC3D4_0003,
+        2,
+    ));
+    let mut erosion = stretch_climate_x8(fbm_2d_x8(
+        ux * f32x8::splat(0.000_82) - f32x8::splat(54.6),
+        uz * f32x8::splat(0.000_82) - f32x8::splat(88.3),
+        seed ^ 0xD4E5_0004,
+        2,
+    ));
+    let mut weird = stretch_climate_x8(fbm_2d_x8(
+        ux * f32x8::splat(0.000_85) + f32x8::splat(37.9),
+        uz * f32x8::splat(0.000_85) - f32x8::splat(112.4),
+        seed ^ 0xE5F6_0005,
+        2,
+    ));
+
+    let vdx = fx - f32x8::splat(40.0);
+    let vdz = fz + f32x8::splat(28.0);
+    let dist_sq = vdx * vdx + vdz * vdz;
+    let in_valley = dist_sq.cmp_lt(f32x8::splat(420.0 * 420.0));
+    if in_valley.any() {
+        let fade = f32x8::ONE - smoothstep_x8(195.0, 420.0, dist_sq.sqrt());
+        temp = in_valley.blend(lerp_x8(temp, f32x8::splat(0.06), fade * f32x8::splat(0.94)), temp);
+        moist = in_valley.blend(lerp_x8(moist, f32x8::splat(0.20), fade * f32x8::splat(0.94)), moist);
+        cont = in_valley.blend(lerp_x8(cont, f32x8::splat(0.14), fade * f32x8::splat(0.90)), cont);
+        erosion = in_valley.blend(
+            lerp_x8(erosion, f32x8::splat(0.42), fade * f32x8::splat(0.92)),
+            erosion,
+        );
+        weird = in_valley.blend(
+            lerp_x8(weird, f32x8::splat(-0.34), fade * f32x8::splat(0.94)),
+            weird,
+        );
+    }
+
+    let t = temp.to_array();
+    let m = moist.to_array();
+    let c = cont.to_array();
+    let e = erosion.to_array();
+    let w = weird.to_array();
+
+    std::array::from_fn(|i| Climate5D {
+        temperature: t[i],
+        moisture: m[i],
+        continentalness: c[i],
+        erosion: e[i],
+        weirdness: w[i],
+    })
+}
+
+/// Evaluates the top-3 closest biomes and their smooth RBF blend weights from a precomputed [`Climate5D`].
+#[inline]
+fn blend_from_climate(climate: Climate5D) -> BiomeBlend {
     let c = climate.as_array();
 
     let mut best_scores = [f32::MAX; 3];
@@ -796,6 +890,12 @@ pub fn sample_biome_blend(seed: u64, wx: i64, wz: i64) -> BiomeBlend {
         weights: [w0 * inv_sum, w1 * inv_sum, w2 * inv_sum],
         climate,
     }
+}
+
+/// Evaluates the top-3 closest biomes and their smooth RBF blend weights at `(wx, wz)`.
+#[inline]
+pub fn sample_biome_blend(seed: u64, wx: i64, wz: i64) -> BiomeBlend {
+    blend_from_climate(sample_climate_5d(seed, wx, wz))
 }
 
 /// Fast O(1) biome lookup for HUD display, flora placement, and biome blending.
@@ -1426,6 +1526,212 @@ pub fn evaluate_column(seed: u64, wx: i64, wz: i64) -> ColumnSample {
         crater_cliff_factor: primary_extras.crater_cliff_factor * blend.weights[0],
         climate: blend.climate,
     }
+}
+
+/// Vectorized 8-column batch evaluator (`wx0..wx0+8, wz`) powered by `wide::f32x8` SIMD noise kernels.
+/// Computes 5D climate, domain warp, hills FBM, micro detail, ridged spires, oases, and river networks
+/// 8 columns at a time with numerical parity against scalar [`evaluate_column`].
+pub fn evaluate_columns_x8(seed: u64, wx0: i64, wz: i64) -> [ColumnSample; 8] {
+    let climates = sample_climate_5d_x8(seed, wx0, wz);
+    let blends: [BiomeBlend; 8] = std::array::from_fn(|i| blend_from_climate(climates[i]));
+
+    let fx_vec =
+        f32x8::splat(wx0 as f32) + f32x8::new([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    let fz_vec = f32x8::splat(wz as f32);
+
+    let (ux_vec, uz_vec) = domain_warp_2d_x8(fx_vec, fz_vec, 0.0048, 28.0, seed ^ 0x1111_2222);
+    let hills_vec = fbm_2d_x8(
+        ux_vec * f32x8::splat(0.0076),
+        uz_vec * f32x8::splat(0.0076),
+        seed ^ 0x3333_4444,
+        3,
+    );
+    let detail_vec = simplex_2d_x8(
+        ux_vec * f32x8::splat(0.034),
+        uz_vec * f32x8::splat(0.034),
+        seed ^ 0x5555_6666,
+    );
+    let ridge_vec = ridged_2d_x8(
+        ux_vec * f32x8::splat(0.0062),
+        uz_vec * f32x8::splat(0.0062),
+        seed ^ 0x7777_8888,
+        3,
+    );
+
+    let any_oasis = blends.iter().any(|b| {
+        b.biomes[0] == BiomeId::GoldenSandDunes
+            || (b.weights[1] > 0.03 && b.biomes[1] == BiomeId::GoldenSandDunes)
+    });
+    let oasis_arr = if any_oasis {
+        (fbm_2d_x8(
+            fx_vec * f32x8::splat(0.011) + f32x8::splat(21.0),
+            fz_vec * f32x8::splat(0.011) - f32x8::splat(37.0),
+            seed ^ 0x0A51_5001,
+            2,
+        ) * f32x8::HALF
+            + f32x8::HALF)
+            .to_array()
+    } else {
+        [0.0; 8]
+    };
+
+    let any_rivers = blends.iter().any(|b| biome_allows_rivers(b.primary));
+    let (river_bed_arr, river_basin_arr) = if any_rivers {
+        let (b, v) = sample_river_network_x8(seed, fx_vec, fz_vec);
+        (b.to_array(), v.to_array())
+    } else {
+        ([0.0; 8], [0.0; 8])
+    };
+
+    let fx_arr = fx_vec.to_array();
+    let fz = wz as f32;
+    let ux_arr = ux_vec.to_array();
+    let uz_arr = uz_vec.to_array();
+    let hills_arr = hills_vec.to_array();
+    let detail_arr = detail_vec.to_array();
+    let ridge_arr = ridge_vec.to_array();
+
+    std::array::from_fn(|lane| {
+        let blend = blends[lane];
+        let primary = blend.primary;
+        let fx = fx_arr[lane];
+        let ux = ux_arr[lane];
+        let uz = uz_arr[lane];
+        let hills = hills_arr[lane];
+        let detail = detail_arr[lane];
+        let ridge = ridge_arr[lane];
+
+        let needs_voronoi = biome_uses_voronoi(blend.biomes[0])
+            || (blend.weights[1] > 0.03 && biome_uses_voronoi(blend.biomes[1]))
+            || (blend.weights[2] > 0.03 && biome_uses_voronoi(blend.biomes[2]));
+
+        let voronoi = if needs_voronoi {
+            let v_scale = voronoi_scale_for_biome(primary);
+            worley_2d(fx * v_scale, fz * v_scale, seed ^ 0x9999_AAAA)
+        } else {
+            (0.5, 1.0, 0)
+        };
+
+        let needs_oasis = blend.biomes[0] == BiomeId::GoldenSandDunes
+            || (blend.weights[1] > 0.03 && blend.biomes[1] == BiomeId::GoldenSandDunes);
+        let oasis = if needs_oasis { oasis_arr[lane] } else { 0.0 };
+
+        let mut blended_h = 0.0f32;
+        let mut weight_sum = 0.0f32;
+        let mut primary_extras = BiomeReliefExtras::default();
+
+        for i in 0..3 {
+            let w = blend.weights[i];
+            if i > 0 && w < 0.02 {
+                continue;
+            }
+            let b = blend.biomes[i];
+            let v_for_b = if i > 0
+                && biome_uses_voronoi(b)
+                && voronoi_scale_for_biome(b) != voronoi_scale_for_biome(primary)
+            {
+                let s = voronoi_scale_for_biome(b);
+                worley_2d(fx * s, fz * s, seed ^ 0x9999_AAAA)
+            } else {
+                voronoi
+            };
+            let (bh, extras) = biome_target_height(
+                b,
+                fx,
+                fz,
+                ux,
+                uz,
+                hills,
+                detail,
+                ridge,
+                blend.climate,
+                v_for_b,
+                oasis,
+                seed,
+            );
+            if i == 0 {
+                primary_extras = extras;
+            }
+            blended_h += bh * w;
+            weight_sum += w;
+        }
+
+        let mut h_f = blended_h / weight_sum.max(1e-5);
+
+        let mut river_factor = 0.0f32;
+        if biome_allows_rivers(primary) {
+            let bed = river_bed_arr[lane];
+            let basin = river_basin_arr[lane];
+            if basin > 0.005 {
+                let sea = SEA_LEVEL as f32;
+                let valley_floor = sea + 1.8;
+                let eased_basin = basin * (1.0 - smoothstep(105.0, 145.0, h_f));
+                h_f = lerp(
+                    h_f,
+                    h_f.min(valley_floor + (h_f - sea).max(0.0) * 0.18),
+                    eased_basin,
+                );
+                if bed > 0.01 && h_f < sea + 24.0 {
+                    let bed_target = sea - 2.6;
+                    h_f = lerp(h_f, bed_target, smoothstep(0.18, 0.82, bed));
+                }
+                river_factor = bed.max(basin * 0.35);
+            }
+        }
+
+        let final_h = h_f.round().clamp(4.0, 288.0) as i64;
+
+        let pool_surface_est = if primary_extras.cliff_pool_level > 0 {
+            let delta = primary_extras.cliff_pool_level
+                - (blended_h / weight_sum.max(1e-5)).round() as i64;
+            if (1..=6).contains(&delta) {
+                primary_extras.cliff_pool_level
+            } else if blend.weights[0] > 0.72 && primary_extras.cliff_pool_level > final_h {
+                (final_h + 4).min(primary_extras.cliff_pool_level)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let cliff_pool_level = if blend.weights[0] > 0.72
+            && pool_surface_est > final_h
+            && (pool_surface_est - final_h) <= 6
+        {
+            pool_surface_est.min(244)
+        } else {
+            0
+        };
+        let waterfall_top =
+            if blend.weights[0] > 0.86 && primary_extras.waterfall_top > final_h + 4 {
+                primary_extras.waterfall_top.min(244)
+            } else {
+                0
+            };
+
+        let water_level = match primary {
+            BiomeId::VolcanicBasaltCaldera => SEA_LEVEL - 1,
+            _ => SEA_LEVEL,
+        };
+
+        ColumnSample {
+            height: final_h,
+            biome: primary,
+            secondary_biome: blend.biomes[1],
+            primary_weight: blend.weights[0],
+            water_level,
+            voronoi_f1: voronoi.0,
+            voronoi_edge: voronoi.1 - voronoi.0,
+            voronoi_cell: voronoi.2,
+            oasis_factor: oasis,
+            river_factor,
+            cliff_pool_level,
+            waterfall_top,
+            sea_stack_factor: primary_extras.sea_stack_factor * blend.weights[0],
+            crater_cliff_factor: primary_extras.crater_cliff_factor * blend.weights[0],
+            climate: blend.climate,
+        }
+    })
 }
 
 /// Evaluates only the blended surface height at `(wx, wz)`.

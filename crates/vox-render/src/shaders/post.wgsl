@@ -1,16 +1,24 @@
-// Post-proceso final (Vox v3): mezcla HDR + Rayos Crepusculares Volumétricos (suavizado tent 5-tap)
-// + Bloom físico + AgX Filmic Tone Mapping (Troy Sobotka), negros profundos limpios,
-// viñeta sutil y dithering IGN anti-banding.
+// Final Post-Process Pass (Vox Engine v4):
+// - Optional AMD RCAS-style contrast-adaptive sharpening (`taa_sharpen`, 0 extra taps when disabled!)
+// - Volumetric god-ray 5-tap tent composition (0 extra taps when disabled!)
+// - Physical 4-level Bloom composition (0 extra taps when disabled!)
+// - Shared AgX Filmic Tonemapper + exact sRGB encode + IGN dither via `vox::tonemap`.
+
+#import vox::tonemap::{agx_tonemap_srgb, srgb_to_linear, ign, rcas_sharpen}
 
 struct PostUniforms {
     bloom_intensity: f32,
     exposure: f32,
     vignette: f32,
-    output_is_srgb: f32,       // 1.0 cuando el swapchain ya es *Srgb
-    volumetric_intensity: f32, // 0.0 en Low/Medium (cero lecturas extra), >0 en High/Ultra/Extreme
+    output_is_srgb: f32,       // 1.0 when swapchain format is *Srgb
+    volumetric_intensity: f32, // 0.0 on Low/disabled
     vol_texel_x: f32,
     vol_texel_y: f32,
-    _pad: f32,
+    sharpen_strength: f32,     // 0.0 when taa_sharpen == false
+    scene_texel_x: f32,
+    scene_texel_y: f32,
+    _pad0: f32,
+    _pad1: f32,
 }
 
 @group(0) @binding(0) var hdr_scene: texture_2d<f32>;
@@ -38,71 +46,34 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
-    let x2 = x * x;
-    let x4 = x2 * x2;
-    return 15.5 * x4 * x2
-        - 40.14 * x4 * x
-        + 31.96 * x4
-        - 6.868 * x2 * x
-        + 0.4298 * x2
-        + 0.1191 * x
-        - 0.00232;
+fn compress_hdr(c: vec3<f32>) -> vec3<f32> {
+    let m = max(c, vec3<f32>(0.0));
+    return m / (vec3<f32>(1.0) + m);
 }
 
-fn agx_tonemap_srgb(val_in: vec3<f32>) -> vec3<f32> {
-    let agx_mat = mat3x3<f32>(
-        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
-        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
-        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104),
-    );
-    let agx_mat_inv = mat3x3<f32>(
-        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
-        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
-        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116),
-    );
-
-    let min_ev = -12.47393;
-    let max_ev = 4.026069;
-
-    var v = agx_mat * max(val_in, vec3<f32>(1e-6));
-    v = clamp(log2(v), vec3<f32>(min_ev), vec3<f32>(max_ev));
-    v = (v - min_ev) / (max_ev - min_ev);
-    v = agx_default_contrast_approx(v);
-    v = max(agx_mat_inv * v, vec3<f32>(0.0));
-
-    // Negros profundos limpios + gradación cinematográfica terrosa `@jj3maj`
-    let luma = dot(v, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let shadow_toe = smoothstep(0.0, 0.14, luma);
-    v *= mix(0.86, 1.0, shadow_toe);
-    v = pow(max(v, vec3<f32>(0.0)), vec3<f32>(1.045));
-
-    let hi_mask = smoothstep(0.45, 0.92, luma);
-    v *= mix(vec3<f32>(0.990, 1.000, 1.014), vec3<f32>(1.028, 1.008, 0.976), hi_mask);
-
-    // Saturación pictórica equilibrada (evita tonos chillones de dibujo animado, conserva riqueza terrosa!)
-    let luma_post = dot(v, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let sat = mix(1.09, 1.03, smoothstep(0.72, 1.0, luma_post));
-    v = vec3<f32>(luma_post) + (v - vec3<f32>(luma_post)) * sat;
-    return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
-    let low = c / 12.92;
-    let high = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
-    return select(high, low, c <= vec3<f32>(0.04045));
-}
-
-fn ign(px: vec2<f32>) -> f32 {
-    return fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
+fn decompress_hdr(c: vec3<f32>) -> vec3<f32> {
+    let cl = clamp(c, vec3<f32>(0.0), vec3<f32>(0.9995));
+    return cl / max(vec3<f32>(1.0) - cl, vec3<f32>(1e-4));
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let scene_hdr = textureSample(hdr_scene, linear_sampler, in.uv).rgb;
+    var scene_hdr = textureSample(hdr_scene, linear_sampler, in.uv).rgb;
+
+    // Optional AMD RCAS-style sharpening on scene color (0 extra taps when disabled / Low preset)
+    if post.sharpen_strength > 0.001 {
+        let tx = post.scene_texel_x;
+        let ty = post.scene_texel_y;
+        let cn = compress_hdr(textureSample(hdr_scene, linear_sampler, in.uv + vec2<f32>(0.0, -ty)).rgb);
+        let cs = compress_hdr(textureSample(hdr_scene, linear_sampler, in.uv + vec2<f32>(0.0,  ty)).rgb);
+        let ce = compress_hdr(textureSample(hdr_scene, linear_sampler, in.uv + vec2<f32>( tx, 0.0)).rgb);
+        let cw = compress_hdr(textureSample(hdr_scene, linear_sampler, in.uv + vec2<f32>(-tx, 0.0)).rgb);
+        let cc = compress_hdr(scene_hdr);
+        scene_hdr = decompress_hdr(rcas_sharpen(cc, cn, cs, ce, cw, post.sharpen_strength));
+    }
+
     var hdr = scene_hdr;
 
-    // Composición suave de rayos volumétricos (filtro tent 5-tap sobre textura half-res; 0 coste en Low/Med!)
     if post.volumetric_intensity > 0.001 {
         let dt = vec2<f32>(post.vol_texel_x, post.vol_texel_y) * 1.65;
         let v0 = textureSample(volumetric_tex, linear_sampler, in.uv).rgb;

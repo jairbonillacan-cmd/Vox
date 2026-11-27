@@ -21,9 +21,12 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use serde::{Deserialize, Serialize};
 use vox_core::{
-    BiomeId, GameSettings, GraphicsPreset, GraphicsSettings, PortablePaths, WorldLaunchArgs,
+    BiomeId, DimensionId, GameSettings, GraphicsPreset, GraphicsSettings, PortablePaths,
+    WorldLaunchArgs,
 };
-use vox_ui::theme::biome_signature_voxel;
+use vox_ui::theme::{
+    biome_signature_voxel, dimension_accent_color, dimension_signature_voxel,
+};
 use vox_ui::{
     draw_graphics_settings_editor, paint_voxel_icon, parse_seed_or_hash, vox_nature_checkbox,
     vox_nature_slider, vox_section_header,
@@ -31,7 +34,7 @@ use vox_ui::{
 
 use crate::art::{
     BIOME_CATEGORY_ORDER, HERO_ART_HEIGHT, HERO_ART_WIDTH, LauncherArt, MeadowPalette,
-    apply_launcher_meadow_theme, biome_category_es, draw_carved_stone_card,
+    apply_launcher_meadow_theme, biome_category_es, dimension_pill_selector, draw_carved_stone_card,
     draw_translucent_panel_card, grass_action_button, hero_grass_play_button, meadow_badge,
     natural_biome_color, oak_button, oak_icon_button, paint_animated_meadow_overlay,
     paint_bevel_border, paint_cover_image, paint_tiled_grass_trim, paint_top_header_bar,
@@ -111,6 +114,7 @@ struct LauncherPreferences {
     world_name: String,
     seed: u64,
     start_biome: Option<BiomeId>,
+    start_dimension: DimensionId,
 }
 
 impl Default for LauncherPreferences {
@@ -120,13 +124,14 @@ impl Default for LauncherPreferences {
             world_name: "vox-world".to_string(),
             seed: 2026,
             start_biome: None,
+            start_dimension: DimensionId::Overworld,
         }
     }
 }
 
 impl LauncherPreferences {
     fn load_or_default(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        crate::worlds::read_bounded_toml_string(path, crate::worlds::MAX_TOML_BYTES)
             .ok()
             .and_then(|raw| toml::from_str::<Self>(&raw).ok())
             .unwrap_or_default()
@@ -144,10 +149,10 @@ impl LauncherPreferences {
 
 fn preset_profile_label(preset: GraphicsPreset) -> &'static str {
     match preset {
-        GraphicsPreset::Low => "Rápido (Portátil)",
-        GraphicsPreset::Medium => "Equilibrado",
-        GraphicsPreset::High => "Cinematográfico",
-        GraphicsPreset::Ultra => "Ultra",
+        GraphicsPreset::Low => "Fluido (Low)",
+        GraphicsPreset::Medium => "Medio",
+        GraphicsPreset::High => "Equilibrado (High)",
+        GraphicsPreset::Ultra => "Épico (Ultra)",
         GraphicsPreset::Extreme => "Extremo",
     }
 }
@@ -179,6 +184,7 @@ struct VoxLauncherApp {
     new_world_name: String,
     new_world_seed: String,
     new_world_biome: Option<BiomeId>,
+    new_world_dimension: DimensionId,
     pending_delete_folder: Option<String>,
 
     // Binario y proceso en vivo
@@ -252,6 +258,7 @@ impl VoxLauncherApp {
             new_world_name: String::new(),
             new_world_seed: random_seed(2026).to_string(),
             new_world_biome: None,
+            new_world_dimension: DimensionId::Overworld,
             pending_delete_folder: None,
             client_binary,
             running_client: None,
@@ -316,10 +323,14 @@ impl VoxLauncherApp {
         let prev_time = self.settings.graphics.time_of_day;
         let prev_auto = self.settings.graphics.auto_day_cycle;
         let prev_fov = self.settings.graphics.fov_deg;
+        let prev_weather_auto = self.settings.graphics.weather_auto;
+        let prev_weather_override = self.settings.graphics.weather_override;
         self.settings.graphics = GraphicsSettings::from_preset(preset);
         self.settings.graphics.time_of_day = prev_time;
         self.settings.graphics.auto_day_cycle = prev_auto;
         self.settings.graphics.fov_deg = prev_fov;
+        self.settings.graphics.weather_auto = prev_weather_auto;
+        self.settings.graphics.weather_override = prev_weather_override;
         self.prefs.profile_name = preset_profile_label(preset).to_string();
         let _ = self.save_settings_and_prefs();
     }
@@ -429,7 +440,13 @@ impl VoxLauncherApp {
         ctx.request_repaint();
     }
 
-    fn launch_world(&mut self, world_name: String, seed: u64, start_biome: Option<BiomeId>) {
+    fn launch_world(
+        &mut self,
+        world_name: String,
+        seed: u64,
+        start_biome: Option<BiomeId>,
+        start_dimension: DimensionId,
+    ) {
         if self.running_client.is_some() {
             self.status_toast = Some((
                 "Ya hay una partida de Vox en ejecución.".to_string(),
@@ -441,6 +458,7 @@ impl VoxLauncherApp {
         self.prefs.world_name = sanitize_world_folder_name(&world_name);
         self.prefs.seed = seed;
         self.prefs.start_biome = start_biome;
+        self.prefs.start_dimension = start_dimension;
 
         if let Err(err) = self.save_settings_and_prefs() {
             self.status_toast = Some((err.clone(), MeadowPalette::TERRACOTTA_TEXT));
@@ -463,11 +481,12 @@ impl VoxLauncherApp {
             world_name: self.prefs.world_name.clone(),
             seed: self.prefs.seed,
             start_biome: self.prefs.start_biome,
-            ..WorldLaunchArgs::default()
+            start_dimension: self.prefs.start_dimension,
         };
 
         match spawn_vox_client(
             &binary.path,
+            &self.rust_root,
             &self.project_root,
             &launch_args,
             self.log_tx.clone(),
@@ -475,8 +494,11 @@ impl VoxLauncherApp {
         ) {
             Ok(running) => {
                 let msg = format!(
-                    "Iniciando '{}' ({}, PID {})",
-                    running.world_name, binary.build_kind, running.pid
+                    "Iniciando '{}' en {} ({}, PID {})",
+                    running.world_name,
+                    self.prefs.start_dimension.display_name(),
+                    binary.build_kind,
+                    running.pid
                 );
                 self.status_toast = Some((msg, MeadowPalette::MOSS_TEXT));
                 self.running_client = Some(running);
@@ -685,7 +707,7 @@ impl VoxLauncherApp {
             );
 
             // Subtítulo limpio y aéreo justo debajo del emblema con sombra sutil
-            let tagline = "Mundo abierto voxel  •  24 biomas";
+            let tagline = "Mundo abierto voxel  •  3 dimensiones  •  24 biomas";
             let tag_pos = Pos2::new(logo_rect.min.x + 14.0, logo_rect.max.y + 4.0);
             let tag_font = FontId::proportional(14.5);
             p.text(
@@ -709,6 +731,52 @@ impl VoxLauncherApp {
                 tag_font,
                 Color32::from_rgb(252, 248, 236),
             );
+        }
+
+        // 1B. Selector flotante compacto de Dimensión (Overworld | Aetherium | Umbra) sobre el Dock izquierdo
+        {
+            let dim_bar_h = 36.0;
+            let dim_bar_w = 358.0_f32.min(dock_rect.width());
+            let dim_rect = Rect::from_min_size(
+                Pos2::new(dock_rect.min.x, dock_rect.min.y - dim_bar_h - 10.0),
+                Vec2::new(dim_bar_w, dim_bar_h),
+            );
+            let p = ui.painter();
+            p.rect_filled(
+                dim_rect.translate(Vec2::new(0.0, 2.0)),
+                CornerRadius::same(7),
+                Color32::from_black_alpha(90),
+            );
+            p.rect_filled(dim_rect, CornerRadius::same(7), MeadowPalette::DOCK_GLASS);
+            p.rect_stroke(
+                dim_rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(142, 112, 76, 145)),
+                StrokeKind::Inside,
+            );
+
+            let mut picked_dim = None;
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(dim_rect.shrink2(Vec2::new(10.0, 3.0))),
+                |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        ui.label(
+                            egui::RichText::new("Dimensión")
+                                .size(11.5)
+                                .strong()
+                                .color(MeadowPalette::PARCHMENT_TEXT),
+                        );
+                        picked_dim = dimension_pill_selector(ui, self.prefs.start_dimension);
+                    });
+                },
+            );
+            if let Some(dim) = picked_dim
+                && self.prefs.start_dimension != dim
+            {
+                self.prefs.start_dimension = dim;
+                let _ = self.save_settings_and_prefs();
+            }
         }
 
         // 2. Aviso flotante transitorio (solo cuando hay un mensaje de estado o error)
@@ -818,6 +886,7 @@ impl VoxLauncherApp {
                     &self.art,
                     &self.prefs.world_name,
                     self.prefs.start_biome,
+                    self.prefs.start_dimension,
                     chip_w,
                 );
                 if chip_resp.clicked() {
@@ -826,7 +895,7 @@ impl VoxLauncherApp {
             });
         });
 
-        // Centro: Selector limpio de 3 calidades (Rápido | Equilibrado | Cinematográfico)
+        // Centro: Selector limpio de 3 calidades (Fluido | Equilibrado | Épico)
         let mid_min_x = left_slot.max.x + 14.0;
         let mid_max_x = (inner.max.x - play_zone_w - 14.0).max(mid_min_x + 280.0);
         let mid_slot = Rect::from_min_max(
@@ -866,7 +935,8 @@ impl VoxLauncherApp {
                         let world = self.prefs.world_name.clone();
                         let seed = self.prefs.seed;
                         let biome = self.prefs.start_biome;
-                        self.launch_world(world, seed, biome);
+                        let dim = self.prefs.start_dimension;
+                        self.launch_world(world, seed, biome, dim);
                     }
                 }
             });
@@ -946,17 +1016,25 @@ impl VoxLauncherApp {
                             self.new_world_name.trim().to_string()
                         };
                         let seed = parse_seed_or_hash(&self.new_world_seed, 2026);
-                        match create_world(&self.paths.saves, &name, seed, self.new_world_biome) {
+                        match create_world(
+                            &self.paths.saves,
+                            &name,
+                            seed,
+                            self.new_world_biome,
+                            self.new_world_dimension,
+                        ) {
                             Ok(created) => {
                                 self.prefs.world_name = created.folder_name.clone();
                                 self.prefs.seed = created.meta.seed;
                                 self.prefs.start_biome = created.meta.start_biome;
+                                self.prefs.start_dimension = created.meta.start_dimension;
                                 let _ = self.save_settings_and_prefs();
                                 self.push_log(
                                     LogLevel::System,
                                     format!(
-                                        "Mundo '{}' creado (seed {}) en {}",
+                                        "Mundo '{}' creado ({}, seed {}) en {}",
                                         created.meta.name,
+                                        created.meta.start_dimension.display_name(),
                                         created.meta.seed,
                                         created.path.display()
                                     ),
@@ -966,12 +1044,24 @@ impl VoxLauncherApp {
                                 self.worlds = scan_worlds(&self.paths.saves);
                             }
                             Err(err) => {
-                                self.push_log(
-                                    LogLevel::Error,
-                                    format!("Error creando mundo: {err}"),
-                                );
+                                let msg = format!("Error creando mundo: {err}");
+                                self.status_toast =
+                                    Some((msg.clone(), MeadowPalette::TERRACOTTA_TEXT));
+                                self.push_log(LogLevel::Error, msg);
                             }
                         }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                    ui.label(
+                        egui::RichText::new("Dimensión inicial:")
+                            .size(12.0)
+                            .color(MeadowPalette::PARCHMENT_TEXT),
+                    );
+                    if let Some(dim) = dimension_pill_selector(ui, self.new_world_dimension) {
+                        self.new_world_dimension = dim;
                     }
                 });
             });
@@ -1007,8 +1097,8 @@ impl VoxLauncherApp {
             }
 
             // Cuadrícula de 2 columnas con tarjetas de mundos guardados
-            let mut action_play: Option<(String, u64, Option<BiomeId>)> = None;
-            let mut action_select: Option<(String, u64, Option<BiomeId>)> = None;
+            let mut action_play: Option<(String, u64, Option<BiomeId>, DimensionId)> = None;
+            let mut action_select: Option<(String, u64, Option<BiomeId>, DimensionId)> = None;
             let mut action_delete: Option<String> = None;
 
             let worlds_snapshot = self.worlds.clone();
@@ -1029,7 +1119,7 @@ impl VoxLauncherApp {
                                 let is_selected = active_world == world.folder_name;
                                 draw_carved_stone_card(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        // Emblema 3D de bloque voxel (pasto o bioma representativo)
+                                        // Emblema 3D de bloque voxel (dimensión, pasto o bioma)
                                         let (crest_box, _) = ui.allocate_exact_size(
                                             Vec2::splat(46.0),
                                             egui::Sense::hover(),
@@ -1054,7 +1144,16 @@ impl VoxLauncherApp {
                                             StrokeKind::Inside,
                                         );
                                         let inner_icon = crest_box.shrink(4.0);
-                                        if let Some(biome) = world.meta.start_biome {
+                                        if world.meta.start_dimension != DimensionId::Overworld {
+                                            paint_voxel_icon(
+                                                ui.ctx(),
+                                                p,
+                                                inner_icon,
+                                                dimension_signature_voxel(
+                                                    world.meta.start_dimension,
+                                                ),
+                                            );
+                                        } else if let Some(biome) = world.meta.start_biome {
                                             paint_voxel_icon(
                                                 ui.ctx(),
                                                 p,
@@ -1103,26 +1202,36 @@ impl VoxLauncherApp {
                                                 .color(MeadowPalette::PARCHMENT_TEXT),
                                             );
 
-                                            if let Some(biome) = world.meta.start_biome {
-                                                let c = natural_biome_color(biome.category());
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
+                                                let dim = world.meta.start_dimension;
+                                                let dim_col = dimension_accent_color(dim);
                                                 meadow_badge(
                                                     ui,
-                                                    biome.display_name(),
-                                                    c,
+                                                    dim.display_name(),
+                                                    dim_col,
                                                     Color32::from_rgba_unmultiplied(
-                                                        c.r(),
-                                                        c.g(),
-                                                        c.b(),
-                                                        32,
+                                                        dim_col.r(),
+                                                        dim_col.g(),
+                                                        dim_col.b(),
+                                                        30,
                                                     ),
                                                 );
-                                            } else {
-                                                ui.label(
-                                                    egui::RichText::new("Pradera natural")
-                                                        .size(11.0)
-                                                        .color(MeadowPalette::MUTED_EARTH),
-                                                );
-                                            }
+                                                if let Some(biome) = world.meta.start_biome {
+                                                    let c = natural_biome_color(biome.category());
+                                                    meadow_badge(
+                                                        ui,
+                                                        biome.display_name(),
+                                                        c,
+                                                        Color32::from_rgba_unmultiplied(
+                                                            c.r(),
+                                                            c.g(),
+                                                            c.b(),
+                                                            32,
+                                                        ),
+                                                    );
+                                                }
+                                            });
                                         });
                                     });
 
@@ -1135,6 +1244,7 @@ impl VoxLauncherApp {
                                                 world.folder_name.clone(),
                                                 world.meta.seed,
                                                 world.meta.start_biome,
+                                                world.meta.start_dimension,
                                             ));
                                         }
 
@@ -1144,6 +1254,7 @@ impl VoxLauncherApp {
                                                 world.folder_name.clone(),
                                                 world.meta.seed,
                                                 world.meta.start_biome,
+                                                world.meta.start_dimension,
                                             ));
                                         }
 
@@ -1181,16 +1292,17 @@ impl VoxLauncherApp {
                 ui.add_space(10.0);
             }
 
-            if let Some((folder, seed, biome)) = action_select {
+            if let Some((folder, seed, biome, dim)) = action_select {
                 self.prefs.world_name = folder;
                 self.prefs.seed = seed;
                 self.prefs.start_biome = biome;
+                self.prefs.start_dimension = dim;
                 let _ = self.save_settings_and_prefs();
                 self.active_tab = LauncherTab::Play;
             }
-            if let Some((folder, seed, biome)) = action_play {
+            if let Some((folder, seed, biome, dim)) = action_play {
                 self.active_tab = LauncherTab::Play;
-                self.launch_world(folder, seed, biome);
+                self.launch_world(folder, seed, biome, dim);
             }
             if let Some(folder) = action_delete {
                 match delete_world(&self.paths.saves, &folder) {
@@ -1281,6 +1393,69 @@ impl VoxLauncherApp {
         ui.add_space(10.0);
 
         let mut changed = draw_graphics_settings_editor(ui, &mut self.settings.graphics);
+
+        ui.add_space(10.0);
+        draw_carved_stone_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                vox_section_header(ui, "Audio");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if vox_nature_checkbox(ui, &mut self.settings.audio.muted, "Silenciar")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.add_enabled_ui(!self.settings.audio.muted, |ui| {
+                egui::Grid::new("vox_launcher_audio_grid_v4")
+                    .num_columns(2)
+                    .min_col_width(210.0)
+                    .spacing(Vec2::new(22.0, 7.0))
+                    .show(ui, |ui| {
+                        let audio_rows: [(&str, &str, &mut f32); 4] = [
+                            (
+                                "Volumen General",
+                                "vox_launcher_audio_master",
+                                &mut self.settings.audio.master_volume,
+                            ),
+                            (
+                                "Música",
+                                "vox_launcher_audio_music",
+                                &mut self.settings.audio.music_volume,
+                            ),
+                            (
+                                "Efectos",
+                                "vox_launcher_audio_sfx",
+                                &mut self.settings.audio.sfx_volume,
+                            ),
+                            (
+                                "Ambiente",
+                                "vox_launcher_audio_ambient",
+                                &mut self.settings.audio.ambient_volume,
+                            ),
+                        ];
+                        for (label, id_salt, val) in audio_rows {
+                            ui.label(label);
+                            let mut pct = (*val * 100.0).clamp(0.0, 100.0);
+                            if vox_nature_slider(
+                                ui,
+                                id_salt,
+                                &mut pct,
+                                0.0..=100.0,
+                                Some(1.0),
+                                |v| format!("{v:.0}%"),
+                            )
+                            .changed()
+                            {
+                                *val = (pct / 100.0).clamp(0.0, 1.0);
+                                changed = true;
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        });
 
         ui.add_space(10.0);
         draw_carved_stone_card(ui, |ui| {
@@ -2055,9 +2230,11 @@ mod tests {
             "My Birch Valley!",
             777_888,
             Some(BiomeId::CherryBlossomSanctuary),
+            DimensionId::Aetherium,
         )
         .expect("create world");
         assert_eq!(created.folder_name, "My-Birch-Valley");
+        assert_eq!(created.meta.start_dimension, DimensionId::Aetherium);
         assert!(created.size_bytes > 0);
 
         std::fs::write(created.path.join("chunks").join("c_0_0_0.voxc"), [42u8; 512])
@@ -2071,6 +2248,7 @@ mod tests {
             scanned[0].meta.start_biome,
             Some(BiomeId::CherryBlossomSanctuary)
         );
+        assert_eq!(scanned[0].meta.start_dimension, DimensionId::Aetherium);
         assert_eq!(scanned[0].chunk_files, 1);
         assert!(scanned[0].size_bytes >= 512);
 
@@ -2270,5 +2448,244 @@ mod tests {
             sanitize_world_folder_name("Valle Dorado 2026"),
             "Valle-Dorado-2026"
         );
+        // Reserved Windows device names are rewritten safely
+        assert!(!crate::worlds::is_windows_reserved_name(
+            &sanitize_world_folder_name("CON")
+        ));
+        assert!(!crate::worlds::is_windows_reserved_name(
+            &sanitize_world_folder_name("nul")
+        ));
+    }
+
+    #[test]
+    fn hardened_world_name_validation_rejects_reserved_traversal_and_control_chars() {
+        let bad_names = [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../escape",
+            "foo/bar",
+            r"foo\bar",
+            "foo..bar",
+            "world\0name",
+            "world\nname",
+            "trailing.",
+            "trailing ",
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9",
+            "CON.txt",
+            "CON .txt",
+            "nul .toml",
+            " COM1 .dat",
+            "nul.toml",
+            "aux.",
+            "-flag",
+            "--profile",
+            " -leading-dash",
+        ];
+        for bad in bad_names {
+            assert!(
+                crate::worlds::validate_world_name(bad).is_err(),
+                "expected validate_world_name({bad:?}) to fail"
+            );
+        }
+        assert!(crate::worlds::is_windows_reserved_name("CON .txt"));
+        assert!(crate::worlds::is_windows_reserved_name("nul .toml"));
+        assert!(crate::worlds::is_windows_reserved_name(" COM1 .dat"));
+
+        for good in ["vox-world", "Aether_Islands", "Umbra-2026", "My World"] {
+            assert!(
+                crate::worlds::validate_world_name(good).is_ok(),
+                "expected validate_world_name({good:?}) to succeed"
+            );
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vox_launcher_hardening_worlds_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let saves = tmp.join("saves");
+        assert!(create_world(&saves, "CON", 1, None, DimensionId::Overworld).is_err());
+        assert!(create_world(&saves, "CON .txt", 1, None, DimensionId::Overworld).is_err());
+        assert!(create_world(&saves, "-inject", 1, None, DimensionId::Overworld).is_err());
+        assert!(create_world(&saves, "../pwn", 1, None, DimensionId::Overworld).is_err());
+        assert!(create_world(&saves, "bad\0name", 1, None, DimensionId::Overworld).is_err());
+        assert!(delete_world(&saves, "NUL").is_err());
+        assert!(delete_world(&saves, "-inject").is_err());
+        assert!(delete_world(&saves, "..\\outside").is_err());
+
+        // Oversized (>64 KiB) TOML files must be rejected safely without unbounded allocation
+        let oversized_toml = tmp.join("oversized.toml");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(&oversized_toml, vec![b'a'; (crate::worlds::MAX_TOML_BYTES + 128) as usize])
+            .unwrap();
+        assert!(
+            crate::worlds::read_bounded_toml_string(
+                &oversized_toml,
+                crate::worlds::MAX_TOML_BYTES
+            )
+            .is_err()
+        );
+        // Oversized launcher.toml gracefully falls back to defaults
+        let loaded_prefs = LauncherPreferences::load_or_default(&oversized_toml);
+        assert_eq!(loaded_prefs.world_name, "vox-world");
+
+        // Regular directory and file are not symlinks/reparse points
+        assert!(!crate::disk_audit::is_symlink_or_reparse_point(&tmp));
+        assert!(!crate::disk_audit::is_symlink_or_reparse_point(&oversized_toml));
+
+        // On Windows, verify real NTFS Directory Junction detection & refusal in delete/create/measure
+        #[cfg(windows)]
+        {
+            let outside_dir = tmp.join("outside_secret");
+            let outside_file = outside_dir.join("keep.txt");
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            std::fs::write(&outside_file, b"do-not-delete").unwrap();
+            std::fs::create_dir_all(&saves).unwrap();
+            let junction_path = saves.join("linked_world");
+            let mklink_ok = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction_path)
+                .arg(&outside_dir)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if mklink_ok {
+                assert!(
+                    crate::disk_audit::is_symlink_or_reparse_point(&junction_path),
+                    "NTFS directory junction must be detected via FILE_ATTRIBUTE_REPARSE_POINT"
+                );
+                assert!(
+                    delete_world(&saves, "linked_world").is_err(),
+                    "delete_world must refuse NTFS directory junctions"
+                );
+                assert!(
+                    create_world(&saves, "linked_world", 99, None, DimensionId::Overworld).is_err(),
+                    "create_world must refuse pre-existing NTFS directory junctions"
+                );
+                // measure_dir must not descend into junction
+                let (_, bytes, files) = crate::disk_audit::measure_dir(&saves);
+                assert_eq!(bytes, 0);
+                assert_eq!(files, 0);
+
+                // clean_target_dir_preserving must never descend into an NTFS junction inside target/
+                let rust_root = tmp.join("rust_junc");
+                let target_debug = rust_root.join("target").join("debug");
+                std::fs::create_dir_all(&target_debug).unwrap();
+                let target_junc = target_debug.join("escape_junc");
+                let j2_ok = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&target_junc)
+                    .arg(&outside_dir)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if j2_ok {
+                    let _ = crate::disk_audit::clean_target_dir_preserving(&rust_root, &[]);
+                    assert!(
+                        outside_file.is_file(),
+                        "clean_target_dir_preserving must never delete files behind an NTFS junction"
+                    );
+                    let _ = std::fs::remove_dir(&target_junc);
+                }
+
+                // Outside target file must remain completely untouched
+                assert!(outside_file.is_file());
+                let _ = std::fs::remove_dir(&junction_path);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hardened_client_binary_validation_and_cli_arg_sanitization_work() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vox_launcher_hardening_exe_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let release_dir = tmp.join("target").join("release");
+        let outside_dir = tmp.join("untrusted");
+        std::fs::create_dir_all(&release_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let good_exe = release_dir.join("vox-client.exe");
+        let wrong_name = release_dir.join("cmd.exe");
+        let outside_exe = outside_dir.join("vox-client.exe");
+        std::fs::write(&good_exe, b"MZ-mock").unwrap();
+        std::fs::write(&wrong_name, b"MZ-cmd").unwrap();
+        std::fs::write(&outside_exe, b"MZ-outside").unwrap();
+
+        let allowed = vec![release_dir.clone()];
+
+        // Valid canonical vox-client.exe inside allowed target dir passes
+        let resolved = crate::process::validate_client_binary_path(&good_exe, &allowed)
+            .expect("valid client exe");
+        assert!(resolved.is_file());
+        assert!(
+            resolved
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("vox-client.exe"))
+        );
+
+        // Wrong filename, directory, missing file, and outside-allowed-dir must fail
+        assert!(crate::process::validate_client_binary_path(&wrong_name, &allowed).is_err());
+        assert!(crate::process::validate_client_binary_path(&release_dir, &allowed).is_err());
+        assert!(crate::process::validate_client_binary_path(&outside_exe, &allowed).is_err());
+        assert!(
+            crate::process::validate_client_binary_path(
+                &release_dir.join("missing.exe"),
+                &allowed
+            )
+            .is_err()
+        );
+
+        // Sanitized CLI args include dimension and reject traversal/injection
+        let valid_args = WorldLaunchArgs {
+            profile_name: "Épico (Ultra)".to_string(),
+            world_name: "aether-run".to_string(),
+            seed: 4242,
+            start_biome: None,
+            start_dimension: DimensionId::Aetherium,
+        };
+        let cli = crate::process::build_sanitized_cli_args(&valid_args).expect("valid cli args");
+        assert!(cli.windows(2).any(|w| w == ["--dimension", "aetherium"]));
+
+        let bad_world_args = WorldLaunchArgs {
+            world_name: "../escape".to_string(),
+            ..valid_args.clone()
+        };
+        assert!(crate::process::build_sanitized_cli_args(&bad_world_args).is_err());
+
+        let reserved_world_args = WorldLaunchArgs {
+            world_name: "CON".to_string(),
+            ..valid_args.clone()
+        };
+        assert!(crate::process::build_sanitized_cli_args(&reserved_world_args).is_err());
+
+        let leading_dash_world_args = WorldLaunchArgs {
+            world_name: "-injected-flag".to_string(),
+            ..valid_args.clone()
+        };
+        assert!(crate::process::build_sanitized_cli_args(&leading_dash_world_args).is_err());
+
+        let flag_inject_profile = WorldLaunchArgs {
+            profile_name: "--evil".to_string(),
+            ..valid_args
+        };
+        assert!(crate::process::build_sanitized_cli_args(&flag_inject_profile).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,17 +1,7 @@
-// Shader 3D para líneas wireframe: contorno de bloque seleccionado y cable del gancho (Grappling Hook).
+// 3D wireframe line shader (targeted block outline & grappling hook rope).
+#import vox::atmosphere::FrameUniforms
 
-struct FrameUniforms {
-    view_proj: mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
-    sun_dir: vec4<f32>,
-    fog_params: vec4<f32>,
-    render_flags: vec4<f32>,
-    volumetric_params: vec4<f32>,
-}
-
-@group(0) @binding(0)
-var<uniform> frame: FrameUniforms;
+@group(0) @binding(0) var<uniform> frame: FrameUniforms;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -26,7 +16,6 @@ struct VsOut {
 @vertex
 fn vs_main(v: VsIn) -> VsOut {
     var clip = frame.view_proj * vec4<f32>(v.pos, 1.0);
-    // Pequeño sesgo positivo en Reversed-Z para que el contorno de bloque jamás haga Z-fighting con caras sólidas
     clip.z += 0.00018 * clip.w;
     var out: VsOut;
     out.clip_pos = clip;

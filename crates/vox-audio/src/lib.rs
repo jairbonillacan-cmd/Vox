@@ -1,4 +1,8 @@
-//! 3D spatial audio and voxel cave acoustics (12-ray DDA enclosure & reverb estimator).
+//! 3D spatial audio, voxel cave acoustics (12-ray DDA enclosure & reverb estimator),
+//! and real-time procedural stereo synthesis & generative ambient music engine.
+
+pub mod engine;
+pub mod synth;
 
 use std::f32::consts::TAU;
 
@@ -7,6 +11,9 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use vox_physics::{VoxelQuery, raycast_voxels};
 use vox_voxel::VoxelId;
+
+pub use engine::AudioEngine;
+pub use synth::{AudioCommand, COMMAND_QUEUE_CAPACITY, MAX_MUSIC_NOTES, MAX_SFX_VOICES, SynthState};
 
 /// Probes the default OS audio host (WASAPI on Windows) safely without panicking on headless hosts.
 pub fn has_audio_output_device() -> bool {

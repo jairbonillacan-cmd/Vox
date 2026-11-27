@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use glam::Vec3;
 use rayon::prelude::*;
-use vox_core::ChunkPos;
+use vox_core::{ChunkPos, DimensionId};
 use vox_voxel::{CHUNK_SIZE, Chunk64};
 
 use crate::{BaselineGenerator, WORLD_MAX_CHUNK_Y, WORLD_MIN_CHUNK_Y, WorldGenerator};
@@ -121,6 +121,7 @@ impl StreamBounds {
 /// Infinite background chunk streamer backed by a dedicated `rayon` thread pool and `crossbeam_channel`.
 pub struct ChunkStreamer {
     generator: Arc<dyn WorldGenerator>,
+    dimension: DimensionId,
     config: StreamerConfig,
     pool: rayon::ThreadPool,
     tx: Sender<(u64, ChunkPos, Option<Chunk64>)>,
@@ -138,7 +139,7 @@ pub struct ChunkStreamer {
 }
 
 impl ChunkStreamer {
-    /// Creates a new streamer backed by any `WorldGenerator`.
+    /// Creates a new streamer backed by any `WorldGenerator` (defaults to `DimensionId::Overworld`).
     pub fn new(generator: Arc<dyn WorldGenerator>, config: StreamerConfig) -> Self {
         let threads = if config.worker_threads > 0 {
             config.worker_threads
@@ -168,6 +169,7 @@ impl ChunkStreamer {
 
         Self {
             generator,
+            dimension: DimensionId::Overworld,
             config,
             pool,
             tx,
@@ -185,6 +187,29 @@ impl ChunkStreamer {
     /// Convenience constructor using the upgraded 24-biome [`BaselineGenerator`].
     pub fn with_seed(seed: u64, config: StreamerConfig) -> Self {
         Self::new(Arc::new(BaselineGenerator::new(seed)), config)
+    }
+
+    #[inline]
+    pub fn dimension(&self) -> DimensionId {
+        self.dimension
+    }
+
+    /// Switches the active dimension (`Overworld`, `Aetherium`, or `Umbra`):
+    /// updates `min_chunk_y`/`max_chunk_y` from `dim.chunk_y_range()`, cancels all stale
+    /// in-flight tasks via epoch bump, and clears loaded/queued tracking sets.
+    pub fn set_dimension(&mut self, dim: DimensionId) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.dimension = dim;
+        let (min_cy, max_cy) = dim.chunk_y_range();
+        self.config.min_chunk_y = min_cy;
+        self.config.max_chunk_y = max_cy;
+        self.loaded.clear();
+        self.in_flight.clear();
+        self.last_unload_key = None;
+        self.settled_key = None;
+        while self.rx.try_recv().is_ok() {}
+        let unload_r = self.total_stream_radius() + self.config.unload_margin;
+        self.bounds.update(0, 0, unload_r, min_cy, max_cy);
     }
 
     #[inline]
@@ -221,15 +246,35 @@ impl ChunkStreamer {
     pub fn active_chunk_y_range(&self, camera_y: f32, dx: i32, dz: i32) -> (i32, i32) {
         let cfg_min = self.config.min_chunk_y;
         let cfg_max = self.config.max_chunk_y;
-        if camera_y >= SURFACE_CAMERA_Y_THRESHOLD {
-            let near_underground = dx * dx + dz * dz <= 4;
-            let lo = if near_underground { -1 } else { 0 };
-            (lo.max(cfg_min).min(cfg_max), cfg_max)
-        } else {
-            let camera_cy = (camera_y.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
-            let lo = (camera_cy - 2).max(cfg_min);
-            let hi = (camera_cy + 2).min(cfg_max);
-            (lo.min(hi), hi)
+        match self.dimension {
+            DimensionId::Overworld => {
+                if camera_y >= SURFACE_CAMERA_Y_THRESHOLD {
+                    let near_underground = dx * dx + dz * dz <= 4;
+                    let lo = if near_underground { -1 } else { 0 };
+                    (lo.max(cfg_min).min(cfg_max), cfg_max)
+                } else {
+                    let camera_cy = (camera_y.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
+                    let lo = (camera_cy - 2).max(cfg_min);
+                    let hi = (camera_cy + 2).min(cfg_max);
+                    (lo.min(hi), hi)
+                }
+            }
+            DimensionId::Aetherium => {
+                // Islands & cloud sea live in `cy = 0..=3`; only stream `cy = -1` if player descends below clouds.
+                let lo = if camera_y >= SURFACE_CAMERA_Y_THRESHOLD {
+                    0
+                } else {
+                    cfg_min
+                };
+                (lo.max(cfg_min).min(cfg_max), cfg_max)
+            }
+            DimensionId::Umbra => {
+                // Stream full cathedral cavity `cy = -1..=2` across the vista so the -24 lava canyon
+                // and +185 vaulted crystal ceiling never clip; stream deep crust `cy = -2` only nearby or deep.
+                let need_deep = camera_y < -20.0 || dx * dx + dz * dz <= 4;
+                let lo = if need_deep { cfg_min } else { (-1).max(cfg_min) };
+                (lo.min(cfg_max), cfg_max)
+            }
         }
     }
 
@@ -239,13 +284,18 @@ impl ChunkStreamer {
     fn active_unload_y_bounds(&self, camera_y: f32) -> (i32, i32) {
         let cfg_min = self.config.min_chunk_y;
         let cfg_max = self.config.max_chunk_y;
-        if camera_y >= SURFACE_CAMERA_Y_THRESHOLD {
-            ((-1).max(cfg_min), cfg_max)
-        } else {
-            let camera_cy = (camera_y.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
-            let lo = (camera_cy - 3).max(cfg_min);
-            let hi = (camera_cy + 3).min(cfg_max);
-            (lo.min(hi), hi)
+        match self.dimension {
+            DimensionId::Overworld => {
+                if camera_y >= SURFACE_CAMERA_Y_THRESHOLD {
+                    ((-1).max(cfg_min), cfg_max)
+                } else {
+                    let camera_cy = (camera_y.floor() as i64).div_euclid(CHUNK_SIZE as i64) as i32;
+                    let lo = (camera_cy - 3).max(cfg_min);
+                    let hi = (camera_cy + 3).min(cfg_max);
+                    (lo.min(hi), hi)
+                }
+            }
+            DimensionId::Aetherium | DimensionId::Umbra => (cfg_min, cfg_max),
         }
     }
 
@@ -325,10 +375,11 @@ impl ChunkStreamer {
         });
 
         let generator = Arc::clone(&self.generator);
+        let dim = self.dimension;
         let chunks: Vec<Chunk64> = self.pool.install(|| {
             coords
                 .par_iter()
-                .map(|&pos| generator.generate_chunk(pos))
+                .map(|&pos| generator.generate_chunk_for_dimension(pos, dim))
                 .collect()
         });
 
@@ -394,7 +445,8 @@ impl ChunkStreamer {
                     let out_of_horiz = dx * dx + dz * dz > unload_radius_sq;
                     let out_of_vert = pos.0.y < min_unload_cy
                         || pos.0.y > max_unload_cy
-                        || (camera_pos.y >= SURFACE_CAMERA_Y_THRESHOLD
+                        || (self.dimension == DimensionId::Overworld
+                            && camera_pos.y >= SURFACE_CAMERA_Y_THRESHOLD
                             && pos.0.y < 0
                             && dx * dx + dz * dz > 9);
                     if out_of_horiz || out_of_vert {
@@ -421,7 +473,8 @@ impl ChunkStreamer {
                 let horiz_ok = dx * dx + dz * dz <= unload_radius_sq;
                 let vert_ok = pos.0.y >= min_unload_cy
                     && pos.0.y <= max_unload_cy
-                    && !(camera_pos.y >= SURFACE_CAMERA_Y_THRESHOLD
+                    && !(self.dimension == DimensionId::Overworld
+                        && camera_pos.y >= SURFACE_CAMERA_Y_THRESHOLD
                         && pos.0.y < 0
                         && dx * dx + dz * dz > 9);
                 if horiz_ok && vert_ok {
@@ -507,6 +560,7 @@ impl ChunkStreamer {
         for &(_, pos) in &self.candidates_buf {
             self.in_flight.insert(pos);
             let generator = Arc::clone(&self.generator);
+            let dim = self.dimension;
             let tx = self.tx.clone();
             let epoch_ref = Arc::clone(&self.epoch);
             let bounds_ref = Arc::clone(&self.bounds);
@@ -520,7 +574,7 @@ impl ChunkStreamer {
                     let _ = tx.send((task_epoch, pos, None));
                     return;
                 }
-                let chunk = generator.generate_chunk(pos);
+                let chunk = generator.generate_chunk_for_dimension(pos, dim);
                 if epoch_ref.load(Ordering::Relaxed) == task_epoch {
                     let _ = tx.send((task_epoch, pos, Some(chunk)));
                 }

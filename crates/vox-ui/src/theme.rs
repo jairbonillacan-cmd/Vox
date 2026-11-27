@@ -247,7 +247,61 @@ pub fn material_category_color(category: &str) -> Color32 {
         "Water" => Color32::from_rgb(102, 196, 214),
         "Emissive" => Color32::from_rgb(252, 214, 106),
         "Ruin" => Color32::from_rgb(218, 198, 146),
+        "Metal" => Color32::from_rgb(240, 190, 92),
+        "Glass" => Color32::from_rgb(156, 222, 242),
+        "Portal" => Color32::from_rgb(206, 148, 248),
         _ => VoxPalette::TEXT_SECONDARY,
+    }
+}
+
+/// Bloque representativo 3D de cada dimensión jugable.
+pub const fn dimension_signature_voxel(dim: vox_core::DimensionId) -> VoxelId {
+    match dim {
+        vox_core::DimensionId::Overworld => VoxelId::GRASS,
+        vox_core::DimensionId::Aetherium => VoxelId::AETHER_GRASS,
+        vox_core::DimensionId::Umbra => VoxelId::UMBRA_CRYSTAL,
+    }
+}
+
+/// Color de acento cálido/atmosférico por dimensión (sin neón SaaS).
+pub const fn dimension_accent_color(dim: vox_core::DimensionId) -> Color32 {
+    match dim {
+        vox_core::DimensionId::Overworld => VoxPalette::GRASS_HIGHLIGHT,
+        vox_core::DimensionId::Aetherium => Color32::from_rgb(122, 224, 218),
+        vox_core::DimensionId::Umbra => Color32::from_rgb(208, 136, 242),
+    }
+}
+
+/// Subtítulo poético en español por dimensión para tarjetas y banner de llegada.
+pub const fn dimension_subtitle_es(dim: vox_core::DimensionId) -> &'static str {
+    match dim {
+        vox_core::DimensionId::Overworld => "24 Biomas Monumentales",
+        vox_core::DimensionId::Aetherium => "Islas Flotantes",
+        vox_core::DimensionId::Umbra => "Abismo Volcánico",
+    }
+}
+
+/// Nombre compacto en español de cada clima para píldoras del HUD y Ajustes.
+pub const fn weather_short_label(kind: vox_core::WeatherKind) -> &'static str {
+    match kind {
+        vox_core::WeatherKind::Clear => "Sol",
+        vox_core::WeatherKind::Overcast => "Nublado",
+        vox_core::WeatherKind::Rain => "Lluvia",
+        vox_core::WeatherKind::Thunderstorm => "Tormenta",
+        vox_core::WeatherKind::Snow => "Nieve",
+        vox_core::WeatherKind::Sandstorm => "Arena",
+    }
+}
+
+/// Color natural de acento para cada estado climático.
+pub const fn weather_accent_color(kind: vox_core::WeatherKind) -> Color32 {
+    match kind {
+        vox_core::WeatherKind::Clear => VoxPalette::GOLD_SUN,
+        vox_core::WeatherKind::Overcast => Color32::from_rgb(186, 194, 204),
+        vox_core::WeatherKind::Rain => Color32::from_rgb(116, 190, 232),
+        vox_core::WeatherKind::Thunderstorm => Color32::from_rgb(246, 208, 104),
+        vox_core::WeatherKind::Snow => Color32::from_rgb(206, 234, 252),
+        vox_core::WeatherKind::Sandstorm => Color32::from_rgb(234, 170, 98),
     }
 }
 

@@ -1,6 +1,7 @@
 //! Cofre de Bloques simplificado (`E` / `Tab`) con iconos 3D isométricos nítidos,
 //! objetivos táctiles amplios, chips rápidos de categoría (`Todos`, `Piedra`, `Madera`,
-//! `Flora`, `Luz`, `Agua`) y búsqueda instantánea para los 70 materiales colocables.
+//! `Flora`, `Luz`, `Cristal`, `Metal`, `Portales`, `Agua`) y búsqueda instantánea para
+//! los 105 materiales colocables.
 
 use egui::{Align2, Color32, FontId, Order, Pos2, Rect, Sense, Vec2};
 use vox_voxel::VoxelId;
@@ -16,21 +17,32 @@ use crate::widgets::{
 use crate::{HudState, InventorySort};
 
 /// Chips rápidos de categoría mostrados en la barra del Cofre de Bloques.
-pub const INVENTORY_CATEGORY_CHIPS: [&str; 6] = [
-    "Todos", "Piedra", "Madera", "Flora", "Luz", "Agua",
+pub const INVENTORY_CATEGORY_CHIPS: [&str; 9] = [
+    "Todos",
+    "Piedra",
+    "Madera",
+    "Flora",
+    "Luz",
+    "Cristal",
+    "Metal",
+    "Portales",
+    "Agua",
 ];
 
-/// Comprueba si un material pertenece a uno de los 6 chips rápidos de categoría.
+/// Comprueba si un material pertenece a uno de los 9 chips rápidos de categoría.
 pub fn material_matches_chip(voxel: VoxelId, chip: &str) -> bool {
     if chip.is_empty() || chip.eq_ignore_ascii_case("Todos") {
         return true;
     }
     let cat = voxel.visual().category;
     match chip {
-        "Piedra" => matches!(cat, "Stone" | "Ruin" | "Soil" | "Metal" | "Glass" | "Portal"),
+        "Piedra" => matches!(cat, "Stone" | "Ruin" | "Soil"),
         "Madera" => cat == "Wood",
         "Flora" => matches!(cat, "Flora" | "Foliage"),
-        "Luz" => cat == "Emissive" || voxel.is_emissive(),
+        "Luz" => cat == "Emissive" || (voxel.is_emissive() && cat != "Portal"),
+        "Cristal" => cat == "Glass",
+        "Metal" => cat == "Metal",
+        "Portales" => cat == "Portal",
         "Agua" => cat == "Water" || voxel.is_water(),
         other => cat.eq_ignore_ascii_case(other),
     }
@@ -49,12 +61,12 @@ fn friendly_category_label(category: &str) -> &'static str {
         "Ruin" => "Ruina",
         "Metal" => "Metal",
         "Glass" => "Cristal",
-        "Portal" => "Portal",
+        "Portal" => "Portales",
         _ => "Bloque",
     }
 }
 
-/// Filtra y ordena el catálogo de 70 materiales colocables según búsqueda y criterio.
+/// Filtra y ordena el catálogo de 105 materiales colocables según búsqueda y criterio.
 pub fn filtered_materials(query: &str, sort: InventorySort) -> Vec<VoxelId> {
     filtered_materials_by_chip(query, "", sort)
 }

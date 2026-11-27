@@ -1,10 +1,11 @@
-//! Interfaz gráfica artesanal de Vox Engine v3 sobre `egui 0.31`:
+//! Interfaz gráfica artesanal de Vox Engine v4 sobre `egui 0.31`:
 //! - Tema cálido de pasto de pradera (`#54b442 -> #3a8a2e`), musgo, nogal/roble tallado y piedra (`apply_vox_theme`)
-//! - Sistema procedural de arte pixel-art e iconos 3D isométricos (`pixel_art`)
+//! - Sistema procedural de arte pixel-art e iconos 3D isométricos (`pixel_art`) para los 105 bloques colocables
 //! - Widgets táctiles artesanales compartidos con `vox-launcher` (`widgets`, `draw_simple_quality_cards`)
-//! - HUD minimalista e inmersivo (mira limpia, píldora discreta de bioma, hotbar compacta `42px` de roble)
-//! - Menú de Pausa `ESC` limpio en 2 pasos (`PauseView`: tarjeta `380px` -> Ajustes simples / 24 Biomas)
-//! - Cofre de Bloques simplificado (`E` / `Tab`) con chips de categoría y los 70 iconos 3D reales
+//! - HUD minimalista e inmersivo (mira limpia, píldora discreta de bioma/dimensión/clima, banners de llegada,
+//!   toasts de recarga `F5`, barras de perfilado CPU/GPU en `F3` y hotbar compacta `42px` de roble)
+//! - Menú de Pausa `ESC` limpio en 2 pasos (`PauseView`: tarjeta `380px` -> Ajustes simples / Mundos y Biomas)
+//! - Cofre de Bloques simplificado (`E` / `Tab`) con chips de categoría y los 105 iconos 3D reales
 
 pub mod hud;
 pub mod inventory;
@@ -28,7 +29,10 @@ pub use settings_menu::{
     draw_settings_modal, draw_simple_quality_cards, parse_seed_or_hash, preset_friendly_label,
     simple_quality_label,
 };
-pub use theme::{VoxPalette, apply_vox_theme};
+pub use theme::{
+    VoxPalette, apply_vox_theme, dimension_accent_color, dimension_signature_voxel,
+    dimension_subtitle_es, weather_accent_color, weather_short_label,
+};
 pub use widgets::{
     draw_carved_stone_card, draw_grass_crowned_panel, draw_grass_overhang_strip,
     draw_oak_timber_panel, draw_pixel_bevel_box, paint_pixel_sparkle, vox_back_button,
@@ -38,7 +42,9 @@ pub use widgets::{
 };
 
 use serde::{Deserialize, Serialize};
-use vox_core::{BiomeId, GameSettings};
+use vox_core::{
+    BiomeId, DimensionId, FrameStageTimings, GameSettings, WeatherKind, WeatherState,
+};
 use vox_render::CameraMode;
 use vox_voxel::VoxelId;
 
@@ -62,6 +68,9 @@ pub enum UiAction {
     ToggleCameraMode,
     ToggleWalkMode,
     QuitToDesktop,
+    SwitchDimension(DimensionId),
+    SetWeatherOverride(Option<WeatherKind>),
+    ReloadShaders,
 }
 
 /// Telemetría y estado de mundo pasados cada frame desde `vox-client` hacia `draw_game_ui`.
@@ -132,6 +141,14 @@ pub struct HudState {
     pub biome_category_filter: String,
     pub pending_world_name: String,
     pub pending_seed_text: String,
+    pub active_dimension: DimensionId,
+    pub active_weather: WeatherState,
+    pub active_mobs: usize,
+    pub stage_timings: FrameStageTimings,
+    #[serde(skip)]
+    pub toast_message: Option<(String, bool, f32)>,
+    #[serde(skip)]
+    pub dimension_banner: Option<(DimensionId, f32)>,
     #[serde(skip)]
     pub seed_initialized: bool,
     #[serde(skip)]
@@ -167,6 +184,12 @@ impl Default for HudState {
             biome_category_filter: String::new(),
             pending_world_name: "vox-world".to_string(),
             pending_seed_text: "2026".to_string(),
+            active_dimension: DimensionId::Overworld,
+            active_weather: WeatherState::default(),
+            active_mobs: 0,
+            stage_timings: FrameStageTimings::default(),
+            toast_message: None,
+            dimension_banner: None,
             seed_initialized: false,
             theme_applied: false,
         }
@@ -174,6 +197,39 @@ impl Default for HudState {
 }
 
 impl HudState {
+    /// Muestra una notificación temporal superior (por ejemplo, recarga caliente de shaders `F5`).
+    pub fn push_toast(&mut self, msg: impl Into<String>, is_error: bool, secs: f32) {
+        let duration = if secs.is_finite() {
+            secs.max(0.1)
+        } else {
+            3.0
+        };
+        self.toast_message = Some((msg.into(), is_error, duration));
+    }
+
+    /// Muestra el estandarte escénico de llegada al entrar en Overworld / Aetherium / Umbra (3.5s).
+    pub fn show_dimension_banner(&mut self, dim: DimensionId) {
+        self.dimension_banner = Some((dim, 3.5));
+    }
+
+    /// Decrementa los temporizadores transitorios del HUD (`toast_message` y `dimension_banner`).
+    pub fn tick_timers(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        if let Some((_, _, rem)) = &mut self.toast_message {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                self.toast_message = None;
+            }
+        }
+        if let Some((_, rem)) = &mut self.dimension_banner {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                self.dimension_banner = None;
+            }
+        }
+    }
     /// Material actualmente equipado en el espacio activo de la hotbar.
     #[inline]
     pub fn selected_voxel(&self) -> VoxelId {
@@ -713,5 +769,147 @@ mod tests {
             "Collapsed Simple Settings modal ({:?}) should be comfortably centered inside 1440x860",
             modal_rect
         );
+    }
+
+    #[test]
+    fn hud_timers_banner_toasts_and_v4_overlays_work() {
+        let mut hud = HudState::default();
+        assert_eq!(hud.active_dimension, DimensionId::Overworld);
+        assert_eq!(hud.active_weather.kind, WeatherKind::Clear);
+        assert_eq!(hud.active_mobs, 0);
+        assert!(hud.toast_message.is_none());
+        assert!(hud.dimension_banner.is_none());
+
+        hud.push_toast("Shaders recargados (F5)", false, 2.0);
+        hud.show_dimension_banner(DimensionId::Aetherium);
+        assert!(hud.toast_message.is_some());
+        assert_eq!(hud.dimension_banner, Some((DimensionId::Aetherium, 3.5)));
+
+        // Non-positive or non-finite dt must be ignored safely
+        hud.tick_timers(0.0);
+        hud.tick_timers(-1.0);
+        hud.tick_timers(f32::NAN);
+        assert_eq!(hud.dimension_banner, Some((DimensionId::Aetherium, 3.5)));
+
+        // Render with active dimension, weather, mobs, stage timings, banner, toast & F3
+        hud.active_dimension = DimensionId::Umbra;
+        hud.active_weather = WeatherState {
+            kind: WeatherKind::Thunderstorm,
+            intensity: 0.85,
+            wetness: 0.7,
+            lightning_flash: 0.2,
+            wind_strength: 1.4,
+            fog_density: 0.5,
+        };
+        hud.active_mobs = 14;
+        hud.stage_timings = FrameStageTimings {
+            sim_physics_us: 420,
+            mobs_ai_us: 310,
+            chunk_stream_us: 680,
+            brickmap_us: 540,
+            gpu_shadow_rtgi_us: 1450,
+            gpu_opaque_us: 1120,
+            gpu_water_fx_us: 640,
+            gpu_post_ui_us: 380,
+            gpu_total_us: 3590,
+            gpu_timestamps_supported: true,
+        };
+
+        let ctx = egui::Context::default();
+        let mut settings = GameSettings::default();
+        settings.gameplay.show_debug_hud = true;
+        let telemetry = UiTelemetry::default();
+        let _ = run_headless_frame(&ctx, &mut hud, &mut settings, &telemetry);
+
+        // Advance past toast duration (2.0s) but before banner (3.5s)
+        hud.tick_timers(2.1);
+        assert!(hud.toast_message.is_none());
+        assert!(hud.dimension_banner.is_some());
+
+        // Advance past banner expiration
+        hud.tick_timers(1.6);
+        assert!(hud.dimension_banner.is_none());
+    }
+
+    #[test]
+    fn all_105_voxel_icons_are_visually_distinct_from_each_other() {
+        let mut seen_hashes = HashSet::new();
+        for &id in VoxelId::ALL_PLACEABLE {
+            let img = build_voxel_icon_image(id);
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for px in &img.pixels {
+                for b in px.to_array() {
+                    hash ^= b as u64;
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            assert!(
+                seen_hashes.insert(hash),
+                "voxel {:?} ({}) produced a duplicate 3D icon bitmap",
+                id,
+                id.visual().display_name
+            );
+        }
+        assert_eq!(seen_hashes.len(), 105);
+    }
+
+    #[test]
+    fn biomes_explorer_grid_fits_cleanly_at_1280x720_without_right_edge_overflow() {
+        let ctx = egui::Context::default();
+        let mut settings = GameSettings::default();
+        let telemetry = UiTelemetry {
+            current_biome: BiomeId::BioluminescentMushroomForest,
+            ..UiTelemetry::default()
+        };
+        let mut hud = HudState {
+            pause_open: true,
+            pause_view: PauseView::Biomes,
+            ..HudState::default()
+        };
+
+        for (w, h) in [(1280.0_f32, 720.0_f32), (1440.0_f32, 860.0_f32)] {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(w, h),
+                )),
+                ..Default::default()
+            };
+
+            let mut last_shapes = Vec::new();
+            for _ in 0..3 {
+                let output = ctx.run(raw_input.clone(), |ctx| {
+                    let _ = draw_game_ui(ctx, &mut hud, &mut settings, &telemetry);
+                });
+                last_shapes = output.shapes;
+            }
+
+            let modal_rect = ctx
+                .memory(|mem| mem.area_rect(egui::Id::new("vox_pause_biomes_modal")))
+                .expect("vox_pause_biomes_modal rect should be recorded");
+
+            // Modal outer width = inner_w (<= 780) + panel horizontal margins (40) = <= 820px
+            assert!(
+                modal_rect.width() <= 832.0,
+                "Biomes modal at {w}x{h} expanded beyond target width: {:.1}px",
+                modal_rect.width()
+            );
+            assert!(
+                modal_rect.left() >= 24.0 && modal_rect.right() <= w - 24.0,
+                "Biomes modal ({modal_rect:?}) should be cleanly centered within {w}x{h}"
+            );
+
+            // Verify no painted shape inside the modal extends past its right border
+            let max_shape_right = last_shapes
+                .iter()
+                .filter(|cs| cs.clip_rect.intersects(modal_rect) && cs.clip_rect.width() < w)
+                .map(|cs| cs.shape.visual_bounding_rect().max.x.min(cs.clip_rect.max.x))
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_shape_right <= modal_rect.max.x + 2.0,
+                "Biomes modal content overflowed right edge at {w}x{h}: shape_max_x={max_shape_right:.1} > modal_max_x={:.1}",
+                modal_rect.max.x
+            );
+        }
     }
 }

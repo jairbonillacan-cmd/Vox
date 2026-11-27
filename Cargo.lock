@@ -3014,6 +3014,7 @@ name = "vox-audio"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "crossbeam-channel",
  "glam",
  "serde",
  "vox-core",
@@ -3035,6 +3036,7 @@ dependencies = [
  "tracing-subscriber",
  "vox-audio",
  "vox-core",
+ "vox-ecs",
  "vox-net",
  "vox-physics",
  "vox-render",
@@ -3064,6 +3066,9 @@ dependencies = [
  "glam",
  "hecs",
  "serde",
+ "vox-core",
+ "vox-physics",
+ "vox-voxel",
 ]
 
 [[package]]
@@ -3086,7 +3091,9 @@ name = "vox-net"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "ron",
  "serde",
+ "thiserror 2.0.21",
  "vox-core",
  "vox-voxel",
 ]
@@ -3116,6 +3123,7 @@ dependencies = [
  "serde",
  "tracing",
  "vox-core",
+ "vox-ecs",
  "vox-voxel",
  "vox-worldgen",
  "wgpu",
@@ -3142,7 +3150,9 @@ dependencies = [
  "tracing-subscriber",
  "vox-core",
  "vox-ecs",
+ "vox-net",
  "vox-storage",
+ "vox-voxel",
  "vox-worldgen",
 ]
 

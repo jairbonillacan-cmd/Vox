@@ -141,10 +141,45 @@ pub fn run_disk_audit(rust_root: &Path, project_root: &Path) -> DiskAuditReport 
     }
 }
 
-/// Mide recursivamente tamaño en bytes y número de archivos sin recursión profunda de pila.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Devuelve `true` si la metadata corresponde a un enlace simbólico o a un punto de reanálisis NTFS
+/// (incluyendo NTFS Directory Junctions en Windows mediante `FILE_ATTRIBUTE_REPARSE_POINT`).
+pub fn meta_is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Comprueba mediante `symlink_metadata` (sin seguir enlaces) si `path` es un enlace simbólico
+/// o un NTFS Directory Junction / reparse point.
+pub fn is_symlink_or_reparse_point(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta_is_symlink_or_reparse_point(&meta))
+        .unwrap_or(false)
+}
+
+/// Mide recursivamente tamaño en bytes y número de archivos sin recursión profunda de pila
+/// y sin descender nunca en symlinks ni NTFS Directory Junctions.
 pub fn measure_dir(root: &Path) -> (bool, u64, u64) {
-    if !root.exists() {
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
         return (false, 0, 0);
+    };
+    if meta_is_symlink_or_reparse_point(&root_meta) {
+        return (true, 0, 0);
+    }
+    if root_meta.is_file() {
+        return (true, root_meta.len(), 1);
     }
     let mut total_bytes = 0u64;
     let mut total_files = 0u64;
@@ -155,14 +190,18 @@ pub fn measure_dir(root: &Path) -> (bool, u64, u64) {
             continue;
         };
         for entry in read_dir.flatten() {
-            let Ok(meta) = entry.metadata() else {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
+            if meta_is_symlink_or_reparse_point(&meta) {
+                continue;
+            }
             if meta.is_file() {
                 total_bytes = total_bytes.saturating_add(meta.len());
                 total_files = total_files.saturating_add(1);
-            } else if meta.is_dir() && !meta.file_type().is_symlink() {
-                stack.push(entry.path());
+            } else if meta.is_dir() {
+                stack.push(path);
             }
         }
     }
@@ -203,21 +242,31 @@ pub fn clean_target_dir_preserving(
             "Ruta de target inválida",
         ));
     }
-    if !target_dir.exists() {
-        return Ok(CleanTargetResult::default());
+    let target_meta = match std::fs::symlink_metadata(&target_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(CleanTargetResult::default());
+        }
+        Err(err) => return Err(err),
+    };
+    if meta_is_symlink_or_reparse_point(&target_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Se rechazó limpiar un enlace simbólico o NTFS junction en target/.",
+        ));
     }
 
     let mut preserved_set = std::collections::HashSet::new();
     for profile in ["release", "debug"] {
         for bin in ["vox-launcher.exe", "vox-client.exe"] {
             let candidate = target_dir.join(profile).join(bin);
-            if candidate.exists() {
+            if candidate.exists() && !is_symlink_or_reparse_point(&candidate) {
                 preserved_set.insert(normalize_path_key(&candidate));
             }
         }
     }
     for path in extra_preserve {
-        if path.exists() {
+        if path.exists() && !is_symlink_or_reparse_point(path) {
             preserved_set.insert(normalize_path_key(path));
         }
     }
@@ -227,7 +276,7 @@ pub fn clean_target_dir_preserving(
     let mut skipped_locked = 0u64;
 
     // Recorrido post-orden iterativo para borrar archivos intermedios primero y
-    // directorios vacíos después, sin fallar ante ejecutables bloqueados en Windows.
+    // directorios vacíos después, sin descender jamás en symlinks ni NTFS junctions.
     let mut stack: Vec<(PathBuf, bool)> = vec![(target_dir.clone(), false)];
     while let Some((dir, visited)) = stack.pop() {
         if visited {
@@ -244,11 +293,15 @@ pub fn clean_target_dir_preserving(
         };
         for entry in read_dir.flatten() {
             let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 skipped_locked = skipped_locked.saturating_add(1);
                 continue;
             };
-            if ft.is_dir() && !ft.is_symlink() {
+            if meta_is_symlink_or_reparse_point(&meta) {
+                skipped_locked = skipped_locked.saturating_add(1);
+                continue;
+            }
+            if meta.is_dir() {
                 stack.push((path, false));
             } else {
                 let key = normalize_path_key(&path);

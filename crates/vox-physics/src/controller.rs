@@ -4,7 +4,8 @@
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
-use vox_core::WorldPos;
+use vox_core::{DimensionId, WorldPos};
+use vox_voxel::VoxelId;
 
 use crate::Aabb;
 use crate::raycast::{VoxelHit, VoxelQuery, is_solid_voxel, raycast_voxels};
@@ -56,6 +57,21 @@ const AIR_DRAG: f32 = 0.35;
 /// Skin/epsilon inset used during voxel overlap tests to avoid floating-point boundary snagging.
 const COLLISION_EPS: f32 = 1e-4;
 const PITCH_LIMIT: f32 = 1.54;
+/// Hard safety cap on swept displacement per single axis call (prevents runaway voxel loops).
+const MAX_SWEEP_DISPLACEMENT: f32 = 32.0;
+/// Hard safety cap on per-axis velocity magnitude in meters per second.
+const MAX_SAFE_VELOCITY_COMPONENT: f32 = 128.0;
+/// Minimum allowed dimension gravity multiplier (`0.2×`).
+pub const MIN_GRAVITY_SCALE: f32 = 0.2;
+/// Maximum allowed dimension gravity multiplier (`2.0×`).
+pub const MAX_GRAVITY_SCALE: f32 = 2.0;
+/// Grounded horizontal stride distance (meters) between rhythmic footstep triggers.
+pub const FOOTSTEP_STRIDE_METERS: f32 = 2.15;
+
+#[inline]
+const fn default_gravity_scale() -> f32 {
+    1.0
+}
 
 /// Active locomotion mode of `PlayerController`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -152,6 +168,21 @@ pub struct PlayerController {
     pub grapple: GrappleState,
     /// Real current speed (`velocity.length()`) in meters per second.
     pub speed_mps: f32,
+    /// Dimension-aware gravity multiplier (`1.0` Overworld/Umbra, `0.65` Aetherium, clamped `0.2..=2.0`).
+    #[serde(default = "default_gravity_scale")]
+    pub gravity_scale: f32,
+    /// Downward impact speed (`m/s`) recorded on the exact frame the player landed (`0.0` otherwise).
+    #[serde(skip)]
+    pub just_landed_speed: f32,
+    /// Accumulated horizontal travel distance (meters) while grounded for footstep cadence.
+    #[serde(skip)]
+    pub step_distance_accum: f32,
+    /// Set to `true` on frames where grounded travel crosses a footstep stride boundary.
+    #[serde(skip)]
+    pub footstep_triggered: bool,
+    /// Surface voxel directly supporting the player's feet (`VoxelId::WATER` when swimming, `VoxelId::AIR` airborne).
+    #[serde(skip)]
+    pub ground_voxel: VoxelId,
     #[serde(skip)]
     prev_jump_held: bool,
 }
@@ -171,10 +202,34 @@ impl PlayerController {
             jump_buffer_timer: 0.0,
             grapple: GrappleState::default(),
             speed_mps: 0.0,
+            gravity_scale: 1.0,
+            just_landed_speed: 0.0,
+            step_distance_accum: 0.0,
+            footstep_triggered: false,
+            ground_voxel: VoxelId::AIR,
             prev_jump_held: false,
         };
         ctrl.grapple.hand_pos = ctrl.hand_position();
         ctrl
+    }
+
+    pub fn with_gravity_scale(mut self, scale: f32) -> Self {
+        self.set_gravity_scale(scale);
+        self
+    }
+
+    /// Sets the gravity multiplier (clamped to `0.2..=2.0`; non-finite resets to `1.0`).
+    pub fn set_gravity_scale(&mut self, scale: f32) {
+        self.gravity_scale = if scale.is_finite() {
+            scale.clamp(MIN_GRAVITY_SCALE, MAX_GRAVITY_SCALE)
+        } else {
+            1.0
+        };
+    }
+
+    /// Convenience helper aligning gravity with the active dimension (`Aetherium = 0.65×`).
+    pub fn set_dimension_gravity(&mut self, dim: DimensionId) {
+        self.set_gravity_scale(dim.gravity_scale());
     }
 
     pub fn with_mode(mut self, mode: MovementMode) -> Self {
@@ -279,6 +334,10 @@ impl PlayerController {
         self.on_ground = false;
         self.coyote_timer = 0.0;
         self.jump_buffer_timer = 0.0;
+        self.just_landed_speed = 0.0;
+        self.step_distance_accum = 0.0;
+        self.footstep_triggered = false;
+        self.ground_voxel = VoxelId::AIR;
         self.grapple.active = false;
         self.grapple.hand_pos = self.hand_position();
     }
@@ -366,8 +425,48 @@ impl PlayerController {
         self.grapple.rope_endpoints()
     }
 
+    /// Alias for [`Self::update`], advancing player physics by `dt` seconds against `world`.
+    #[inline]
+    pub fn step(&mut self, input: &PlayerInput, dt: f32, world: &impl VoxelQuery) {
+        self.update(input, dt, world);
+    }
+
     /// Advances player physics by `dt` seconds against `world`.
     pub fn update(&mut self, input: &PlayerInput, dt: f32, world: &impl VoxelQuery) {
+        self.just_landed_speed = 0.0;
+        self.footstep_triggered = false;
+        self.set_gravity_scale(self.gravity_scale);
+
+        // Hard guard against NaN/Inf state so swept voxel loops can never hang or poison position.
+        if !self.yaw.is_finite() {
+            self.yaw = 0.0;
+        }
+        if !self.pitch.is_finite() {
+            self.pitch = 0.0;
+        } else {
+            self.pitch = self.pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        }
+        if !self.velocity.is_finite() {
+            self.velocity = Vec3::ZERO;
+            self.speed_mps = 0.0;
+        } else {
+            self.velocity = self.velocity.clamp(
+                Vec3::splat(-MAX_SAFE_VELOCITY_COMPONENT),
+                Vec3::splat(MAX_SAFE_VELOCITY_COMPONENT),
+            );
+        }
+        if !self.position.is_finite() {
+            self.position = Vec3::new(
+                if self.position.x.is_finite() { self.position.x } else { 0.0 },
+                if self.position.y.is_finite() { self.position.y } else { 0.0 },
+                if self.position.z.is_finite() { self.position.z } else { 0.0 },
+            );
+            self.velocity = Vec3::ZERO;
+            self.speed_mps = 0.0;
+            self.grapple.active = false;
+            return;
+        }
+
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
@@ -379,8 +478,11 @@ impl PlayerController {
         match self.mode {
             MovementMode::Fly => {
                 self.update_fly(input, dt);
+                self.step_distance_accum = 0.0;
+                self.ground_voxel = VoxelId::AIR;
             }
             MovementMode::Walk => {
+                let start_pos = self.position;
                 if jump_triggered {
                     if self.grapple.active {
                         // Jumping while grappling detaches with a crisp launch boost.
@@ -394,6 +496,35 @@ impl PlayerController {
                     }
                 }
                 self.update_walk_substepped(input, dt, world);
+
+                // Sample surface material under feet for audio footsteps & landing response.
+                if self.on_ground {
+                    self.ground_voxel = sample_ground_voxel(self.position, world);
+                } else if self.in_water {
+                    self.ground_voxel = VoxelId::WATER;
+                } else {
+                    self.ground_voxel = VoxelId::AIR;
+                }
+
+                // Accumulate grounded stride distance and emit crisp footstep triggers.
+                if self.on_ground && !self.in_water && !self.grapple.active {
+                    let horiz_dist =
+                        (self.position.x - start_pos.x).hypot(self.position.z - start_pos.z);
+                    let stride = if input.crouch {
+                        FOOTSTEP_STRIDE_METERS * 0.78
+                    } else if input.sprint {
+                        FOOTSTEP_STRIDE_METERS * 1.15
+                    } else {
+                        FOOTSTEP_STRIDE_METERS
+                    };
+                    self.step_distance_accum += horiz_dist;
+                    if self.step_distance_accum >= stride {
+                        self.step_distance_accum %= stride;
+                        self.footstep_triggered = true;
+                    }
+                } else {
+                    self.step_distance_accum = 0.0;
+                }
             }
         }
 
@@ -445,6 +576,7 @@ impl PlayerController {
 
     fn update_walk_substepped(&mut self, input: &PlayerInput, dt: f32, world: &impl VoxelQuery) {
         // Estimate peak speed including gravity/grapple impulse to guarantee zero tunneling.
+        let effective_gravity = GRAVITY * self.gravity_scale;
         let estimated_speed = self
             .velocity
             .length()
@@ -453,7 +585,7 @@ impl PlayerController {
             } else {
                 0.0
             })
-            + (GRAVITY.abs() * dt);
+            + (effective_gravity.abs() * dt);
 
         let substeps = if estimated_speed > SUBSTEP_SPEED_THRESHOLD {
             ((estimated_speed * dt / MAX_SUBSTEP_DISPLACEMENT).ceil() as u32).clamp(2, 32)
@@ -566,10 +698,15 @@ impl PlayerController {
 
         // Resolve vertical movement (skip redundant downward settle on the substep we stepped up).
         if !stepped_up || dy > 0.0 {
+            let pre_impact_vy = self.velocity.y;
             let (new_y, hit_y) = resolve_y(self.position, dy, world);
             self.position.y = new_y;
             if hit_y {
                 if dy < 0.0 {
+                    if !was_on_ground && !self.in_water {
+                        self.just_landed_speed =
+                            self.just_landed_speed.max((-pre_impact_vy).max(0.0));
+                    }
                     self.on_ground = true;
                 }
                 self.velocity.y = 0.0;
@@ -642,7 +779,9 @@ impl PlayerController {
 
         self.velocity.x = horiz.x;
         self.velocity.z = horiz.z;
-        self.velocity.y = (self.velocity.y + GRAVITY * dt).max(MAX_FALL_SPEED);
+        let scaled_gravity = GRAVITY * self.gravity_scale;
+        let max_fall = MAX_FALL_SPEED * self.gravity_scale.sqrt().clamp(0.70, 1.35);
+        self.velocity.y = (self.velocity.y + scaled_gravity * dt).max(max_fall);
     }
 
     fn apply_water_forces(
@@ -672,7 +811,7 @@ impl PlayerController {
 
         // Buoyancy balances reduced gravity around waist/chest submersion (~0.40)
         // and briskly floats a submerged player back to the surface with eyes clear of water.
-        let water_gravity = GRAVITY * 0.24; // -6.24 m/s²
+        let water_gravity = GRAVITY * self.gravity_scale * 0.24; // -6.24 m/s² at 1.0× gravity
         let buoyancy = submersion * 15.8; // up to +15.8 m/s² when fully submerged
         let swim_vert = if input.jump {
             16.0
@@ -792,6 +931,32 @@ fn has_ground_support(feet_pos: Vec3, world: &impl VoxelQuery) -> bool {
     false
 }
 
+/// Samples the primary solid voxel directly supporting the player's feet.
+fn sample_ground_voxel(feet_pos: Vec3, world: &impl VoxelQuery) -> VoxelId {
+    let floor_vy = (feet_pos.y - 0.05).floor() as i64;
+    let center_vx = feet_pos.x.floor() as i64;
+    let center_vz = feet_pos.z.floor() as i64;
+    let center = world.get_voxel(center_vx, floor_vy, center_vz);
+    if is_solid_voxel(center) {
+        return center;
+    }
+
+    let aabb = player_aabb(feet_pos);
+    let min_x = (aabb.min.x + COLLISION_EPS).floor() as i64;
+    let max_x = (aabb.max.x - COLLISION_EPS).floor() as i64;
+    let min_z = (aabb.min.z + COLLISION_EPS).floor() as i64;
+    let max_z = (aabb.max.z - COLLISION_EPS).floor() as i64;
+    for vz in min_z..=max_z {
+        for vx in min_x..=max_x {
+            let voxel = world.get_voxel(vx, floor_vy, vz);
+            if is_solid_voxel(voxel) {
+                return voxel;
+            }
+        }
+    }
+    VoxelId::AIR
+}
+
 /// Sweeps horizontal motion along X then Z, returning `(new_pos, hit_x, hit_z)`.
 fn resolve_horizontal(pos: Vec3, dx: f32, dz: f32, world: &impl VoxelQuery) -> (Vec3, bool, bool) {
     let (nx, hit_x) = resolve_x(pos, dx, world);
@@ -802,9 +967,10 @@ fn resolve_horizontal(pos: Vec3, dx: f32, dz: f32, world: &impl VoxelQuery) -> (
 
 /// Swept single-axis X collision resolver (checks every voxel slice crossed along the travel path).
 fn resolve_x(pos: Vec3, dx: f32, world: &impl VoxelQuery) -> (f32, bool) {
-    if dx.abs() < 1e-8 {
-        return (pos.x, false);
+    if !pos.is_finite() || !dx.is_finite() || dx.abs() < 1e-8 {
+        return (if pos.x.is_finite() { pos.x } else { 0.0 }, false);
     }
+    let dx = dx.clamp(-MAX_SWEEP_DISPLACEMENT, MAX_SWEEP_DISPLACEMENT);
     let aabb = player_aabb(pos);
     let min_y = (aabb.min.y + COLLISION_EPS).floor() as i64;
     let max_y = (aabb.max.y - COLLISION_EPS).floor() as i64;
@@ -813,7 +979,7 @@ fn resolve_x(pos: Vec3, dx: f32, world: &impl VoxelQuery) -> (f32, bool) {
 
     if dx > 0.0 {
         let first_vx = (aabb.max.x - COLLISION_EPS).floor() as i64 + 1;
-        let last_vx = (aabb.max.x + dx - COLLISION_EPS).floor() as i64;
+        let last_vx = ((aabb.max.x + dx - COLLISION_EPS).floor() as i64).min(first_vx + 64);
         for vx in first_vx..=last_vx {
             for vy in min_y..=max_y {
                 for vz in min_z..=max_z {
@@ -826,7 +992,7 @@ fn resolve_x(pos: Vec3, dx: f32, world: &impl VoxelQuery) -> (f32, bool) {
         }
     } else {
         let first_vx = (aabb.min.x + COLLISION_EPS).floor() as i64 - 1;
-        let last_vx = (aabb.min.x + dx + COLLISION_EPS).floor() as i64;
+        let last_vx = ((aabb.min.x + dx + COLLISION_EPS).floor() as i64).max(first_vx - 64);
         for vx in (last_vx..=first_vx).rev() {
             for vy in min_y..=max_y {
                 for vz in min_z..=max_z {
@@ -845,9 +1011,10 @@ fn resolve_x(pos: Vec3, dx: f32, world: &impl VoxelQuery) -> (f32, bool) {
 
 /// Swept single-axis Z collision resolver.
 fn resolve_z(pos: Vec3, dz: f32, world: &impl VoxelQuery) -> (f32, bool) {
-    if dz.abs() < 1e-8 {
-        return (pos.z, false);
+    if !pos.is_finite() || !dz.is_finite() || dz.abs() < 1e-8 {
+        return (if pos.z.is_finite() { pos.z } else { 0.0 }, false);
     }
+    let dz = dz.clamp(-MAX_SWEEP_DISPLACEMENT, MAX_SWEEP_DISPLACEMENT);
     let aabb = player_aabb(pos);
     let min_x = (aabb.min.x + COLLISION_EPS).floor() as i64;
     let max_x = (aabb.max.x - COLLISION_EPS).floor() as i64;
@@ -856,7 +1023,7 @@ fn resolve_z(pos: Vec3, dz: f32, world: &impl VoxelQuery) -> (f32, bool) {
 
     if dz > 0.0 {
         let first_vz = (aabb.max.z - COLLISION_EPS).floor() as i64 + 1;
-        let last_vz = (aabb.max.z + dz - COLLISION_EPS).floor() as i64;
+        let last_vz = ((aabb.max.z + dz - COLLISION_EPS).floor() as i64).min(first_vz + 64);
         for vz in first_vz..=last_vz {
             for vy in min_y..=max_y {
                 for vx in min_x..=max_x {
@@ -869,7 +1036,7 @@ fn resolve_z(pos: Vec3, dz: f32, world: &impl VoxelQuery) -> (f32, bool) {
         }
     } else {
         let first_vz = (aabb.min.z + COLLISION_EPS).floor() as i64 - 1;
-        let last_vz = (aabb.min.z + dz + COLLISION_EPS).floor() as i64;
+        let last_vz = ((aabb.min.z + dz + COLLISION_EPS).floor() as i64).max(first_vz - 64);
         for vz in (last_vz..=first_vz).rev() {
             for vy in min_y..=max_y {
                 for vx in min_x..=max_x {
@@ -888,9 +1055,10 @@ fn resolve_z(pos: Vec3, dz: f32, world: &impl VoxelQuery) -> (f32, bool) {
 
 /// Swept single-axis Y collision resolver.
 fn resolve_y(pos: Vec3, dy: f32, world: &impl VoxelQuery) -> (f32, bool) {
-    if dy.abs() < 1e-8 {
-        return (pos.y, false);
+    if !pos.is_finite() || !dy.is_finite() || dy.abs() < 1e-8 {
+        return (if pos.y.is_finite() { pos.y } else { 0.0 }, false);
     }
+    let dy = dy.clamp(-MAX_SWEEP_DISPLACEMENT, MAX_SWEEP_DISPLACEMENT);
     let aabb = player_aabb(pos);
     let min_x = (aabb.min.x + COLLISION_EPS).floor() as i64;
     let max_x = (aabb.max.x - COLLISION_EPS).floor() as i64;
@@ -899,7 +1067,7 @@ fn resolve_y(pos: Vec3, dy: f32, world: &impl VoxelQuery) -> (f32, bool) {
 
     if dy > 0.0 {
         let first_vy = (aabb.max.y - COLLISION_EPS).floor() as i64 + 1;
-        let last_vy = (aabb.max.y + dy - COLLISION_EPS).floor() as i64;
+        let last_vy = ((aabb.max.y + dy - COLLISION_EPS).floor() as i64).min(first_vy + 64);
         for vy in first_vy..=last_vy {
             for vz in min_z..=max_z {
                 for vx in min_x..=max_x {
@@ -912,7 +1080,7 @@ fn resolve_y(pos: Vec3, dy: f32, world: &impl VoxelQuery) -> (f32, bool) {
         }
     } else {
         let first_vy = (aabb.min.y + COLLISION_EPS).floor() as i64 - 1;
-        let last_vy = (aabb.min.y + dy + COLLISION_EPS).floor() as i64;
+        let last_vy = ((aabb.min.y + dy + COLLISION_EPS).floor() as i64).max(first_vy - 64);
         for vy in (last_vy..=first_vy).rev() {
             for vz in min_z..=max_z {
                 for vx in min_x..=max_x {

@@ -9,3 +9,6 @@ bytemuck.workspace = true
 glam.workspace = true
 hecs.workspace = true
 serde.workspace = true
+vox-core.workspace = true
+vox-physics.workspace = true
+vox-voxel.workspace = true

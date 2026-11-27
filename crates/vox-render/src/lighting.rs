@@ -167,6 +167,7 @@ pub struct LightingSystem {
     frame_counter: u32,
     last_sun_dir: Vec3,
     last_probe_enabled: bool,
+    probes_need_gpu_clear: bool,
     pub probes_updated_last_frame: u32,
     pub last_brickmap_upload_bytes: usize,
 }
@@ -289,24 +290,14 @@ impl LightingSystem {
             &dispatch_buf,
         );
 
-        let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("vox_rtgi_probes_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/rtgi_probes.wgsl").into()),
-        });
-        let compute_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("vox_rtgi_probes_pipeline_layout"),
-                bind_group_layouts: &[frame_layout, &compute_layout],
-                push_constant_ranges: &[],
-            });
-        let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("vox_rtgi_probes_pipeline"),
-            layout: Some(&compute_pipeline_layout),
-            module: &compute_shader,
-            entry_point: Some("cs_update_probes"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let rtgi_wgsl = crate::shaders::compose_rtgi_compute_embedded()
+            .expect("compose embedded rtgi_probes.wgsl");
+        let compute_pipeline = Self::build_compute_pipeline_with_layouts(
+            device,
+            frame_layout,
+            &compute_layout,
+            &rtgi_wgsl,
+        );
 
         Self {
             header_buf,
@@ -343,6 +334,7 @@ impl LightingSystem {
             frame_counter: 0,
             last_sun_dir: Vec3::Y,
             last_probe_enabled: true,
+            probes_need_gpu_clear: false,
             probes_updated_last_frame: 0,
             last_brickmap_upload_bytes: 0,
         }
@@ -737,6 +729,88 @@ impl LightingSystem {
         }
     }
 
+    fn build_compute_pipeline_with_layouts(
+        device: &wgpu::Device,
+        frame_layout: &wgpu::BindGroupLayout,
+        compute_layout: &wgpu::BindGroupLayout,
+        wgsl_source: &str,
+    ) -> wgpu::ComputePipeline {
+        let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vox_rtgi_probes_shader"),
+            source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
+        });
+        let compute_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vox_rtgi_probes_pipeline_layout"),
+                bind_group_layouts: &[frame_layout, compute_layout],
+                push_constant_ranges: &[],
+            });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("vox_rtgi_probes_pipeline"),
+            layout: Some(&compute_pipeline_layout),
+            module: &compute_shader,
+            entry_point: Some("cs_update_probes"),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    }
+
+    /// Compiles a replacement RTGI compute pipeline (used during live `F5` shader hot-reload).
+    pub fn build_compute_pipeline(
+        &self,
+        device: &wgpu::Device,
+        frame_layout: &wgpu::BindGroupLayout,
+        wgsl_source: &str,
+    ) -> wgpu::ComputePipeline {
+        Self::build_compute_pipeline_with_layouts(
+            device,
+            frame_layout,
+            &self.compute_layout,
+            wgsl_source,
+        )
+    }
+
+    /// Atomically swaps in a validated replacement compute pipeline after hot-reload succeeds.
+    pub fn replace_compute_pipeline(&mut self, pipeline: wgpu::ComputePipeline) {
+        self.compute_pipeline = pipeline;
+    }
+
+    /// Resets Brickmap & RTGI Probe state cleanly for instant leak-free dimension/world switching.
+    pub fn reset_for_world_switch(&mut self, queue: &wgpu::Queue) {
+        self.brickmap_valid = false;
+        self.cached_origin_bricks = [i32::MIN; 3];
+        self.cached_dims_bricks = [BRICKMAP_W as u32, BRICKMAP_H as u32, BRICKMAP_D as u32, 0];
+        self.cached_brick_grid.clear();
+        self.cached_brick_occ.clear();
+        self.cached_brick_mat.clear();
+        self.probe_origin_initialized = false;
+        self.slot_coords.fill(IVec3::new(i32::MIN, i32::MIN, i32::MIN));
+        self.slot_stale.fill(true);
+        self.stale_count = PROBE_COUNT;
+        self.probes_updated_last_frame = 0;
+
+        let invalid_header = GpuBrickmapHeader {
+            origin_bricks: [0, 0, 0, 0],
+            dims_bricks: [BRICKMAP_W as u32, BRICKMAP_H as u32, BRICKMAP_D as u32, 0],
+        };
+        queue.write_buffer(&self.header_buf, 0, bytemuck::bytes_of(&invalid_header));
+
+        let disabled_uniform = ProbeGridUniforms {
+            origin_probes: [0, 0, 0, 0],
+            dims_and_dispatch: [PROBE_GRID_X, PROBE_GRID_Y, PROBE_GRID_Z, 0],
+            params: [PROBE_SPACING, 40.0, self.frame_counter as f32, 0.0],
+        };
+        queue.write_buffer(
+            &self.probe_uniform_buf,
+            0,
+            bytemuck::bytes_of(&disabled_uniform),
+        );
+        self.last_probe_enabled = false;
+        // Schedule full GPU zero-clear of `probes_buf` before the next frame's compute/fragment passes
+        // so old-dimension irradiance (e.g. Overworld bright sky) NEVER bleeds into Umbra/Aetherium!
+        self.probes_need_gpu_clear = true;
+    }
+
     /// Marca toda la caché de probes como `stale` (ej. cambio brusco de hora del día o teletransporte).
     pub fn invalidate_all_probes(&mut self) {
         self.slot_stale.fill(true);
@@ -756,6 +830,37 @@ impl LightingSystem {
         probe_gi_enabled: bool,
         budget: u32,
     ) -> u32 {
+        self.update_and_dispatch_with_timestamps(
+            queue,
+            encoder,
+            frame_bind_group,
+            player_pos,
+            sun_dir,
+            probe_gi_enabled,
+            budget,
+            None,
+        )
+    }
+
+    /// Same as [`Self::update_and_dispatch`], optionally attaching GPU timestamp writes to the compute pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_and_dispatch_with_timestamps(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame_bind_group: &wgpu::BindGroup,
+        player_pos: Vec3,
+        sun_dir: Vec3,
+        probe_gi_enabled: bool,
+        budget: u32,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) -> u32 {
+        // Clear GPU probe cache to zero before any compute/fragment read after a dimension/world switch.
+        if self.probes_need_gpu_clear {
+            encoder.clear_buffer(&self.probes_buf, 0, None);
+            self.probes_need_gpu_clear = false;
+        }
+
         // Bypass real de coste cero: cuando RTGI está desactivado o no hay brickmap válido,
         // omitir completamente el escaneo toroidal CPU y el Compute Pass en GPU.
         if !probe_gi_enabled || !self.brickmap_valid {
@@ -934,7 +1039,7 @@ impl LightingSystem {
             let workgroups = dispatch_count.div_ceil(64);
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("vox_rtgi_probes_compute_pass"),
-                timestamp_writes: None,
+                timestamp_writes,
             });
             cpass.set_pipeline(&self.compute_pipeline);
             cpass.set_bind_group(0, frame_bind_group, &[]);
