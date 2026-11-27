@@ -33,7 +33,7 @@ Motor y juego de voxels de nueva generación en **Rust**, diseñado para lograr 
 - **`crates/vox-ui`**: HUD pixel-art, hotbar, inventario con búsqueda e iconos 3D, overlay de rendimiento.
 - **`apps/vox-client`**: Cliente gráfico (ventana, input, cámara FPS y modo Isométrico).
 - **`apps/vox-server`**: Servidor dedicado / integrado *headless* (sin dependencia de GPU).
-- **`apps/vox-launcher`**: Launcher independiente con perfiles, presets de hardware, versiones y diagnóstico.
+- **`apps/vox-launcher`**: Launcher independiente con rail estilo Minecraft Launcher, portada con hero y `JUGAR`, instalaciones/perfiles persistidos, novedades, overlay de arranque por fases, mundos, presets de hardware y diagnóstico de `C:\VoxRust\`. Ver [LAUNCHER.md](LAUNCHER.md).
 
 ---
 

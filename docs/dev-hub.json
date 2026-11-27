@@ -4,15 +4,39 @@
     "projectName": "Vox",
     "engineLabel": "Vox Engine v2",
     "tagline": "Motor y juego de voxels en Pure Rust • wgpu Vulkan • RTGI • 24 Biomas",
-    "activeVersion": "0.2.0-dev",
+    "activeVersion": "0.2.1-dev",
     "activeMilestoneId": "hito-2",
     "targetHardware": "RX 9060 XT • Vulkan (wgpu 24)",
     "authors": ["Jair", "Equipo Vox"],
     "defaultAuthor": "Jair",
-    "updatedAt": "2026-11-26T14:25:00-06:00"
+    "updatedAt": "2026-11-27T15:55:00-06:00"
   },
   "releases": [
     {
+      "id": "rel-0-2-1-dev",
+      "version": "0.2.1-dev",
+      "codename": "Launcher Aurora & REA Minecraft",
+      "status": "dev",
+      "date": "2026-11-27",
+      "milestoneId": "hito-2",
+      "author": "Jair",
+      "summary": "Rediseño completo del Vox Launcher con la arquitectura de información del Minecraft Launcher investigada con REA: rail lateral, portada con hero y JUGAR, novedades, instalaciones persistidas y overlay de arranque. Todo en Rust nativo con egui 0.31/wgpu y arte procedural.",
+      "highlights": [
+        "Chrome Aurora: rail lateral, barra de contexto, avatar voxel procedural y paleta Obsidiana + Teal",
+        "Inicio con hero animado, dock de juego (mundo + instalación + calidad), accesos rápidos, novedades y mundos recientes",
+        "Instalaciones por perfil (canal, preset, mundo, semilla, dimensión, bioma) persistentes en launcher.toml",
+        "Overlay de lanzamiento por fases reales + modales de novedades/edición y perfil local editable",
+        "Investigación REA del Minecraft Launcher documentada con evidencia y límites de cobertura"
+      ],
+      "entries": [
+        {"id": "e-211", "category": "added", "crate": "vox-launcher", "text": "Rail lateral estilo Minecraft Launcher con iconos vectoriales, estado del cliente y perfil local con avatar voxel procedural.", "ref": "WIP"},
+        {"id": "e-212", "category": "added", "crate": "vox-launcher", "text": "Página Inicio (hero animado, dock de juego con selector de mundo/instalación/calidad, accesos rápidos, novedades y mundos recientes).", "ref": "WIP"},
+        {"id": "e-213", "category": "added", "crate": "vox-launcher", "text": "Instalaciones: perfiles persistentes en `.vox-data/config/launcher.toml` con canal, preset, mundo, semilla, dimensión y bioma; crear, editar, duplicar, eliminar y activar.", "ref": "WIP"},
+        {"id": "e-214", "category": "added", "crate": "vox-launcher", "text": "Overlay de lanzamiento por fases reales (cliente verificado, ajustes persistidos, motor iniciado) y modales de Novedades y edición de instalación.", "ref": "WIP"},
+        {"id": "e-215", "category": "improved", "crate": "vox-launcher", "text": "Nuevas pestañas General/Ajustes con perfil editable, instalación activa y acerca de; Mundos y Ajustes reencuadrados con barra de contexto global.", "ref": "WIP"},
+        {"id": "e-216", "category": "docs", "crate": "docs", "text": "Investigación REA del Minecraft Launcher: CEF + React embebido, esquema `mojang://`, rutas, bridge nativo, NetQueue/Sha1Cacher y arranque de javaw.exe.", "ref": "docs/research/minecraft-launcher-rea.md"}
+      ]
+    },    {
       "id": "rel-0-2-0-dev",
       "version": "0.2.0-dev",
       "codename": "RTGI Probes, 24 Biomes & Native Launcher",

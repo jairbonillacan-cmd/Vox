@@ -1,4 +1,4 @@
-// Renderizador Markdown ligero (sin dependencias) + exportadores de Changelog / Discord.
+// Renderizador Markdown ligero (sin dependencias) + exportadores editoriales de Changelog.
 
 export function escapeHtml(str) {
   return String(str ?? "")
@@ -43,7 +43,6 @@ export function renderMarkdown(source) {
   while (i < lines.length) {
     const line = lines[i];
 
-    // Bloque de código con triple backtick
     const fenceMatch = line.match(/^```([\w-]*)\s*$/);
     if (fenceMatch) {
       const lang = fenceMatch[1] || "text";
@@ -53,32 +52,29 @@ export function renderMarkdown(source) {
         codeLines.push(lines[i]);
         i += 1;
       }
-      i += 1; // saltar cierre ```
+      i += 1;
       const rawCode = codeLines.join("\n");
       const escaped = escapeHtml(rawCode);
       const b64 = encodeURIComponent(rawCode);
       out.push(
         `<div class="md-code-block"><div class="md-code-head"><span>${escapeHtml(
           lang
-        )}</span><button type="button" class="btn-ghost-xs" data-copy-code="${b64}">Copiar</button></div><pre><code>${escaped}</code></pre></div>`
+        )}</span><button type="button" class="btn-inline" data-copy-code="${b64}">Copiar</button></div><pre><code>${escaped}</code></pre></div>`
       );
       continue;
     }
 
-    // Línea vacía
     if (!line.trim()) {
       i += 1;
       continue;
     }
 
-    // Separador horizontal
     if (/^(-{3,}|\*{3,}|_{3,})\s*$/.test(line.trim())) {
       out.push("<hr />");
       i += 1;
       continue;
     }
 
-    // Encabezados
     const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
     if (hMatch) {
       const level = hMatch[1].length;
@@ -87,7 +83,6 @@ export function renderMarkdown(source) {
       continue;
     }
 
-    // Cita / Blockquote
     if (line.startsWith("> ")) {
       const quoteLines = [];
       while (i < lines.length && lines[i].startsWith("> ")) {
@@ -98,7 +93,6 @@ export function renderMarkdown(source) {
       continue;
     }
 
-    // Lista desordenada o checklist
     if (/^\s*[-*]\s+/.test(line)) {
       const items = [];
       while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
@@ -107,7 +101,7 @@ export function renderMarkdown(source) {
         if (checkMatch) {
           const checked = checkMatch[1].toLowerCase() === "x";
           items.push(
-            `<li class="md-check ${checked ? "done" : ""}"><span>${checked ? "☑" : "☐"}</span> ${renderInline(
+            `<li class="md-check ${checked ? "done" : ""}"><span>${checked ? "[x]" : "[ ]"}</span> ${renderInline(
               checkMatch[2]
             )}</li>`
           );
@@ -120,7 +114,6 @@ export function renderMarkdown(source) {
       continue;
     }
 
-    // Lista ordenada
     if (/^\s*\d+\.\s+/.test(line)) {
       const items = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
@@ -132,7 +125,6 @@ export function renderMarkdown(source) {
       continue;
     }
 
-    // Párrafo normal
     const para = [];
     while (
       i < lines.length &&
@@ -153,11 +145,11 @@ export function renderMarkdown(source) {
 }
 
 const CAT_LABELS = {
-  breaking: "⚠️ Breaking / Migración",
-  added: "✨ Nuevo",
-  changed: "⚡ Mejorado",
-  fixed: "🐛 Corregido",
-  tech: "🔧 Técnico / Motor",
+  breaking: "Breaking / Migración",
+  added: "Nuevo",
+  changed: "Mejorado",
+  fixed: "Corregido",
+  tech: "Técnico / Motor",
 };
 const CAT_ORDER = ["breaking", "added", "changed", "fixed", "tech"];
 const STATUS_LABELS = {
@@ -197,10 +189,10 @@ export function releaseToMarkdown(rel) {
 
 export function allReleasesToChangelog(releases) {
   const header = [
-    "# Changelog — Vox Engine",
+    "# Changelog — Vox",
     "",
     "Registro oficial de versiones, hitos técnicos y cambios notables de **Vox**.",
-    "Generado y sincronizado desde **Vox Dev Hub** (`docs/dev-hub.json`).",
+    "Sincronizado desde `docs/dev-hub.json`.",
     "",
   ];
   const body = (releases || []).map((r) => `${releaseToMarkdown(r)}\n\n---`).join("\n\n");
@@ -210,14 +202,14 @@ export function allReleasesToChangelog(releases) {
 export function releaseToDiscordPost(rel) {
   const codename = rel.codename ? ` — ${rel.codename}` : "";
   const lines = [
-    `# 🚀 Vox v${rel.version}${codename}`,
+    `# Vox v${rel.version}${codename}`,
     rel.summary ? `> ${rel.summary.trim()}` : "",
     "",
   ];
   if (Array.isArray(rel.highlights) && rel.highlights.length > 0) {
-    lines.push("**🔥 Lo más destacado**");
+    lines.push("**Destacados**");
     for (const h of rel.highlights) {
-      if (h && h.trim()) lines.push(`• ${h.trim()}`);
+      if (h && h.trim()) lines.push(`- ${h.trim()}`);
     }
     lines.push("");
   }

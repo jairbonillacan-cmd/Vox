@@ -322,11 +322,11 @@ async function collectDiskAudit() {
 
 function renderChangelogMarkdown(data) {
   const categoryLabels = {
-    breaking: "⚠️ Breaking / Migración",
-    added: "✨ Nuevo",
-    changed: "⚡ Mejorado",
-    fixed: "🐛 Corregido",
-    tech: "🔧 Técnico / Motor",
+    breaking: "Breaking / Migración",
+    added: "Nuevo",
+    changed: "Mejorado",
+    fixed: "Corregido",
+    tech: "Técnico / Motor",
   };
   const categoryOrder = ["breaking", "added", "changed", "fixed", "tech"];
   const statusLabels = {
@@ -337,10 +337,10 @@ function renderChangelogMarkdown(data) {
   };
 
   const lines = [
-    "# Changelog — Vox Engine",
+    "# Changelog — Vox",
     "",
     "Registro oficial de versiones, hitos técnicos y cambios notables de **Vox**.",
-    "Generado y sincronizado desde **Vox Dev Hub** (`docs/dev-hub.json`).",
+    "Sincronizado desde `docs/dev-hub.json`.",
     "",
   ];
 

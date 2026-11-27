@@ -3,176 +3,344 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Vox Dev Hub — Centro de Desarrollo y Versiones</title>
+    <meta name="color-scheme" content="dark" />
+    <title>vox — motor voxel en Pure Rust · desarrollo y versiones</title>
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap"
       rel="stylesheet"
     />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <div class="bg-grid" aria-hidden="true"></div>
-    <div class="bg-glow bg-glow-teal" aria-hidden="true"></div>
-    <div class="bg-glow bg-glow-amber" aria-hidden="true"></div>
+    <!-- Cortina de entrada halftone estilo devand.net -->
+    <div class="entry-screen" id="entryScreen" aria-hidden="true">
+      <div class="entry-mark">
+        <span class="entry-dots"></span>
+        <span class="entry-word">vox</span>
+      </div>
+    </div>
 
-    <div class="app-shell">
-      <!-- Sidebar -->
-      <aside class="sidebar" id="sidebar">
-        <div class="brand">
-          <div class="brand-logo" aria-hidden="true">
-            <img src="./favicon.svg" alt="" width="34" height="34" />
-          </div>
-          <div class="brand-text">
-            <div class="brand-title">VOX DEV HUB</div>
-            <div class="brand-sub" id="sidebarEngineLabel">Vox Engine v2 • Pure Rust</div>
-          </div>
-          <button
-            type="button"
-            class="icon-btn mobile-only"
-            id="closeSidebarBtn"
-            aria-label="Cerrar menú"
-          >
-            ✕
-          </button>
-        </div>
-
-        <button type="button" class="cmd-trigger" id="openCmdBtn">
-          <span class="cmd-trigger-left">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <circle cx="11" cy="11" r="7" />
-              <path d="m20 20-3.5-3.5" />
-            </svg>
-            Buscar o saltar...
+    <!-- Navegación superior sobria -->
+    <header class="site-header">
+      <div class="wrap header-inner">
+        <a href="#top" class="wordmark" aria-label="Vox inicio">
+          <span class="wordmark-dots" aria-hidden="true">
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
           </span>
-          <kbd>Ctrl K</kbd>
-        </button>
+          <span class="wordmark-text">vox</span>
+        </a>
 
-        <nav class="nav-list" aria-label="Navegación principal">
-          <div class="nav-section-label">WORKSPACE</div>
-          <button type="button" class="nav-item active" data-view="overview">
-            <span class="nav-icon">◈</span>
-            <span class="nav-label">Resumen</span>
-          </button>
-          <button type="button" class="nav-item" data-view="releases">
-            <span class="nav-icon">🏷</span>
-            <span class="nav-label">Notas de Versión</span>
-            <span class="nav-badge" id="badgeReleases">0</span>
-          </button>
-          <button type="button" class="nav-item" data-view="board">
-            <span class="nav-icon">◫</span>
-            <span class="nav-label">Tablero & Bugs</span>
-            <span class="nav-badge" id="badgeTasks">0</span>
-          </button>
-          <button type="button" class="nav-item" data-view="roadmap">
-            <span class="nav-icon">⟐</span>
-            <span class="nav-label">Roadmap & Hitos</span>
-            <span class="nav-badge" id="badgeRoadmap">0%</span>
-          </button>
-
-          <div class="nav-section-label">DOCUMENTACIÓN Y MOTOR</div>
-          <button type="button" class="nav-item" data-view="notes">
-            <span class="nav-icon">✎</span>
-            <span class="nav-label">Devlog, Notas & ADRs</span>
-            <span class="nav-badge" id="badgeNotes">0</span>
-          </button>
-          <button type="button" class="nav-item" data-view="crates">
-            <span class="nav-icon">⬢</span>
-            <span class="nav-label">Crates, Git & Disco</span>
-            <span class="nav-badge" id="badgeCrates">14</span>
-          </button>
+        <nav class="site-nav" aria-label="Secciones principales">
+          <a href="#arquitectura">Arquitectura</a>
+          <a href="#journey">Journey</a>
+          <a href="#versiones">Versiones</a>
+          <a href="#notas">Notas</a>
         </nav>
 
-        <div class="sidebar-footer">
-          <div class="dev-profile-card">
-            <div class="dev-profile-row">
-              <span class="dev-label">DEV ACTIVO</span>
-              <button type="button" class="btn-link-xs" id="openSettingsBtn">Config</button>
+        <div class="header-controls">
+          <button
+            type="button"
+            class="header-search-btn"
+            id="openCmdBtn"
+            title="Buscar o saltar (Ctrl+K)"
+            aria-label="Buscar o saltar"
+          >
+            <span>Buscar</span>
+            <kbd>Ctrl K</kbd>
+          </button>
+
+          <div class="mode-switch" role="group" aria-label="Modo de vista">
+            <button type="button" class="mode-btn active" data-mode="read">VER</button>
+            <button type="button" class="mode-btn" data-mode="dev">DEV</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main id="top">
+      <!-- 1. HERO ASIMÉTRICO (0.8fr / 1.2fr) -->
+      <section class="hero">
+        <div class="wrap hero-grid">
+          <div class="hero-copy" data-print>
+            <p class="label" id="heroEyebrow">PURE RUST · WGPU VULKAN · v0.2.0-dev</p>
+            <h1 class="hero-title">Mundos voxel<br />sin límites.</h1>
+            <p class="hero-intro" id="heroIntro">
+              Motor y juego de voxels escrito desde cero en Rust. Chunks 64³, RTGI por light probes
+              cacheadas, 24 biomas en clima 5D y toolchain aislado en disco.
+            </p>
+            <div class="hero-actions">
+              <a href="#versiones" class="btn btn-primary">Ver notas de versión</a>
+              <a href="#journey" class="btn-text">Explorar journey →</a>
             </div>
-            <select id="activeAuthorSelect" class="select-compact" aria-label="Desarrollador activo"></select>
           </div>
 
-          <div class="sync-card" id="syncCard">
-            <div class="sync-row">
-              <span class="sync-dot" id="syncDot"></span>
-              <span class="sync-title" id="syncModeText">Conectando...</span>
-            </div>
-            <div class="sync-meta" id="syncMetaText">Verificando servidor local</div>
-            <div class="sync-actions">
-              <button type="button" class="btn-ghost-xs" id="btnExportModal">Exportar / Backup</button>
-              <button type="button" class="btn-ghost-xs" id="btnRefreshRepo" title="Re-escanear Git y Crates">
-                ↻ Repo
-              </button>
+          <div class="hero-art" id="heroArt" aria-label="Visualización halftone de geometría voxel">
+            <canvas class="hero-canvas-base" id="heroBaseCanvas" width="760" height="535"></canvas>
+            <canvas class="hero-canvas-halftone" id="heroHalftoneCanvas" width="760" height="535"></canvas>
+            <div class="hero-art-caption">
+              <span id="heroCaptionLeft">BRICKMAP 48×16×48 · RTGI 16,384 PROBES</span>
+              <span id="heroCaptionRight">HALFTONE LIVE</span>
             </div>
           </div>
         </div>
-      </aside>
+      </section>
 
-      <!-- Main Area -->
-      <div class="main-wrap">
-        <header class="topbar">
-          <div class="topbar-left">
-            <button type="button" class="icon-btn mobile-only" id="openSidebarBtn" aria-label="Abrir menú">
-              ☰
-            </button>
+      <!-- 2. FRANJA DE STACK Y MÉTRICAS REALES (1fr / 3fr) -->
+      <section class="strip" aria-label="Especificaciones del motor">
+        <div class="wrap strip-grid" data-print>
+          <p class="label strip-label">ESTADO DEL MOTOR</p>
+          <div class="strip-items" id="liveSpecStrip">
+            <!-- Renderizado dinámico con métricas reales de Cargo y Git -->
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. ARQUITECTURA + WORKSPACE VIVO (0.8fr / 1.2fr) -->
+      <section class="section" id="arquitectura">
+        <div class="wrap editorial-grid">
+          <div class="section-aside" data-print>
+            <p class="label">ARQUITECTURA</p>
+            <h2 class="section-title">Ingeniería hecha a mano.</h2>
+            <p class="section-note">
+              Cero motores genéricos y cero dependencias innecesarias. Cada subsistema vive en su
+              propio crate con contratos compartidos.
+            </p>
+            <div class="halftone-mark" aria-hidden="true"></div>
+          </div>
+
+          <div class="section-body" data-print>
+            <dl class="feature-list">
+              <div class="feature-row">
+                <dt>GPU Brickmap y Probe RTGI</dt>
+                <dd>
+                  Volumen deslizante de <code>48×16×48</code> bricks (<code>384×128×384</code> voxels)
+                  con sombras solares DDA y una grilla toroidal de <code>16,384</code> Light Probes
+                  en <code>rtgi_probes.wgsl</code> con invalidación local <code>stale</code>.
+                </dd>
+              </div>
+              <div class="feature-row">
+                <dt>Generación procedural en 5D</dt>
+                <dd>
+                  24 biomas definidos por temperatura, humedad, continentalidad, erosión y weirdness,
+                  junto a flora dedicada y 5 estructuras monumentales deterministas.
+                </dd>
+              </div>
+              <div class="feature-row">
+                <dt>Físicas, acústica y guardado delta</dt>
+                <dd>
+                  Raycast 3D DDA exacto, colisiones swept AABB con gancho de agarre, eco de cuevas de
+                  12 rayos y persistencia binaria <code>VOXR</code> comprimida con LZ4.
+                </dd>
+              </div>
+              <div class="feature-row">
+                <dt>Launcher nativo y aislamiento en disco</dt>
+                <dd>
+                  Interfaz in-game y launcher en <code>eframe 0.31</code> (~8 MB) con todo el
+                  toolchain Rust + <code>llvm-mingw</code> contenido dentro de <code>C:\VoxRust\</code>.
+                </dd>
+              </div>
+            </dl>
+
+            <!-- Acordeón sobrio con los 14 crates, Git y Auditoría de Disco -->
+            <details class="details-block workspace-drawer" id="workspaceDetails">
+              <summary class="details-summary">
+                <span>Workspace Cargo (14 crates), Git y disco <code>C:\VoxRust</code></span>
+                <span class="details-toggle" aria-hidden="true"></span>
+              </summary>
+              <div class="details-content" id="workspaceDrawerBody">
+                <!-- Renderizado dinámico por app.js -->
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. DEV JOURNEY: HITOS + PENDIENTES ACTIVOS -->
+      <section class="section" id="journey">
+        <div class="wrap">
+          <div class="journey-head" data-print>
             <div>
-              <h1 class="page-title" id="pageTitle">Resumen del Proyecto</h1>
-              <div class="page-subtitle" id="pageSubtitle">
-                Centro de coordinación técnica, roadmap y notas de versión de Vox
+              <p class="label">DEV JOURNEY</p>
+              <h2 class="section-title journey-title">Del primer chunk al mundo completo.</h2>
+            </div>
+            <div class="journey-summary">
+              <div class="journey-progress-meta">
+                <span id="journeyProgressLabel">18 de 26 entregables completados</span>
+                <span class="mono-num" id="journeyProgressPct">69%</span>
+              </div>
+              <div class="hairline-bar">
+                <div class="hairline-bar-fill" id="journeyProgressFill" style="width: 69%"></div>
+              </div>
+              <div class="dev-only-inline" id="journeyDevActions">
+                <button type="button" class="btn-inline" id="btnNewMilestone">+ Añadir hito</button>
               </div>
             </div>
           </div>
 
-          <div class="topbar-actions">
-            <span class="version-pill" id="topVersionPill">v0.2.0-dev</span>
-            <button type="button" class="btn btn-secondary" id="topSyncChangelogBtn" title="Escribir CHANGELOG.md en la raíz del repo">
-              <span>📄</span>
-              <span class="hide-sm">Sync CHANGELOG.md</span>
-            </button>
-            <button type="button" class="btn btn-secondary" id="topNewTaskBtn">
-              <span>+</span>
-              <span>Tarea / Bug</span>
-            </button>
-            <button type="button" class="btn btn-primary" id="topNewReleaseBtn">
-              <span>+</span>
-              <span>Nueva Versión</span>
-            </button>
+          <!-- Grid de 3 columnas con solo top hairline rule (estilo .process de devand.net) -->
+          <ol class="milestones-grid" id="milestonesGrid" data-print></ol>
+
+          <!-- Seguimiento técnico / Tareas & Bugs integrado de forma editorial -->
+          <div class="tracker-block" data-print>
+            <div class="tracker-head">
+              <div>
+                <p class="label">EN CONSTRUCCIÓN</p>
+                <h3 class="tracker-title">Trabajo activo y bugs</h3>
+              </div>
+              <div class="tracker-controls">
+                <div class="text-tabs" id="taskFilterTabs" role="tablist">
+                  <button type="button" class="text-tab active" data-task-filter="active">Activos</button>
+                  <button type="button" class="text-tab" data-task-filter="in_progress">En curso</button>
+                  <button type="button" class="text-tab" data-task-filter="review">Revisión</button>
+                  <button type="button" class="text-tab" data-task-filter="bug">Bugs</button>
+                  <button type="button" class="text-tab" data-task-filter="done">Hechos</button>
+                  <button type="button" class="text-tab" data-task-filter="all">Todos</button>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnNewTask">+ Tarea / Bug</button>
+              </div>
+            </div>
+
+            <div class="tracker-list" id="trackerList"></div>
           </div>
-        </header>
+        </div>
+      </section>
 
-        <main class="main-content" id="mainContent">
-          <!-- Renderizado dinámico por app.js -->
-        </main>
+      <!-- 5. VERSIONES & NOTAS DE VERSIÓN (0.8fr / 1.2fr) -->
+      <section class="section" id="versiones">
+        <div class="wrap editorial-grid">
+          <div class="section-aside sticky-aside" data-print>
+            <p class="label">VERSIONES &amp; CHANGELOG</p>
+            <h2 class="section-title">Notas de versión.</h2>
+            <p class="section-note">
+              Historial de cambios del motor por crate y versión. Cada edición se guarda en
+              <code>docs/dev-hub.json</code> y puede sincronizarse directo con
+              <code>CHANGELOG.md</code>.
+            </p>
+
+            <div class="aside-filters">
+              <input
+                type="text"
+                class="field-input"
+                id="relSearchInput"
+                placeholder="Filtrar versión, crate o cambio..."
+                aria-label="Filtrar versiones"
+              />
+              <div class="aside-filter-row">
+                <select class="field-select" id="relStatusFilter" aria-label="Filtrar por estado">
+                  <option value="all">Todos los estados</option>
+                  <option value="dev">En desarrollo</option>
+                  <option value="released">Publicadas</option>
+                  <option value="draft">Borrador</option>
+                  <option value="planned">Planeadas</option>
+                </select>
+                <select class="field-select" id="relCrateFilter" aria-label="Filtrar por crate">
+                  <option value="all">Todos los crates</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="aside-actions">
+              <button type="button" class="btn btn-primary" id="btnNewRelease">+ Nueva versión</button>
+              <button type="button" class="btn btn-secondary" id="btnSyncChangelog">
+                Sync CHANGELOG.md
+              </button>
+              <button type="button" class="btn-inline" id="btnCopyFullChangelog">
+                Copiar CHANGELOG completo
+              </button>
+            </div>
+
+            <div class="sync-footnote" id="syncFootnote">
+              <span class="sync-dot" id="syncDot"></span>
+              <span id="syncText">Conectando...</span>
+            </div>
+          </div>
+
+          <div class="section-body" id="releasesContainer" data-print>
+            <!-- Timeline editorial de versiones -->
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. NOTAS DE DESARROLLO, DEVLOG & ADRs (0.8fr / 1.2fr) -->
+      <section class="section" id="notas">
+        <div class="wrap editorial-grid">
+          <div class="section-aside sticky-aside" data-print>
+            <p class="label">BITÁCORA &amp; DECISIONES</p>
+            <h2 class="section-title">Notas de desarrollo.</h2>
+            <p class="section-note">
+              Decisiones arquitectónicas (ADRs), sesiones de desarrollo, benchmarks y comandos del
+              día a día.
+            </p>
+
+            <div class="text-tabs vertical-gap" id="noteFilterTabs">
+              <button type="button" class="text-tab active" data-note-cat="all">Todas</button>
+              <button type="button" class="text-tab" data-note-cat="devlog">Devlog</button>
+              <button type="button" class="text-tab" data-note-cat="adr">ADR</button>
+              <button type="button" class="text-tab" data-note-cat="runbook">Runbook</button>
+              <button type="button" class="text-tab" data-note-cat="idea">Ideas</button>
+            </div>
+
+            <div class="aside-actions">
+              <button type="button" class="btn btn-secondary" id="btnNewNote">+ Nueva nota</button>
+            </div>
+          </div>
+
+          <div class="section-body" id="notesContainer" data-print>
+            <!-- Acordeones editoriales <details> con Markdown y edición inline -->
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Footer sobrio -->
+    <footer class="site-footer">
+      <div class="wrap footer-inner">
+        <div class="footer-left">
+          <span class="footer-brand">vox</span>
+          <span class="footer-sep">/</span>
+          <span id="footerMeta">Motor voxel en Pure Rust · docs/dev-hub.json</span>
+        </div>
+        <div class="footer-right">
+          <label class="footer-author">
+            <span>Dev</span>
+            <select id="activeAuthorSelect" aria-label="Desarrollador activo"></select>
+          </label>
+          <button type="button" class="btn-inline" id="btnRefreshRepo">Actualizar Git</button>
+          <button type="button" class="btn-inline" id="btnOpenSettings">Configuración</button>
+          <button type="button" class="btn-inline" id="btnOpenBackup">Respaldo JSON</button>
+        </div>
       </div>
-    </div>
+    </footer>
 
-    <!-- Modal Overlay -->
+    <!-- Modal sobrio estilo tarjeta #171717 -->
     <div class="modal-backdrop hidden" id="modalBackdrop" role="dialog" aria-modal="true">
-      <div class="modal-window" id="modalWindow">
+      <div class="modal-window">
         <div class="modal-header">
           <div>
-            <h2 class="modal-title" id="modalTitle">Modal</h2>
-            <div class="modal-subtitle" id="modalSubtitle"></div>
+            <p class="label modal-kicker" id="modalKicker">EDITOR</p>
+            <h2 class="modal-title" id="modalTitle">Editar</h2>
           </div>
-          <button type="button" class="icon-btn" id="modalCloseBtn" aria-label="Cerrar">✕</button>
+          <button type="button" class="icon-close" id="modalCloseBtn" aria-label="Cerrar">×</button>
         </div>
         <div class="modal-body" id="modalBody"></div>
         <div class="modal-footer" id="modalFooter"></div>
       </div>
     </div>
 
-    <!-- Command Palette (Ctrl+K) -->
+    <!-- Paleta de búsqueda Ctrl+K -->
     <div class="modal-backdrop hidden" id="cmdBackdrop" role="dialog" aria-modal="true">
       <div class="cmd-window">
-        <div class="cmd-input-wrap">
-          <span class="cmd-search-icon">⌘</span>
+        <div class="cmd-head">
           <input
             type="text"
-            id="cmdInput"
             class="cmd-input"
-            placeholder="Buscar versiones, tareas, bugs, notas, crates o acciones..."
+            id="cmdInput"
+            placeholder="Buscar versiones, tareas, notas, crates o acciones..."
             autocomplete="off"
           />
           <kbd>ESC</kbd>
@@ -181,7 +349,6 @@
       </div>
     </div>
 
-    <!-- Toast Container -->
     <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
     <script type="module" src="./app.js"></script>
